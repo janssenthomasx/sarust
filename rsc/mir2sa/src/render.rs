@@ -291,6 +291,30 @@ pub fn render_rvalue(
             if let Some(v) = via {
                 lines.push(format!("// via {}", flat_comment(v)));
             }
+            // Address-taken scalar local (`&_1` where `_1: i32`): an SA
+            // register holds the value, not its address, and the
+            // interpreter coerces `&reg` into the value itself (a borrow of
+            // `5` becomes the address 5 -> InvalidAddress on the callee's
+            // first load). The referent therefore needs a real cell: copy
+            // the current value in and hand out its address. Immutable
+            // borrows only -- borrowck guarantees the target cannot be
+            // written while the borrow is live, so a copy-in cell is exact
+            // (a `&mut` scalar borrow stays loud; see render_util::ref_cell).
+            if let Some(ty) = crate::render_util::ref_cell_ty(place, *mut_, *off, *deref, pty.as_deref(), local_types) {
+                let cell = format!("_refcell_{}_{}", bid, *mv_idx);
+                *mv_idx += 1;
+                lines.push(format!("{} = alloc 8", cell));
+                lines.push(format!("store {}+0, {} as {}", cell, place, ty));
+                lines.push(format!("{} = add {}, 0", dest, cell));
+                // Spilled borrow temps keep a slot: their MIR Copy-uses
+                // reload, so the later `drop(b)` still finds `b` bound.
+                if let Some(t) = spill.get(dest) {
+                    let s = crate::spill::spill_slot(dest);
+                    lines.push(format!("{} = alloc 8", s));
+                    lines.push(format!("store {}+0, {} as {}", s, dest, t));
+                }
+                return lines.join("\n");
+            }
             lines.push(format!("{} = &{}", dest, place));
             // Spilled borrow temps keep a slot: their MIR Copy-uses reload,
             // so the later `drop(b)` still finds `b` bound.

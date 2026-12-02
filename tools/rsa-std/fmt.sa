@@ -1,0 +1,559 @@
+// rsa_std — the Rust-subset runtime for rsa (spike).
+//
+// What this file is: the thin ABI layer that implements, in SA, the handful
+// of `std`/`core` entry points that mir2sa leaves as `@extern` decls for a
+// .rsa program (per STD_MAP.md: rsc's job is the Rust path -> sa_std path
+// mapping, the implementations live in sa_std; for the rsa subset the
+// pieces below do NOT exist in sa_std, so rsa_std owns them in plain SA).
+//
+// Everything here is plain SA (no `@extern` of its own except the vetted
+// `sa_print_bytes` / `sa_mem_copy` primitives from sa_std), so the same
+// file serves BOTH sa channels: `sa run` (interpreter) and `sa build`
+// (native). Pure-SA decimal formatting is deliberate: sa_std only offers
+// number formatting as Zig-backed externs (`sa_fmt_i64`), which the
+// interpreter cannot call.
+//
+// Two record layouts are used; both are single heap blocks so the caller's
+// own release frees them:
+//   Arguments record: +0 tag | +8 args_ptr | +16 region_len | +24 region
+//     tag 0 = literal-only `println!` (region = payload bytes)
+//     tag 1 = template, args as a cell array of record pointers
+//     tag 2 = template, args as the record bodies themselves
+//   Argument record:   +0 tag | +8 value | +16 len
+//     tag 1 = u64/usize   2 = i64/isize   3 = u32    4 = i32
+//     tag 5 = u8          6 = i8          7 = bool   8 = &str
+//
+// Template encoding (what rustc feeds `Arguments::new::<N, A>`): a byte
+// stream of pieces terminated by a 0 byte. 0xC0 (192) is a placeholder
+// marker (consumes one argument); a byte 1..127 is a literal run of that
+// many bytes. Example: `println!("a{}b", x)` -> 1 'a' 0xC0 2 'b' '\n' 0.
+// rustc caps a literal run at 127 bytes (longer literals are split).
+
+@import "sa_std/io/print.sai"
+@import "sa_std/core/memory/raw.sa"
+
+// ---------------------------------------------------------------- helpers
+
+// Print [p, p+n).
+@rsa_emit_bytes(&_p: ptr, _n: u64) -> void:
+L_EB_ENTRY:
+    chk = add _p, 0
+    call @sa_print_bytes(&chk, _n)
+    !chk
+    !_p
+    !_n
+    return 0
+
+// Decimal digits of a non-negative u64 (no newline).
+@rsa_emit_u64(_v: u64) -> void:
+L_EU_ENTRY:
+    one = 1
+    ten = 10
+    _buf = alloc 24
+    _i = alloc 8
+    store _i+0, 0 as u64
+    i = 0
+    _dig = alloc 1
+    _cp = add _buf, 0
+    vv = add _v, 0
+    q = 0
+    r = 0
+    ch = 0
+    c = 0
+    _out = alloc 24
+    _srcp = add _buf, 0
+    _dstp = add _out, 0
+    _d = alloc 8
+    store _d+0, 0 as u64
+    total = 0
+    ntotal = 0
+    t = 0
+    pr = 0
+    di = 0
+    dt = 0
+    jmp L_EU_TOP
+L_EU_TOP:
+    c = sge vv, ten
+    br c -> L_EU_BODY, L_EU_END
+L_EU_BODY:
+    q = div vv, ten
+    r = rem vv, ten
+    ch = add r, 48
+    store _dig+0, ch as u8
+    _cp = add _buf, i
+    call @sa_mem_copy(&_cp, &_dig, one)
+    t = add i, one
+    store _i+0, t as u64
+    i = load _i+0 as u64
+    vv = add q, 0
+    jmp L_EU_TOP
+L_EU_END:
+    ch = add vv, 48
+    store _dig+0, ch as u8
+    _cp = add _buf, i
+    call @sa_mem_copy(&_cp, &_dig, one)
+    t = add i, one
+    store _i+0, t as u64
+    i = load _i+0 as u64
+    total = add i, 0
+    ntotal = sub total, one
+    store _d+0, 0 as u64
+    di = 0
+    jmp L_EU_REV
+L_EU_REV:
+    rc = slt ntotal, 0
+    br rc -> L_EU_DONE, L_EU_REVB
+L_EU_REVB:
+    _srcp = add _buf, ntotal
+    _dstp = add _out, di
+    call @sa_mem_copy(&_dstp, &_srcp, one)
+    dt = add di, one
+    store _d+0, dt as u64
+    di = load _d+0 as u64
+    ntotal = sub ntotal, one
+    jmp L_EU_REV
+L_EU_DONE:
+    pr = add total, 0
+    call @sa_print_bytes(&_out, pr)
+    !c
+    !rc
+    !q
+    !r
+    !ch
+    !vv
+    !i
+    !total
+    !ntotal
+    !t
+    !pr
+    !di
+    !dt
+    !one
+    !ten
+    !_d
+    !_buf
+    !_i
+    !_dig
+    !_cp
+    !_out
+    !_srcp
+    !_dstp
+    !_v
+    return 0
+@rsa_emit_i64(_v: i64) -> void:
+L_EI_ENTRY:
+    _neg = alloc 8
+    store _neg+0, 0 as i64
+    nv = add _v, 0
+    jmp L_EI_TOP
+L_EI_TOP:
+    neg = sge nv, 0
+    br neg -> L_EI_POS, L_EI_NEG
+L_EI_POS:
+    jmp L_EI_EMIT
+L_EI_NEG:
+    _dash = alloc 1
+    store _dash+0, 45 as u8
+    call @rsa_emit_bytes(&_dash, 1)
+    !_dash
+    mag = sub 0, nv
+    nv = add mag, 0
+    store _neg+0, 1 as i64
+    jmp L_EI_EMIT
+L_EI_EMIT:
+    v2 = add nv, 0
+    call @rsa_emit_u64(v2)
+    !_neg
+    !nv
+    !neg
+    !v2
+    !_v
+    return 0
+
+// ------------------------------------------------------- argument records
+
+// 24-byte arg record; returns its address. Shared by every
+// `core::fmt::rt::Argument::new_display::<T>` mapping.
+@rsa_arg_record(_tag: u64) -> ptr:
+L_AR_ENTRY:
+    r = alloc 24
+    store r+0, _tag as u64
+    store r+8, 0 as u64
+    store r+16, 0 as u64
+    !_tag
+    return r
+
+@rsa_arg_u64(&_a0: ptr) -> ptr:
+L_AU_ENTRY:
+    v = load _a0+0 as u64
+    t = call @rsa_arg_record(1)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_u32(&_a0: ptr) -> ptr:
+L_A3_ENTRY:
+    v = load _a0+0 as u32
+    t = call @rsa_arg_record(3)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_u8(&_a0: ptr) -> ptr:
+L_A8_ENTRY:
+    v = load _a0+0 as u8
+    t = call @rsa_arg_record(5)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_i64(&_a0: ptr) -> ptr:
+L_AI_ENTRY:
+    v = load _a0+0 as i64
+    t = call @rsa_arg_record(2)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_i32(&_a0: ptr) -> ptr:
+L_A4_ENTRY:
+    v = load _a0+0 as i32
+    t = call @rsa_arg_record(4)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_i8(&_a0: ptr) -> ptr:
+L_A1_ENTRY:
+    v = load _a0+0 as i8
+    t = call @rsa_arg_record(6)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_bool(&_a0: ptr) -> ptr:
+L_AB_ENTRY:
+    v = load _a0+0 as u8
+    t = call @rsa_arg_record(7)
+    store t+8, v as u64
+    !v
+    !_a0
+    return t
+
+@rsa_arg_str(&_a0: ptr) -> ptr:
+L_AS_ENTRY:
+    v = load _a0+0 as ptr
+    l = load _a0+8 as u64
+    t = call @rsa_arg_record(8)
+    store t+8, v as u64
+    store t+16, l as u64
+    !v
+    !l
+    !_a0
+    return t
+
+// ----------------------------------------------------- arguments records
+
+// Literal-only `println!`: `Arguments::from_str(&str)` -> block whose
+// region holds the payload verbatim (tag 0).
+@rsa_arguments_from_str(&_a0: ptr) -> ptr:
+L_AF_ENTRY:
+    one = 1
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    t = add bl, 7
+    m = rem t, 8
+    region = sub t, m
+    tot = add region, 24
+    out = alloc tot
+    store out+0, 0 as u64
+    store out+8, 0 as u64
+    store out+16, bl as u64
+    dst = add out, 24
+    call @sa_mem_copy(&dst, &bp, bl)
+    !one
+    !bp
+    !bl
+    !m
+    !region
+    !tot
+    !dst
+    !_a0
+    return out
+
+// Both params are borrow views: the caller owns the template buffer and
+// the args cell, and releases them itself (a plain param prefix would
+// make the interpreter's `!` free them here -- that killed the single
+// argument's record before `rsa_print` could read it).
+//
+// `Arguments::new::<N, A>(template, &[Argument; A])` -> block whose region
+// holds a private copy of the template (the caller releases its own
+// literal buffer right after the call). The placeholder count is derived
+// from the template itself, so every `new::<N, A>` instantiation maps to
+// this one body.
+@rsa_arguments_new(&_a0: ptr, &_a1: ptr) -> ptr:
+L_AN_ENTRY:
+    one = 1
+    // _a0 is the template buffer itself (mir2sa inlines the encoded
+    // template as a raw `[u8; N]` const), _a1 is `&args_array`.
+    tv = add _a0, 0
+    av = 0
+    n = 0
+    b = 0
+    c = 0
+    _p = add tv, 0
+    // Args shape: with >= 2 arguments MIR builds a real cell array
+    // (`_agg = alloc 32; store _agg+0, ^_a; store _agg+16, ^_b`) and
+    // hands out its address, so each element is a record POINTER at
+    // stride 16. With exactly ONE argument MIR's single-element
+    // aggregate collapses to the element's value (`_6 = _7`), so `&_6`
+    // hands out the record address itself. The first word tells them
+    // apart: a record tag is 1..8, a cell element is a heap pointer.
+    // In the inline case `av` is that address itself; reading a word
+    // through it would load the record's tag, not the array.
+    // Either shape, `av` is the address `_a1` names (the cell in the
+    // array case, the record in the inline case); only how the records
+    // are addressed from it differs (see rsa_print's stride dispatch).
+    // The tag word disambiguates which addressing to use.
+    first = load _a1+0 as u64
+    inline = ule first, 8
+    av = add _a1, 0
+L_AN_SCAN:
+    _p = add tv, n
+    b = load _p+0 as u8
+    c = eq b, 0
+    br c -> L_AN_SCANED, L_AN_SCANN
+L_AN_SCANN:
+    n = add n, 1
+    jmp L_AN_SCAN
+L_AN_SCANED:
+    t = add n, 8
+    m = rem t, 8
+    region = sub t, m
+    tot = add region, 24
+    out = alloc tot
+    shape = add inline, 1
+    store out+0, shape as u64
+    store out+8, av as u64
+    store out+16, n as u64
+    dst = add out, 24
+    cp = add n, 1
+    call @sa_mem_copy(&dst, &tv, cp)
+    !one
+    !n
+    !b
+    !c
+    !first
+    !inline
+    !shape
+    !_p
+    !m
+    !region
+    !tot
+    !dst
+    !cp
+    !tv
+    !av
+    !_a0
+    !_a1
+    return out
+
+// ---------------------------------------------------------------- printer
+
+// std::io::_print(Arguments) -> ().
+@rsa_print(_a0: ptr) -> void:
+L_PR_ENTRY:
+    one = 1
+    sixteen = 16
+    stride = 0
+    inl = 0
+    tag = load _a0+0 as u64
+    args = load _a0+8 as u64
+    tmpl = add _a0, 24
+    i = 0
+    ai = 0
+    b = 0
+    mark = 0
+    endb = 0
+    p = add tmpl, 0
+    src = add tmpl, 0
+    nxt = 0
+    off = 0
+    slot = add args, 0
+    rec = 0
+    rtag = 0
+    val = 0
+    lnn = 0
+    d1 = 0
+    d2 = 0
+    d3 = 0
+    d4 = 0
+    d5 = 0
+    d6 = 0
+    d7 = 0
+    d8 = 0
+    lit = 0
+    len = 0
+    nz = 0
+    jmp L_PR_HEAD
+L_PR_HEAD:
+    lit = eq tag, 0
+    br lit -> L_PR_PLAIN, L_PR_TMPL
+L_PR_PLAIN:
+    len = load _a0+16 as u64
+    call @rsa_emit_bytes(&tmpl, len)
+    jmp L_PR_OUT
+L_PR_TMPL:
+    jmp L_PR_TOP
+L_PR_TOP:
+    p = add tmpl, i
+    b = load p+0 as u8
+    // `eq b, 192` is a trap: SA sign-extends a u8 register in signed
+    // comparisons, so 0xC0 reads as -64 and never equals 192. The marker
+    // is the only value >= 192 in the encoding (literal run lengths are
+    // 1..127, the terminator is 0), so an unsigned compare is exact.
+    mark = uge b, 192
+    br mark -> L_PR_PLACE, L_PR_LIT
+L_PR_LIT:
+    endb = eq b, 0
+    br endb -> L_PR_OUT, L_PR_LITB
+L_PR_LITB:
+    src = add p, 1
+    call @rsa_emit_bytes(&src, b)
+    nxt = add b, 1
+    i = add i, nxt
+    jmp L_PR_TOP
+L_PR_PLACE:
+    inl = eq tag, 2
+    stride = add sixteen, 0
+    off = mul ai, stride
+    slot = add args, off
+    br inl -> L_PR_PLACE_I, L_PR_PLACE_A
+L_PR_PLACE_I:
+    rec = add slot, 0
+    jmp L_PR_DISPATCH
+L_PR_PLACE_A:
+    rec = load slot+0 as u64
+    jmp L_PR_DISPATCH
+L_PR_DISPATCH:
+    rtag = load rec+0 as u64
+    d1 = eq rtag, 1
+    br d1 -> L_PR_U64, L_PR_D2
+L_PR_U64:
+    val = load rec+8 as u64
+    call @rsa_emit_u64(val)
+    jmp L_PR_ADV
+L_PR_D2:
+    d2 = eq rtag, 2
+    br d2 -> L_PR_I64, L_PR_D3
+L_PR_I64:
+    val = load rec+8 as i64
+    call @rsa_emit_i64(val)
+    jmp L_PR_ADV
+L_PR_D3:
+    d3 = eq rtag, 3
+    br d3 -> L_PR_U32, L_PR_D4
+L_PR_U32:
+    val = load rec+8 as u64
+    call @rsa_emit_u64(val)
+    jmp L_PR_ADV
+L_PR_D4:
+    d4 = eq rtag, 4
+    br d4 -> L_PR_I32, L_PR_D5
+L_PR_I32:
+    val = load rec+8 as i64
+    call @rsa_emit_i64(val)
+    jmp L_PR_ADV
+L_PR_D5:
+    d5 = eq rtag, 5
+    br d5 -> L_PR_U8, L_PR_D6
+L_PR_U8:
+    val = load rec+8 as u64
+    call @rsa_emit_u64(val)
+    jmp L_PR_ADV
+L_PR_D6:
+    d6 = eq rtag, 6
+    br d6 -> L_PR_I8, L_PR_D7
+L_PR_I8:
+    val = load rec+8 as i64
+    call @rsa_emit_i64(val)
+    jmp L_PR_ADV
+L_PR_D7:
+    d7 = eq rtag, 7
+    br d7 -> L_PR_BOOL, L_PR_D8
+L_PR_BOOL:
+    val = load rec+8 as u64
+    nz = ne val, 0
+    br nz -> L_PR_TRUE, L_PR_FALSE
+L_PR_TRUE:
+    _ty = alloc 4
+    store _ty+0, 116 as u8
+    store _ty+1, 114 as u8
+    store _ty+2, 117 as u8
+    store _ty+3, 101 as u8
+    call @rsa_emit_bytes(&_ty, 4)
+    !_ty
+    jmp L_PR_ADV
+L_PR_FALSE:
+    _fe = alloc 5
+    store _fe+0, 102 as u8
+    store _fe+1, 97 as u8
+    store _fe+2, 108 as u8
+    store _fe+3, 115 as u8
+    store _fe+4, 101 as u8
+    call @rsa_emit_bytes(&_fe, 5)
+    !_fe
+    jmp L_PR_ADV
+L_PR_D8:
+    d8 = eq rtag, 8
+    br d8 -> L_PR_STR, L_PR_OUT
+L_PR_STR:
+    val = load rec+8 as ptr
+    lnn = load rec+16 as u64
+    call @rsa_emit_bytes(&val, lnn)
+    jmp L_PR_ADV
+L_PR_ADV:
+    ai = add ai, 1
+    i = add i, 1
+    jmp L_PR_TOP
+L_PR_OUT:
+    !one
+    !sixteen
+    !tag
+    !stride
+    !inl
+    !args
+    !tmpl
+    !i
+    !ai
+    !b
+    !mark
+    !endb
+    !p
+    !src
+    !nxt
+    !off
+    !slot
+    !rec
+    !rtag
+    !val
+    !lnn
+    !lit
+    !len
+    !d1
+    !d2
+    !d3
+    !d4
+    !d5
+    !d6
+    !d7
+    !d8
+    !nz
+    !_a0
+    return 0

@@ -369,6 +369,41 @@ pub fn operand_index(op: &Operand) -> Option<IndexProj<'_>> {
     }
 }
 
+/// SA type of the cell an address-taken scalar local needs, or None when
+/// the borrow is not that shape.
+///
+/// Gates (all must hold): immutable borrow (`&mut` of a scalar would let
+/// the callee write through the cell while the register keeps the old
+/// value -- that stays on the old `&reg` path), whole-local borrow (no
+/// field offset, no deref, no projection) and a SCALAR referent. The
+/// referent type comes from the function's `local_types` map -- a
+/// register-backed local (heap/local buffer) does not need a cell, so a
+/// non-scalar type keeps the old path.
+pub fn ref_cell_ty(
+    place: &str,
+    mut_: bool,
+    off: u64,
+    deref: bool,
+    pty: Option<&str>,
+    local_types: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if mut_ || off != 0 || deref || pty.as_deref() == Some("buf") {
+        return None;
+    }
+    let ty = local_types.get(place)?;
+    // Scalar primitives only: the SA prim types a `store <cell>+0, x as T`
+    // can carry (usize/isize spelled long; bool is a byte). A reference
+    // (`&T`) or aggregate referent keeps the old `&place` path.
+    let sa = match ty.as_str() {
+        "bool" => "u8",
+        "usize" => "u64",
+        "isize" => "i64",
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "char" => ty.as_str(),
+        _ => return None,
+    };
+    Some(sa.to_string())
+}
+
 /// Index view of a Ref/RawPtr rvalue, Some only when an index form is
 /// present (a plain fat deref without an index keeps the old path:
 /// its address IS the pair address, not the data pointer).
