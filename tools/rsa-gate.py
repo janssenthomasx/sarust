@@ -42,19 +42,23 @@ INERT_ATTRS = {
     "allow", "warn", "deny", "forbid", "deprecated", "must_use",
     "cfg", "cfg_attr", "ignore", "test", "should_panic", "cold",
     "track_caller", "inline", "no_mangle", "export_name", "link_section",
-    "repr", "path", "macro_use", "macro_export", "used",
+    "repr", "path", "macro_use", "macro_export", "used", "default",
 }
 
 # std macros the rsa subset's samples may call. Their expansion is lowered
 # by mir2sa; the gate does not police which one a call site used (see the
 # docstring), it only documents the intent.
-std = {
+STD_MACROS = {
     "println", "print", "eprintln", "eprint", "write", "writeln", "format",
     "format_args", "vec", "assert", "assert_eq", "assert_ne", "debug_assert",
     "panic", "todo", "unimplemented", "unreachable", "matches", "cfg",
     "env", "option_env", "concat", "stringify", "include", "include_str",
     "module_path", "file", "line", "column", "dbg",
 }
+
+# Any `macro_rules` word is a user macro definition for the subset, in any
+# spelling (tokenized, split across lines). Cheap and total.
+MACRO_RULES_RE = re.compile(r"\bmacro_rules\b")
 
 
 def strip_noise(src):
@@ -144,14 +148,13 @@ def main():
     bad = []
 
     # 1. the program defining its own macro_rules
-    if re.search(r"\bmacro_rules\s*!", code):
+    if MACRO_RULES_RE.search(code) or re.search(r"\bmacro_rules\s*!", src):
         bad.append("macro_rules!: user-defined macros are outside the rsa subset")
 
     # 2. attributes: derive and proc-macro attributes out, inert in
-    for m in re.finditer(r"#\s*!\s*\[?|#\s*\[([^\]]*)\]", code):
-        inner = m.group(1) or ""
-        name = re.match(r"\s*([A-Za-z_]\w*)", inner)
-        nm = name.group(1) if name else ""
+    # (`#[..]` outer and `#![..]` inner forms; the name follows the bracket)
+    for m in re.finditer(r"#!?\[\s*([A-Za-z_]\w*)", code):
+        nm = m.group(1)
         if nm in INERT_ATTRS:
             continue
         if nm in ("derive",):

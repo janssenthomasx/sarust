@@ -1,0 +1,97 @@
+// rsa_std backend A — interpreter channel (`sa run`).
+//
+// The interpreter dispatches these by name as built-in syscalls:
+//   sys_argc() -> i32, sys_argv(i) -> ptr, sys_print(p, n), sys_exit(c),
+//   sys_read_file(&path, path_len, &out_len) -> ptr, sys_write_file(...)
+// (see sci/src/interp/interpreter_opbinary.zig, handleSysCallImpl). The
+// verifier pins the arg prefixes per sci/src/verifier/sax_trap_report.zig
+// builtinArgSpec: `*` is the raw prefix (sci/src/referee/call.zig), so
+// sys_read_file's path and out-len cells are raw args while the length is
+// by-value. They are
+// deliberately NOT declared here: an `@extern` decl is optional for a
+// built-in name, and declaring one would make the native build try to link
+// a `sys_*` symbol that the runtime archive only carries as a local.
+//
+// The very same shapes are implemented for `sa build` in backend-sastd.sa
+// over the runtime's exported sa_* symbols. The link step selects the
+// backend matching the channel, so one sample produces two .sa variants
+// that share every other line.
+
+@import "sa_std/io/print.sai"
+@import "sa_std/core/memory/raw.sa"
+
+// ---- std::fs::read_to_string(&str) -> Result<String, io::Error> ----------
+//
+// Result record: [tag: i64][payload: ptr], tag 0 = Ok (a String block
+// {ptr, cap, len}), tag 1 = Err (a minimal io::Error record: rsa_std does
+// not model the error kinds yet, so an Err prints as the generic message
+// the sample chooses).
+@rsa_read_to_string(&_a0: ptr) -> ptr:
+L_RT_ENTRY:
+    one = 1
+    zero = 0
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    _lc = alloc 8
+    store _lc+0, 0 as u64
+    data = call @sys_read_file(*bp, bl, *_lc)
+    n = load _lc+0 as u64
+    failed = eq data, 0
+    br failed -> L_RT_ERR, L_RT_OK
+L_RT_OK:
+    b = alloc n
+    call @sa_mem_copy(&b, &data, n)
+    s = alloc 24
+    // The byte block moves into the String (`^` transfer) so it is not
+    // released here: the String owns it and frees it in turn.
+    store s+0, ^b as ptr
+    store s+8, n as u64
+    store s+16, n as u64
+    // Result<String, io::Error> lowers to ControlFlow<Result<!, E>, String>
+    // with the String pointer as the niche: word 0 is 0 for the error path
+    // and the String address for the Ok path, word 1 is the error record.
+    // That is exactly what the MIR reads back (`+0` discriminant, `+0`
+    // payload on Ok, `+8` payload on Err).
+    out = alloc 16
+    store out+0, ^s as ptr
+    store out+8, 0 as u64
+    !one
+    !zero
+    !bp
+    !bl
+    !_lc
+    !data
+    !n
+    !failed
+    !_a0
+    return out
+L_RT_ERR:
+    out = alloc 16
+    store out+0, 0 as i64
+    e = alloc 16
+    store e+0, 1 as i64
+    store out+8, ^e as ptr
+    !one
+    !zero
+    !bp
+    !bl
+    !_lc
+    !data
+    !n
+    !failed
+    !_a0
+    return out
+
+// ---- std::env::Args (argv, count) ---------------------------------------
+//
+// Args handle: [argc: u64][next index: u64]. sys_argv hands out a
+// NUL-terminated C string per index, so nothing else is needed.
+@rsa_env_args() -> ptr:
+L_EA_ENTRY:
+    h = alloc 16
+    n = call @sys_argc()
+    store h+0, n as u64
+    store h+8, 0 as u64
+    !n
+    return h
+

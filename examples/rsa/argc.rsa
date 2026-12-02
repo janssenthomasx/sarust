@@ -1,0 +1,3 @@
+fn main() {
+    println!("argc={}", std::env::args().count());
+}

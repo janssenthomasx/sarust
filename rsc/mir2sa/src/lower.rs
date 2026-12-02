@@ -654,22 +654,66 @@ pub fn lower_function_with_layouts(
         match &b.terminator {
             Term::Goto { target } => out.push(format!("    jmp {}", sa_label(target))),
             Term::Return { ret } => {
-                // Phi return (C2): scalar conflict returns load the slot
-                // and return the temp (consumed by the return); pointer
-                // returns stay loud (see phi.rs).
+                // Phi return (C2): a conflicted return place loads the slot
+                // and returns the temp (consumed by the return). Pointer
+                // conflicts lower the same way: the slot holds the pointer
+                // VALUE (the target is still alive), and returning the
+                // loaded copy is exactly what the scalar path does. This is
+                // what `?` in a `Result`-returning function needs: the
+                // early-return path and the `Ok(..)` path both store into
+                // the return slot, and the join returns the slot's value.
+                // The return place is MIR's `_0`. version.rs renames its
+                // defs (`_0_v0`, `_0_v1`) and reports a two-reaching-version
+                // join as the `__VERSION_CONFLICT__` sentinel, which names no
+                // base local; recover the return place explicitly so the
+                // conflict lowers as the slot read it is, not as a loud
+                // return conflict.
+                let slot_ty = |base: &str| -> Option<String> {
+                    phi.get(base).cloned().or_else(|| spill.get(base).cloned()).or_else(|| {
+                        if base == "_0" {
+                            f.ret.as_deref().and_then(crate::phi::phi_slot_ty)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                // The sentinel only arises from a join with two reaching
+                // versions, i.e. at least two defs of the return place; a
+                // single-def sentinel is not a real conflict and keeps the
+                // loud fallback (version.rs's sentinel is produced by the
+                // same reaching-definitions analysis this counts).
+                let ret_defs = f
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.statements.iter())
+                    .filter(|st| matches!(st, Stmt::Assign { .. }))
+                    .filter_map(|st| match st {
+                        Stmt::Assign { dest, .. } => Some(dest),
+                        _ => None,
+                    })
+                    .filter(|d| crate::asm::strip_version_suffix(d) == "_0")
+                    .count()
+                    + f.blocks
+                        .iter()
+                        .filter(|b| {
+                            matches!(&b.terminator, Term::Call { dest: Some(d), .. }
+                                if crate::asm::strip_version_suffix(d) == "_0")
+                        })
+                        .count();
                 let phi_ret = match ret.as_deref().and_then(crate::phi::phi_place) {
-                    Some(base) => match phi.get(base) {
-                        Some(ty) if ty != "ptr" => Some(ty.clone()),
+                    Some(base) => slot_ty(base).map(|ty| (base.to_string(), ty)),
+                    None => match ret.as_deref() {
+                        Some("__VERSION_CONFLICT__") if ret_defs >= 2 => {
+                            slot_ty("_0").map(|ty| ("_0".to_string(), ty))
+                        }
                         _ => None,
                     },
-                    None => None,
                 };
-                if let Some(ty) = phi_ret {
-                    let base = ret.as_deref().and_then(crate::phi::phi_place).unwrap();
+                if let Some((base, ty)) = phi_ret {
                     // No mv_idx increment: the return temp is the block's
                     // last temp use, and its mv_idx value is still fresh.
                     let tmp = format!("_phi_{}_{}", b.id, mv_idx);
-                    out.push(format!("    {} = load {}+0 as {}", tmp, spill_slot(base), ty));
+                    out.push(format!("    {} = load {}+0 as {}", tmp, spill_slot(&base), ty));
                     out.push(format!("    return {}", tmp));
                 } else {
                 // Return-value fidelity: `return <reg>` is legal and consumes
@@ -683,7 +727,13 @@ pub fn lower_function_with_layouts(
                 match live {
                     Some(r) => out.push(format!("    return {}", r)),
                     None => {
-                        if ret.as_deref().is_some_and(|r| crate::phi::phi_place(r).is_some() || r == "__VERSION_CONFLICT__") {
+                        // A void return carries no value, so a conflicted
+                        // return place has nothing to resolve: emit the bare
+                        // return instead of counting a blocker (e.g. a main
+                        // whose two match arms each rebuild `_0`).
+                        if ret.is_some() && !is_void
+                            && ret.as_deref().is_some_and(|r| crate::phi::phi_place(r).is_some() || r == "__VERSION_CONFLICT__")
+                        {
                             unsup.push(format!("{}: ReturnConflict", b.id));
                             out.push("    // UNSUPPORTED return-value: version conflict at join (multiple reaching defs)".to_string());
                             out.push("    return 0".to_string());
@@ -843,6 +893,24 @@ pub fn lower_function_with_layouts(
                         let base = crate::asm::strip_version_suffix(d).to_string();
                         if let Some(ty) = phi_b.get(&base) {
                             out.push(format!("    store {}+0, {} as {}", spill_slot(&base), d, ty));
+                            // The value now lives in the slot, so the dest
+                            // register is dead here. Release it when nothing
+                            // else in this block reads it: the interpreter
+                            // marks a ptr store's source interior, so the
+                            // release is a no-op at runtime (no dangling
+                            // slot pointer). Without this, a call dest whose
+                            // block does not dominate the exit (e.g. the
+                            // error arm of a `?`) leaks through the verifier
+                            // as "live registers remain at function exit".
+                            let later = b.statements.iter().any(|st| match st {
+                                crate::mir::Stmt::Assign { dest: dd, rvalue, .. } => {
+                                    dd.as_str() == d.as_str() || mentions(rvalue, d)
+                                }
+                                _ => false,
+                            });
+                            if !later {
+                                out.push(format!("    !{}", d));
+                            }
                         }
                     }
                 }
@@ -1514,6 +1582,29 @@ pub fn render_sa(mir: &MirFile) -> (String, Vec<String>) {
     }
     sa_compat += &bodies.join("\n");
     (sa_compat, unsup)
+}
+
+/// True when an rvalue renders none/some of register `d`: used to decide
+/// whether a phi-stored call dest is dead after its store inside one block.
+fn mentions(rvalue: &crate::mir::Rvalue, d: &str) -> bool {
+    use crate::mir::{Operand, Rvalue};
+    fn op_hit(o: &Operand, d: &str) -> bool {
+        match o {
+            Operand::Move { place, .. } | Operand::Copy { place, .. } => place == d,
+            Operand::Conflict { place, .. } => place == d,
+            Operand::Index { place, .. } => place == d,
+            Operand::Const { .. } => false,
+        }
+    }
+    match rvalue {
+        Rvalue::Use { op } => op_hit(op, d),
+        Rvalue::Ref { place, .. } => place == d,
+        Rvalue::RawPtr { place, .. } => place == d,
+        Rvalue::Discriminant { place } => place == d,
+        Rvalue::Aggregate { elems, .. } => elems.iter().any(|e| op_hit(e, d)),
+        Rvalue::Call { args, .. } => args.iter().any(|e| op_hit(e, d)),
+        _ => false,
+    }
 }
 
 pub fn cmd_lower(args: &[String]) -> ExitCode {

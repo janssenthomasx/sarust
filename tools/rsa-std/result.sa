@@ -1,0 +1,185 @@
+// rsa_std — the channel-independent part of the rsa runtime: the pieces that
+// need nothing but plain SA. Everything here serves BOTH sa channels; only
+// the file/env/argv primitives differ per channel (see backend-sys.sa and
+// backend-sastd.sa), which is why the link step picks one backend.
+//
+// Result / `?` surface. What rustc feeds us for
+//     let s = std::fs::read_to_string(p)?;
+// is (a) one call that returns an enum-shaped record [tag: i64][payload]
+// (tag 0 = Ok, payload = the value; tag 1 = Err, payload = the error), then
+// (b) `<Result<T,E> as Try>::branch` on it and (c) on the error path
+// `<Result<!,E> as FromResidual<_>>`. The switch and the payload reads are
+// already lowered by mir2sa from the MIR, so rsa_std only has to keep the
+// record intact: both entry points below take the record BY VALUE (that is
+// what the MIR's Move argument and the caller's release right after the call
+// mean), so they hand back a verbatim private copy and the caller's release
+// of the original is harmless.
+//
+// Copy size is 16 bytes: tag plus one 8-byte payload word, which is exactly
+// the shape the MIR reads back (`+0` tag, `+8` payload). A Result whose
+// payload is wider than one word is outside the spike's subset and stays
+// unmapped-loud at the link step rather than silently truncated.
+//
+// String surface: std's String is a Vec<u8>, i.e. {ptr, cap, len} with len at
+// +16, so `String::len` is one load.
+
+// <Result<T, E> as Try>::branch(self) -> ControlFlow<Result<!, E>, T>
+// The MIR releases the consumed record right after this call, so rsa_std
+// hands back a private 16-byte copy -- VERBATIM, word for word. That is the
+// point: the record's own layout carries the discriminant and the payload
+// (word 0 is the niche-tagged discriminant, and on the Ok path it IS the
+// payload pointer; the MIR reads the payload back from +0 and the error from
+// +8). Re-laying the copy out in a layout of our choosing loses exactly that.
+@rsa_try_branch(&_a0: ptr) -> ptr:
+L_TB_ENTRY:
+    w0 = load _a0+0 as i64
+    w1 = load _a0+8 as i64
+    r = alloc 16
+    store r+0, w0 as i64
+    store r+8, w1 as i64
+    !w0
+    !w1
+    !_a0
+    return r
+
+// <Result<!, E> as FromResidual<R>>::from_residual(residual) -> R
+// The early-return path's value: the same verbatim copy (the caller stores
+// it into the return slot and never releases the source).
+@rsa_from_residual(&_a0: ptr) -> ptr:
+L_FR_ENTRY:
+    w0 = load _a0+0 as i64
+    w1 = load _a0+8 as i64
+    r = alloc 16
+    store r+0, w0 as i64
+    store r+8, w1 as i64
+    !w0
+    !w1
+    !_a0
+    return r
+
+// std::env::Args::count(&self) -> usize
+// Both backends build the same Args handle ([argc@+0][next index@+8],
+// then a {ptr, len} pair per argument), so counting is channel-free.
+@rsa_env_args_count(&_a0: ptr) -> u64:
+L_EA_ENTRY:
+    c = load _a0+0 as u64
+    !_a0
+    return c
+
+// std::string::String::len(&self) -> usize
+@rsa_string_len(&_a0: ptr) -> u64:
+L_SL_ENTRY:
+    n = load _a0+16 as u64
+    !_a0
+    return n
+
+// --------------------------------------------- strings (channel-free)
+
+// core::str::<impl str>::parse::<usize>(&str) -> Result<usize, ParseIntError>
+// Input is mir2sa's (bytes ptr, len) pair. The record shape mirrors what
+// the MIR reads back: tag at +0, the Ok payload at +8, the Err payload
+// at +1 (rustc packs a 1-byte ParseIntError into the padding). An empty
+// or non-decimal input is the Err variant; rsa_std does not model the
+// ParseIntError kinds yet, so the payload byte is a plain 1.
+@rsa_str_parse_usize(&_a0: ptr) -> ptr:
+L_SP_ENTRY:
+    ten = 10
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    i = 0
+    acc = 0
+    more = 0
+    p = add bp, 0
+    b = 0
+    is_d = 0
+    is_d9 = 0
+    d = 0
+    acc2 = 0
+    nonempty = 0
+    out = 0
+    jmp L_SP_TOP
+L_SP_TOP:
+    more = slt i, bl
+    br more -> L_SP_BODY, L_SP_DONE
+L_SP_BODY:
+    p = add bp, i
+    b = load p+0 as u8
+    is_d = uge b, 48
+    br is_d -> L_SP_D, L_SP_ERR
+L_SP_D:
+    is_d9 = ule b, 57
+    br is_d9 -> L_SP_DIG, L_SP_ERR
+L_SP_DIG:
+    d = sub b, 48
+    acc2 = mul acc, ten
+    acc = add acc2, d
+    i = add i, 1
+    jmp L_SP_TOP
+L_SP_DONE:
+    nonempty = ugt bl, 0
+    br nonempty -> L_SP_OK, L_SP_ERR
+L_SP_OK:
+    out = alloc 16
+    store out+0, 0 as i64
+    store out+8, acc as u64
+    jmp L_SP_OUT
+L_SP_ERR:
+    out = alloc 16
+    store out+0, 1 as i64
+    store out+1, 1 as u8
+    jmp L_SP_OUT
+L_SP_OUT:
+    !ten
+    !bp
+    !bl
+    !i
+    !acc
+    !more
+    !p
+    !b
+    !is_d
+    !is_d9
+    !d
+    !acc2
+    !nonempty
+    !_a0
+    return out
+
+// --------------------------------------------- arithmetic (checked) ----
+//
+// mir2sa lowers `a * b` with an overflow check on the u64 path to
+// `sa_num_mul_checked(a, b)` and reads the result as a 16-byte pair
+// [product@+0][overflow flag@+8] (the Assert folds the flag into a trap
+// inside sa_std when the interpreter cannot call the Zig one). rsa_std
+// owns a pure-SA implementation so both channels run: unsigned overflow is
+// exact via `a != 0 && product / a != b`.
+@rsa_mul_checked(a: u64, b: u64) -> ptr:
+L_MC_ENTRY:
+    p = mul a, b
+    az = eq a, 0
+    q = 0
+    bad = 0
+    out = 0
+    br az -> L_MC_OK, L_MC_CHK
+L_MC_CHK:
+    q = div p, a
+    bad = ne q, b
+    br bad -> L_MC_OV, L_MC_OK
+L_MC_OV:
+    out = alloc 16
+    store out+0, p as u64
+    store out+8, 1 as u64
+    jmp L_MC_OUT
+L_MC_OK:
+    out = alloc 16
+    store out+0, p as u64
+    store out+8, 0 as u64
+    jmp L_MC_OUT
+L_MC_OUT:
+    !p
+    !az
+    !q
+    !bad
+    !a
+    !b
+    return out

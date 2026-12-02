@@ -57,25 +57,53 @@ for n in "${names[@]}"; do
   # 3. mir2sa lower (UNSUPPORTED must be 0 for the subset)
   if [ -z "$fail_why" ]; then
     "$MIR2SA" lower "$d/mir.json" --out "$d/body.sa" >"$d/mir2sa.log" 2>&1 || fail_why="mir2sa"
-    grep -q "UNSUPPORTED=0" "$d/mir2sa.log" || fail_why="mir2sa-loud"
+    loud=$(grep -o "UNSUPPORTED=[0-9]*" "$d/mir2sa.log" | head -1 | grep -o "[0-9]*")
+    kinds=$(grep "UNSUPPORTED:" "$d/mir2sa.log" | sed 's/.*UNSUPPORTED: //' | awk '{print $NF}' | sed 's/.*://' | sort -u | tr '\n' ',' | sed 's/,$//')
+    loud=${loud:-0}
+    # Only the value-preserving overflow-assert fold is tolerated: it keeps
+    # the trap semantics (see tools/fieldprec-runner.sh). Any other loud
+    # reason is a blocker (never a silent pass).
+    [ "$loud" -eq 0 ] || [ "$kinds" = "OverflowAssertFolded" ] || fail_why="mir2sa-loud"
   fi
   # 4. rsa_std link (unmapped std/core callee = loud refusal)
   if [ -z "$fail_why" ]; then
-    python3 "$WT/tools/rsa-link.py" "$d/body.sa" "$d/final.sa" >"$d/link.log" 2>&1 || fail_why="link"
+    for ch in run native; do
+      python3 "$WT/tools/rsa-link.py" "$d/body.sa" "$d/final.$ch.sa" --channel "$ch" >"$d/link.$ch.log" 2>&1 || fail_why="link-$ch"
+    done
   fi
-  # 5. both sa channels must run clean and match the expected output
+  # 5. both sa channels must run clean and match the expected output. A case
+  #    may declare a single channel in `<name>.channels` ("run" or "native")
+  #    when one channel is documented as not yet covered.
+  # 4b. rejection cases: `<name>.reject` holds the message fragment the gate
+  #    must print (the sample must be REFUSED, not run).
+  if [ -f "$CORPUS/$n.reject" ]; then
+    if [ -f "$d/gate.log" ] && grep -q -f "$CORPUS/$n.reject" "$d/gate.log"; then
+      echo "$n PASS rejected $(cat "$CORPUS/$n.reject")"
+      pass=$((pass+1))
+    else
+      echo "$n FAIL expected refusal not produced"
+      head -3 "$d/gate.log" 2>/dev/null | sed 's/^/    /'
+      fail=$((fail+1))
+    fi
+    continue
+  fi
+  channels="run native"
+  [ -f "$CORPUS/$n.channels" ] && channels=$(cat "$CORPUS/$n.channels")
+  for ch in $channels; do
   if [ -z "$fail_why" ]; then
-    timeout 120 "$SA" check --no-incremental "$d/final.sa" >"$d/check.log" 2>&1 || fail_why="check"
+    timeout 120 "$SA" check --no-incremental "$d/final.$ch.sa" >"$d/check.$ch.log" 2>&1 || fail_why="$ch-check"
   fi
   if [ -z "$fail_why" ]; then
-    timeout 120 "$SA" run "$d/final.sa" >"$d/run.out" 2>"$d/run.log" || fail_why="run"
-    [ -f "$CORPUS/$n.out" ] && diff -q "$d/run.out" "$CORPUS/$n.out" >/dev/null || fail_why="run-diff"
+    if [ "$ch" = run ]; then
+      timeout 120 "$SA" run "$d/final.$ch.sa" >"$d/run.out" 2>"$d/run.log" || fail_why="run"
+    else
+      timeout 300 "$SA" build --no-incremental "$d/final.$ch.sa" -o "$d/final.bin" >"$d/build.log" 2>&1 || fail_why="build"
+      timeout 60 "$d/final.bin" >"$d/native.out" 2>"$d/native.log" || fail_why="native-run"
+    fi
+    if [ "$ch" = run ]; then got="$d/run.out"; else got="$d/native.out"; fi
+    diff -q "$got" "$CORPUS/$n.out" >/dev/null || fail_why="$ch-diff"
   fi
-  if [ -z "$fail_why" ]; then
-    timeout 300 "$SA" build --no-incremental "$d/final.sa" -o "$d/final.bin" >"$d/build.log" 2>&1 || fail_why="build"
-    timeout 60 "$d/final.bin" >"$d/native.out" 2>"$d/native.log" || fail_why="native-run"
-    diff -q "$d/native.out" "$CORPUS/$n.out" >/dev/null || fail_why="native-diff"
-  fi
+  done
   if [ -n "$fail_why" ]; then
     echo "$n FAIL at=$fail_why"
     for l in "$d"/*.log; do [ -s "$l" ] && head -3 "$l" | sed "s|^|    |"; done

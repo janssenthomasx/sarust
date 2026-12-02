@@ -1,0 +1,159 @@
+// rsa_std backend B — native channel (`sa build`).
+//
+// The native executable links sci's exported runtime archive
+// (artifacts/sa_std/libsa_std.a), whose symbols are the sa_* Zig helpers.
+// The `sys_*` primitives the interpreter dispatches as built-ins are only
+// local symbols there, so a native build cannot resolve them; this backend
+// therefore builds argv from /proc/self/cmdline through the exported fs
+// helpers. Same rsa_std surface, same Args handle layout as backend-sys.sa.
+
+@import "sa_std/io/print.sai"
+@import "sa_std/core/memory/raw.sa"
+@extern sa_std_fs_read_file(&path: ptr, path_len: u64, max_bytes: u64, &out_handle: ptr) -> i32
+@extern sa_fs_read_buffer_data(handle: u64) -> ptr
+@extern sa_fs_read_buffer_len(handle: u64) -> u64
+
+// Linux only: the argv bytes come from /proc/self/cmdline (NUL separated).
+@const RSA_PROC_CMDLINE = utf8:"/proc/self/cmdline"
+
+// std::env::args() -> Args. Handle: [argc@+0][next@+8] followed by one
+// {ptr, len} pair per argument.
+@rsa_env_args() -> ptr:
+L_NA_ENTRY:
+    one = 1
+    zero = 0
+    bpl = 21
+    bp = alloc bpl
+    call @sa_mem_copy(&bp, &RSA_PROC_CMDLINE, bpl)
+    _hc = alloc 8
+    st = call @sa_std_fs_read_file(&bp, bpl, 1048576, &_hc)
+    ok = eq st, 0
+    br ok -> L_NA_READ, L_NA_EMPTY
+L_NA_READ:
+    h = load _hc+0 as u64
+    data = call @sa_fs_read_buffer_data(h)
+    n = call @sa_fs_read_buffer_len(h)
+    jmp L_NA_COUNT
+L_NA_EMPTY:
+    data = 0
+    n = 0
+    jmp L_NA_COUNT
+L_NA_COUNT:
+    // argv count: NUL separators (a trailing NUL is not an argument)
+    c = 0
+    i = 0
+    ip = 0
+    ib = 0
+    isz = 0
+    ip2 = 0
+    ine = 0
+    sp = 0
+    sb = 0
+    sskip = 0
+    k = 0
+    lmore = 0
+    lp = 0
+    lb = 0
+    lz = 0
+    pp = 0
+    argp = 0
+    cmore = 0
+    jmore = 0
+    jmp L_NA_CTOP
+L_NA_CTOP:
+    cmore = slt i, n
+    br cmore -> L_NA_CBODY, L_NA_CDONE
+L_NA_CBODY:
+    ip = add data, i
+    ib = load ip+0 as u8
+    isz = eq ib, 0
+    br isz -> L_NA_CINC, L_NA_CNEXT
+L_NA_CINC:
+    ip2 = add i, one
+    ine = eq ip2, n
+    br ine -> L_NA_CDONE, L_NA_CNEXT
+L_NA_CNEXT:
+    i = add i, one
+    jmp L_NA_CTOP
+L_NA_CDONE:
+    // build the handle: 16-byte header + 16 bytes per argument
+    sz = add c, 1
+    tot = mul sz, 16
+    hdl = alloc tot
+    store hdl+0, c as u64
+    store hdl+8, 0 as u64
+    // walk the args, recording (ptr, len)
+    j = 0
+    base = 16
+    at = add hdl, 16
+    jmp L_NA_TOP
+L_NA_TOP:
+    jmore = slt j, c
+    br jmore -> L_NA_BODY, L_NA_OUT
+L_NA_BODY:
+    // skip a leading NUL separator
+    sp = add data, base
+    sb = load sp+0 as u8
+    sskip = eq sb, 0
+    br sskip -> L_NA_SKIP, L_NA_LEN
+L_NA_SKIP:
+    base = add base, one
+    jmp L_NA_BODY
+L_NA_LEN:
+    k = 0
+    jmp L_NA_LTOP
+L_NA_LTOP:
+    lmore = slt k, n
+    br lmore -> L_NA_LBODY, L_NA_LDONE
+L_NA_LBODY:
+    lp = add data, base
+    lp = add lp, k
+    lb = load lp+0 as u8
+    lz = eq lb, 0
+    br lz -> L_NA_LDONE, L_NA_LNEXT
+L_NA_LNEXT:
+    k = add k, one
+    jmp L_NA_LTOP
+L_NA_LDONE:
+    // pair for this argument
+    pp = add hdl, at
+    argp = add data, base
+    store pp+0, argp as ptr
+    store pp+8, k as u64
+    at = add at, 16
+    base = add base, k
+    j = add j, one
+    jmp L_NA_TOP
+L_NA_OUT:
+    !one
+    !zero
+    !bpl
+    !bp
+    !_hc
+    !st
+    !ok
+    !h
+    !data
+    !n
+    !c
+    !i
+    !ip
+    !ib
+    !isz
+    !ip2
+    !ine
+    !sp
+    !sb
+    !sskip
+    !k
+    !lp
+    !lb
+    !lz
+    !pp
+    !argp
+    !sz
+    !tot
+    !j
+    !base
+    !at
+    return hdl
