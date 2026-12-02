@@ -418,16 +418,9 @@ pub fn body_json<'tcx>(
             }
         }
         into.push_str("], \"terminator\": ");
-        let t = match &data.terminator {
-            Some(t) => &t.kind,
-            None => {
-                into.push_str("{\"kind\": \"Return\"}");
-                into.push_str("}");
-                continue;
-            }
-        };
+        let t = &data.terminator.kind;
         match t {
-            TerminatorKind::Goto { target } => {
+            TerminatorKind::Goto { target, .. } => {
                 write!(into, "{{\"kind\": \"Goto\", \"target\": \"{}\"}}", bb_name(*target)).unwrap();
             }
             TerminatorKind::SwitchInt { discr, targets } => {

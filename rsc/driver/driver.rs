@@ -22,7 +22,7 @@ extern crate rustc_ast;
 extern crate rustc_abi;
 extern crate rustc_span;
 
-use rustc_driver::{Callbacks, Compilation, run_compiler};
+use rustc_driver::{Callbacks, Compilation, compiler_entrypoint};
 use rustc_hir::def::DefKind;
 use rustc_interface::interface::Compiler;
 use rustc_middle::ty::TyCtxt;
@@ -101,5 +101,5 @@ fn main() {
         i += 1;
     }
     let mut cb = RscCallbacks { out };
-    run_compiler(&rustc_args, &mut cb);
+    compiler_entrypoint(&rustc_args, &mut cb);
 }
