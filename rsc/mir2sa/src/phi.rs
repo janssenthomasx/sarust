@@ -535,6 +535,38 @@ pub fn rewrite_rvalue(
                     return None;
                 }
                 let ty = phi.get(base)?;
+                // Scalar phi base, plain whole-place shared borrow: the
+                // phi temp would hold the VALUE, and render.rs lowers
+                // `&temp` to the value itself as an address (the
+                // interpreter coerces `&reg` into the value; the linker's
+                // `&` -> `add` rewrite keeps that meaning), so the
+                // callee's first load traps InvalidAddress -- the
+                // loop-print defect (shared borrow of a spilled loop
+                // variable in the exit println). The value's canonical
+                // address is its spill slot: borrow the slot itself, no
+                // load. The linker's `add` rewrite marks the result
+                // interior, so the borrow-end release is a no-op and the
+                // slot stays alive until the function-exit free.
+                // Pointer bases keep the temp path: the temp holds the
+                // pointer, so `&temp` is the same address (exact).
+                // Projected / fat borrows keep the temp path too: their
+                // projection applies to the loaded value, not the slot.
+                if ty != "ptr"
+                    && *off == 0
+                    && *off2 == 0
+                    && !*deref
+                    && !*deref_first
+                    && !*deref_last
+                    && pty.is_none()
+                    && ridx.is_none()
+                    && !*rfat
+                {
+                    return Some((
+                        Rvalue::Ref { place: spill_slot(base), mut_: *mut_, via: via.clone(), zst: *zst, off: *off, off2: *off2, deref: *deref, deref_first: *deref_first, pty: pty.clone(), proj_loud: *proj_loud, deref_last: *deref_last, idx: ridx.clone(), idx_size: *ridx_size, idx_const: *ridx_const, idx_fe: *ridx_fe, fat: *rfat },
+                        loads,
+                        frees,
+                    ));
+                }
                 let temp = format!("_phi_{}_{}", bid, *idx);
                 *idx += 1;
                 loads.push(format!("{} = load {}+0 as {}", temp, spill_slot(base), ty));
@@ -703,6 +735,34 @@ mod phi_tests {
         assert_eq!(loads.len(), 1);
         assert!(frees.is_empty(), "borrowed temp is drop glue's");
         assert!(matches!(out, Rvalue::Ref { place, .. } if place == "_phi_bb3_0"));
+    }
+
+    #[test]
+    fn scalar_phi_ref_borrows_slot() {
+        // Loop-print defect: a shared borrow of a spilled scalar loop
+        // variable must hand out the spill slot's address, not the
+        // loaded value as an address (which traps InvalidAddress at the
+        // callee's first load).
+        let rv = Rvalue::Ref { place: "__PHI__:_1".to_string(), mut_: false, via: None, zst: false , off: 0, off2: 0, deref: false, deref_first: false, proj_loud: false , pty: None , deref_last: false , idx: None, idx_size: 0, idx_const: None, idx_fe: None, fat: false};
+        let mut idx = 0;
+        let (out, loads, frees) =
+            rewrite_rvalue(&rv, &phi_map(), "bb4", &mut idx, true).unwrap();
+        assert!(loads.is_empty(), "no value load for a slot borrow");
+        assert!(frees.is_empty());
+        assert!(matches!(out, Rvalue::Ref { place, .. } if place == "_1_spill"));
+    }
+
+    #[test]
+    fn scalar_phi_ref_projected_keeps_temp() {
+        // A projected scalar borrow keeps the old temp path: the
+        // projection applies to the loaded value, not the slot.
+        let rv = Rvalue::Ref { place: "__PHI__:_1".to_string(), mut_: false, via: None, zst: false , off: 8, off2: 0, deref: false, deref_first: false, proj_loud: false , pty: None , deref_last: false , idx: None, idx_size: 0, idx_const: None, idx_fe: None, fat: false};
+        let mut idx = 0;
+        let (out, loads, frees) =
+            rewrite_rvalue(&rv, &phi_map(), "bb4", &mut idx, true).unwrap();
+        assert_eq!(loads, vec!["_phi_bb4_0 = load _1_spill+0 as i32"]);
+        assert!(frees.is_empty());
+        assert!(matches!(out, Rvalue::Ref { place, .. } if place == "_phi_bb4_0"));
     }
 
     #[test]
