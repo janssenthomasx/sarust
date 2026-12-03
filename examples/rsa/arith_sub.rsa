@@ -1,0 +1,4 @@
+fn main() {
+    let m = 10 - 3;
+    println!("m={}", m);
+}

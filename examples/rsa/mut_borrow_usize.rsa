@@ -1,0 +1,8 @@
+fn set(x: &mut usize) {
+    *x = 7;
+}
+fn main() {
+    let mut n: usize = 1;
+    set(&mut n);
+    println!("n={}", n);
+}

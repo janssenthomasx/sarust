@@ -77,9 +77,12 @@ MAP = [
     (r"^std_string_String_len$", "rsa_string_len", ["&"]),
     (r"^core_str_impl_str_parse_usize$", "rsa_str_parse_usize", ["&"]),
     (r"^core_str_impl_str_parse_i32$", "rsa_str_parse_i32", ["&"]),
-    # mir2sa lowers the checked u64 arithmetic to the sa_std Zig externs; the
+    # mir2sa lowers the checked i64 arithmetic to the sa_std Zig externs; the
     # interpreter cannot call those, so the link step routes them to rsa_std's
-    # own pure-SA implementations (the same shape mir2sa reads back).
+    # own pure-SA implementations (same (i64, i64) -> i64 contract, traps
+    # on overflow).
+    (r"^sa_num_add_checked$", "rsa_add_checked", ["", ""]),
+    (r"^sa_num_sub_checked$", "rsa_sub_checked", ["", ""]),
     (r"^sa_num_mul_checked$", "rsa_mul_checked", ["", ""]),
     (r"^std_env_args$", "rsa_env_args", []),
     (r"^std_env_Args_as_std_iter_Iterator_count$", "rsa_env_args_count", ["&"]),

@@ -147,12 +147,20 @@ L_SP_OUT:
 
 // --------------------------------------------- arithmetic (checked) ----
 //
-// mir2sa lowers `a * b` with an overflow check on the u64 path to
-// `sa_num_mul_checked(a, b)` and reads the result as a 16-byte pair
-// [product@+0][overflow flag@+8] (the Assert folds the flag into a trap
-// inside sa_std when the interpreter cannot call the Zig one). rsa_std
-// owns a pure-SA implementation so both channels run: unsigned overflow is
-// exact via `a != 0 && product / a != b`.
+// mir2sa lowers `a + b` / `a - b` / `a * b` with an overflow check to
+// `sa_num_add_checked` / `sa_num_sub_checked` / `sa_num_mul_checked`
+// (sa_std/core/num/num.sai: (i64, i64) -> i64, traps on overflow; the Zig
+// reference uses @addWithOverflow/@subWithOverflow/@mulWithOverflow plus
+// a trap, and mir2sa folds the following Overflow assert). The interpreter
+// cannot call the Zig externs, so rsa_std owns pure-SA implementations
+// with the same contract: the value itself is returned, overflow traps
+// with panic(1801/1802/1803). (An earlier `@rsa_mul_checked` returned a
+// 16-byte [product][flag] pair instead -- that mismatched the caller's
+// i64 expectation, so `6 * 7` printed a heap pointer (2024162384) instead
+// of 42; fixed here, REPORT section 5 (5).) i32 operands arrive as
+// 64-bit registers, so the check runs on i64: an i32 overflow that fits
+// in i64 is not trapped, exactly as on the native channel where the same
+// call reaches the Zig helper.
 // <str as std::string::ToString>::to_string(&str) -> String
 // Input is mir2sa's (bytes ptr, len) pair. The bytes are copied into a
 // fresh buffer (the caller's literal buffer is released after the call),
@@ -234,36 +242,84 @@ L_UOB_OUT:
     !_a0
     return v
 
-@rsa_mul_checked(a: u64, b: u64) -> ptr:
+@rsa_add_checked(a: i64, b: i64) -> i64:
+L_AC_ENTRY:
+    s = add a, b
+    aneg = slt a, 0
+    bneg = slt b, 0
+    sneg = slt s, 0
+    same = eq aneg, bneg
+    diff = ne sneg, aneg
+    br same -> L_AC_CHK, L_AC_OK
+L_AC_CHK:
+    br diff -> L_AC_OVF, L_AC_OK
+L_AC_OVF:
+    panic(1801)
+L_AC_OK:
+    !aneg
+    !bneg
+    !sneg
+    !same
+    !diff
+    !a
+    !b
+    return s
+
+@rsa_sub_checked(a: i64, b: i64) -> i64:
+L_SC_ENTRY:
+    s = sub a, b
+    aneg = slt a, 0
+    bneg = slt b, 0
+    sneg = slt s, 0
+    same = eq aneg, bneg
+    diff = ne sneg, aneg
+    br same -> L_SC_OK, L_SC_CHK
+L_SC_CHK:
+    br diff -> L_SC_OVF, L_SC_OK
+L_SC_OVF:
+    panic(1802)
+L_SC_OK:
+    !aneg
+    !bneg
+    !sneg
+    !same
+    !diff
+    !a
+    !b
+    return s
+
+@rsa_mul_checked(a: i64, b: i64) -> i64:
 L_MC_ENTRY:
     p = mul a, b
     az = eq a, 0
+    an1 = eq a, -1
+    bz = eq b, 0
+    peqb = eq p, b
     q = 0
     bad = 0
-    out = 0
     br az -> L_MC_OK, L_MC_CHK
 L_MC_CHK:
-    q = div p, a
+    br an1 -> L_MC_N1, L_MC_DIV
+L_MC_N1:
+    br bz -> L_MC_OK, L_MC_N1B
+L_MC_N1B:
+    br peqb -> L_MC_OVF, L_MC_OK
+L_MC_DIV:
+    q = sdiv p, a
     bad = ne q, b
-    br bad -> L_MC_OV, L_MC_OK
-L_MC_OV:
-    out = alloc 16
-    store out+0, p as u64
-    store out+8, 1 as u64
-    jmp L_MC_OUT
+    br bad -> L_MC_OVF, L_MC_OK
+L_MC_OVF:
+    panic(1803)
 L_MC_OK:
-    out = alloc 16
-    store out+0, p as u64
-    store out+8, 0 as u64
-    jmp L_MC_OUT
-L_MC_OUT:
-    !p
     !az
+    !an1
+    !bz
+    !peqb
     !q
     !bad
     !a
     !b
-    return out
+    return p
 
 // <Result<String, VarError>>::is_ok(&self) -> bool
 // The env Result is a plain-tag record [tag: i64][payload: ptr] (tag 0 =

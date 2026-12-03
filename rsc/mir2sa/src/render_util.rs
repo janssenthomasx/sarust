@@ -384,22 +384,24 @@ pub fn operand_index(op: &Operand) -> Option<IndexProj<'_>> {
 /// SA type of the cell an address-taken scalar local needs, or None when
 /// the borrow is not that shape.
 ///
-/// Gates (all must hold): immutable borrow (`&mut` of a scalar would let
-/// the callee write through the cell while the register keeps the old
-/// value -- that stays on the old `&reg` path), whole-local borrow (no
-/// field offset, no deref, no projection) and a SCALAR referent. The
-/// referent type comes from the function's `local_types` map -- a
-/// register-backed local (heap/local buffer) does not need a cell, so a
-/// non-scalar type keeps the old path.
+/// Gates (all must hold): whole-local borrow (no field offset, no deref,
+/// no projection) and a SCALAR referent. The referent type comes from the
+/// function's `local_types` map -- a register-backed local (heap/local
+/// buffer) does not need a cell, so a non-scalar type keeps the old path.
+/// Both `&` and `&mut` borrows materialize a cell (REPORT section 5 (5)):
+/// an immutable borrow is exact as a copy-in cell (borrowck guarantees
+/// the target cannot be written while it is live); a `&mut` borrow's cell
+/// is written through by the callee, and lower.rs copies it back into the
+/// source register when the borrow ends, so the register never keeps a
+/// stale value.
 pub fn ref_cell_ty(
     place: &str,
-    mut_: bool,
     off: u64,
     deref: bool,
     pty: Option<&str>,
     local_types: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
-    if mut_ || off != 0 || deref || pty.as_deref() == Some("buf") {
+    if off != 0 || deref || pty.as_deref() == Some("buf") {
         return None;
     }
     let ty = local_types.get(place)?;

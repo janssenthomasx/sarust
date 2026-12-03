@@ -74,10 +74,105 @@ pub fn spill_placeholder(
     }
 }
 
+/// `&mut`-scalar refcell borrowers (REPORT section 5 (5)): borrower reg ->
+/// (source local, cell reg, SA scalar type). Filled while rendering, from
+/// the `// mut-borrow` cell triple render.rs emits; read at every point a
+/// borrower is ended, so the cell's (possibly written) value is copied back
+/// into the source before any later read of it.
+pub type MutCellMap = std::collections::BTreeMap<String, (String, String, String)>;
+
+/// Parse one `&mut`-scalar refcell triple out of a rendered rvalue's text:
+/// the `// mut-borrow` marker, then `<cell> = alloc 8`,
+/// `store <cell>+0, <src> as <ty>`, `<borrower> = add <cell>, 0`.
+/// Returns (borrower, source, cell, type). None when the text is not that
+/// shape (immutable borrows, aggregates, and non-borrow rvalues all
+/// return None).
+pub fn parse_mut_refcell(text: &str) -> Option<(String, String, String, String)> {
+    let mut cell: Option<String> = None;
+    let mut src: Option<String> = None;
+    let mut ty: Option<String> = None;
+    let mut found = false;
+    for l in text.lines().map(str::trim) {
+        if l.starts_with("// mut-borrow") {
+            found = true;
+            continue;
+        }
+        if !found || l.starts_with("//") {
+            continue;
+        }
+        if cell.is_none() {
+            if let Some((lhs, rhs)) = l.split_once(" = ") {
+                if rhs.trim() == "alloc 8" {
+                    cell = Some(lhs.trim().to_string());
+                    continue;
+                }
+            }
+            return None;
+        }
+        if src.is_none() {
+            if let Some(rest) = l.strip_prefix("store ") {
+                if let Some((addr, val)) = rest.split_once(", ") {
+                    if addr.trim() == format!("{}+0", cell.as_ref().unwrap()) {
+                        if let Some((s, t)) = val.split_once(" as ") {
+                            src = Some(s.trim().to_string());
+                            ty = Some(t.trim().to_string());
+                            continue;
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some((lhs, rhs)) = l.split_once(" = ") {
+            if rhs.trim() == format!("add {}, 0", cell.as_ref().unwrap()) {
+                return Some((lhs.trim().to_string(), src?, cell?, ty?));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Copy-back lines for a `&mut`-scalar refcell borrower that has just been
+/// ended (the caller already emitted `!borrower`, so its source is
+/// unlocked); the cell stays alive until the function's exit frees it.
+/// Reloads the source from the cell so later reads see writes made through
+/// the borrow. A spilled source's canonical value lives in its spill slot,
+/// so the slot is refreshed too (reads of a spilled local reload from the
+/// slot, while `&`-borrows read the register -- both must agree).
+fn mut_copyback_lines(
+    reg: &str,
+    mut_cells: &MutCellMap,
+    spill: &crate::spill::SpillMap,
+) -> Vec<String> {
+    let Some((src, cell, ty)) = mut_cells.get(reg) else {
+        return vec![];
+    };
+    let mut v = vec![format!("    {} = load {}+0 as {}", src, cell, ty)];
+    if spill.contains_key(src.as_str()) {
+        v.push(format!(
+            "    store {}+0, {} as {}",
+            crate::spill::spill_slot(src),
+            src,
+            ty
+        ));
+    }
+    v
+}
+
 /// Phase-5 end lines for one JoinEnd, plus the spill-slot free when
-/// the ended register is spilled (see the 30 leak note above).
-fn join_end_lines(e: &crate::borrow_end::JoinEnd, spill: &crate::spill::SpillMap) -> Vec<String> {
+/// the ended register is spilled (see the 30 leak note above). A
+/// `&mut`-scalar refcell borrower also copies its cell back into the
+/// source after the free (see mut_copyback_lines).
+fn join_end_lines(
+    e: &crate::borrow_end::JoinEnd,
+    spill: &crate::spill::SpillMap,
+    mut_cells: &MutCellMap,
+) -> Vec<String> {
     let mut v = e.lines();
+    if let crate::borrow_end::JoinEnd::Free(r) = e {
+        v.append(&mut mut_copyback_lines(r, mut_cells, spill));
+    }
     if spill.contains_key(e.reg()) {
         v.push(format!("    !{}_spill", e.reg()));
     }
@@ -277,6 +372,10 @@ pub fn lower_function_with_layouts(
     let spill = build_spill(&f.blocks, &f.local_types);
     let spilled: std::collections::BTreeSet<String> = spill.keys().cloned().collect();
     let borrow_plan = crate::borrow_end::plan_drops(&f.blocks, &doms, &spilled);
+    // `&mut`-scalar refcell borrowers (REPORT section 5 (5)): filled
+    // while rendering Assign statements (parse_mut_refcell on the
+    // rendered text), read at borrower-end points for the copy-back.
+    let mut mut_cells: MutCellMap = MutCellMap::new();
     // Direct buffer defs (192 field-0 rule): locals whose def directly
     // binds a buffer pointer — multi-elem Aggregate, Repeat, or a Use
     // of a buf-typed operand (deref share / field slot load).
@@ -508,6 +607,16 @@ pub fn lower_function_with_layouts(
                                     if spill.contains_key(r) {
                                         out.push(format!("    !{}_spill", r));
                                     }
+                                    // `&mut`-scalar refcell (REPORT
+                                    // section 5 (5)): the borrow dies at
+                                    // this store, so flush its cell into
+                                    // the source before any later read.
+                                    // (No copy-back on `before` ends: the
+                                    // store that follows overwrites the
+                                    // source directly.)
+                                    for l in mut_copyback_lines(r, &mut_cells, &spill) {
+                                        out.push(l);
+                                    }
                                 }
                             }
                             continue;
@@ -629,6 +738,12 @@ pub fn lower_function_with_layouts(
                         } else {
                             render_rvalue(rvalue, dest, dest_place.as_deref(), unsup, &b.id, &mut mv_idx, &cmap, &spill, &agg_copy, &f.local_types)
                         };
+                        // `&mut`-scalar refcell (REPORT section 5 (5)):
+                        // remember borrower -> (source, cell, type) so
+                        // the borrow's end can copy the cell back.
+                        if let Some((b, s, c, t)) = parse_mut_refcell(&line) {
+                            mut_cells.insert(b, (s, c, t));
+                        }
                         for l in line.split('\n') {
                             // \u{1} marks a block label: SA requires
                             // column 0, while every other render line is
@@ -736,6 +851,9 @@ pub fn lower_function_with_layouts(
             for r in ends {
                 if !early.contains(r) {
                     out.push(format!("    !{}", r));
+                    for l in mut_copyback_lines(r, &mut_cells, &spill) {
+                        out.push(l);
+                    }
                 }
             }
         }
@@ -748,6 +866,9 @@ pub fn lower_function_with_layouts(
             for r in ends {
                 if !early.contains(r) {
                     out.push(format!("    !{}", r));
+                    for l in mut_copyback_lines(r, &mut_cells, &spill) {
+                        out.push(l);
+                    }
                 }
             }
         }
@@ -761,7 +882,7 @@ pub fn lower_function_with_layouts(
                 if early.contains(e.reg()) {
                     continue;
                 }
-                for l in join_end_lines(e, &spill) {
+                for l in join_end_lines(e, &spill, &mut_cells) {
                     out.push(l);
                 }
             }
@@ -1394,7 +1515,7 @@ pub fn lower_function_with_layouts(
                     if early.contains(e.reg()) {
                         continue;
                     }
-                    for l in join_end_lines(e, &spill) {
+                    for l in join_end_lines(e, &spill, &mut_cells) {
                         lines.insert(pos + k, l);
                         k += 1;
                     }
@@ -1606,7 +1727,7 @@ pub fn lower_function_with_layouts(
                         if early.contains(e2.reg()) {
                             continue;
                         }
-                        for l in join_end_lines(e2, &spill) {
+                        for l in join_end_lines(e2, &spill, &mut_cells) {
                             inserts.entry(pos).or_default().push(l);
                         }
                     }

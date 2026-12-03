@@ -297,10 +297,13 @@ pub fn render_rvalue(
             // `5` becomes the address 5 -> InvalidAddress on the callee's
             // first load). The referent therefore needs a real cell: copy
             // the current value in and hand out its address. Immutable
-            // borrows only -- borrowck guarantees the target cannot be
-            // written while the borrow is live, so a copy-in cell is exact
-            // (a `&mut` scalar borrow stays loud; see render_util::ref_cell).
-            if let Some(ty) = crate::render_util::ref_cell_ty(place, *mut_, *off, *deref, pty.as_deref(), local_types) {
+            // borrows are exact as copy-in cells (borrowck guarantees the
+            // target cannot be written while the borrow is live); a
+            // `&mut` borrow also materializes a cell, and lower.rs copies
+            // the cell back into the source register when the borrow ends
+            // (REPORT section 5 (5)), so a write through the cell is
+            // visible to later reads of the source.
+            if let Some(ty) = crate::render_util::ref_cell_ty(place, *off, *deref, pty.as_deref(), local_types) {
                 let cell = format!("_refcell_{}_{}", bid, *mv_idx);
                 *mv_idx += 1;
                 lines.push(format!("{} = alloc 8", cell));

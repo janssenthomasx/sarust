@@ -1304,4 +1304,31 @@ mod tests {
         // Unsized/fn-ptr coercions stay loud.
         assert!(lower_cast("PointerCoercion(Unsize, Implicit)", "&", "&'_ str").is_none());
     }
+
+    #[test]
+    fn mut_refcell_parse() {
+        // REPORT section 5 (5): the `&mut`-scalar cell triple parses back
+        // to (borrower, source, cell, type); anything else returns None.
+        let text = r#"// mut-borrow (Phase1: & + Referee)
+_refcell_bb0_0 = alloc 8
+store _refcell_bb0_0+0, _1 as i32
+_3 = add _refcell_bb0_0, 0"#;
+        assert_eq!(
+            crate::lower::parse_mut_refcell(text),
+            Some((
+                "_3".to_string(),
+                "_1".to_string(),
+                "_refcell_bb0_0".to_string(),
+                "i32".to_string()
+            ))
+        );
+        // Immutable borrow: no marker, no triple.
+        let imm = r#"_refcell_bb1_0 = alloc 8
+store _refcell_bb1_0+0, _1 as i32
+_7 = add _refcell_bb1_0, 0"#;
+        assert_eq!(crate::lower::parse_mut_refcell(imm), None);
+        // Non-borrow rvalue.
+        assert_eq!(crate::lower::parse_mut_refcell("_1 = 41"), None);
+    }
+
 }
