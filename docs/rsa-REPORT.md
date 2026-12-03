@@ -158,7 +158,7 @@ argc 样例 `std::env::args().count()`：解释器通道 `argc=0`（无参运行
    `run native`，argc 样例双通道绿。注意：计数是用户参数个数（不含
    argv[0]），与 run 通道的 `sys_argc()` 口径一致；`/proc/self/cmdline` 的
    NUL 计数天然少算一个（末尾 NUL 不计），正好抵掉 argv[0]。
-4. ~~**env（环境变量）**~~ —— **已修，2026-12-03，提交 f47135a，见第 10 节**。
+4. ~~**env（环境变量）**~~ —— **已修，2026-12-03，提交 c74dd54，见第 10 节**。
    修法：`tools/rsa-std/backend-sastd.sa` 原生 `rsa_env_var`（`sa_env_get` +
    `sa_env_buffer_data/len` 读 registry 句柄）与
    `tools/rsa-std/backend-sys.sa` 解释器 `rsa_env_var`（读
@@ -357,7 +357,7 @@ eb30593 的 diff 可见：
 ## 10. 第 5 节 (4) 落地记录（2026-12-03，ruili）
 
 ### 结论先行
-(4) env 已修，提交 f47135a（本地提交，未推送）。9 个 env 样例双通道全绿；
+(4) env 已修，提交 c74dd54（本地提交，未推送）。9 个 env 样例双通道全绿；
 全量 e2e **PASS=24 FAIL=0**（基线 15 + env 9）；mir2sa 单元测试 **194 passed,
 0 failed**（基线 191 + 本轮新增 3 个：清理区 switch、move_frees 跳过
 spill-stored、`^` spill-stored）。本轮工作由主会话 env 子代理与一个中继巡查
