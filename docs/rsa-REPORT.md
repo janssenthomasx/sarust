@@ -713,3 +713,69 @@ sci、未碰 SAB：
   的借用（`&mut p.inner`，字段类型非标量）仍走老路径；以上形状未做复现，
   需用时另起。
 - checked 算术的 i32 溢出不 trap（见 §11），与原生通道一致，留作已知限制。
+
+## 13. 循环体内 &mut 借用落地记录（2026-12-03，ruili）
+
+### 结论先行
+- 循环体内 `&mut` 借用修完：定性提交 b4155ca（样例先入仓），修复提交
+  396b46d（`rsc/mir2sa/src/phi.rs` +60，本地提交、不 push）。
+- 修前/修后同一批样例同一跑法：修前 PASS=0 FAIL=2（`InvalidAddress`），
+  修后 PASS=3 FAIL=0；全量 e2e PASS=41 FAIL=0，mir2sa 单元测试 197/197。
+
+### 最小复现与修前失败证据
+- 样例（b4155ca 入仓，`examples/rsa/`）：`mut_borrow_loop`（循环体内
+  `bump(&mut n)`，`n=42 i=3`）、`mut_borrow_loop_ctl`（借用在循环前创建、
+  循环体内使用，同值 `n=42 i=3`）、`mut_borrow_cross_block`（跨块借用，
+  `n=42`）。
+- b4155ca 定性时：loop 双通道皆败（解释器 `InvalidAddress`、原生
+  SIGSEGV）；loop_ctl 同样双通道败，说明不是“循环体内创建”特有，而是
+  “循环携带变量（phi）的借用”问题；cross_block 当时已 PASS。
+- 本轮修前复核（同一跑法，`git stash` 撤掉修复后跑）：
+  `bash tools/rsa-e2e.sh mut_borrow_loop mut_borrow_loop_ctl` →
+  `PASS=0 FAIL=2`，日志见 `InvalidAddress`
+  （`/media/vdb/rsa-work/loop-phi-failbefore-20261203.log`）。
+  修后同一批加 cross_block：`PASS=3 FAIL=0`（`n=42 i=3` / `n=42 i=3` /
+  `n=42`）。
+
+### 定位：phi 临时量存的是值，不是地址
+- 循环携带变量在 mir2sa 里以 phi 形态出现；`rewrite_rvalue` 对
+  `&__PHI__:_1` 的旧路径是先 `load` 出值放进 `_phi_bbN_M` 临时量，再
+  `&temp`。但 render 把 `&reg` 降为值本身作地址（解释器把 `&reg` 强制
+  当地址、链接器的 `&` → `add` 改写保留该含义），于是被调函数的首次
+  load 拿到的地址就是数值本身，trap `InvalidAddress`；原生通道则
+  SIGSEGV。
+- 值的规范地址是它的 spill 槽：直接借槽本身，不 load。链接器的 `add`
+  改写把结果标为 interior，借用结束的释放是 no-op，槽活到函数出口的
+  free，不会像字段借用那轮一样被提前释放。
+
+### 修法（文件级，相对 HEAD b4155ca，提交 396b46d）
+- `rsc/mir2sa/src/phi.rs`（+60）：`rewrite_rvalue` 的 `Ref` 分支里，标量
+  phi 基、整位 plain 借用（`ty != "ptr"` 且 `off == 0`、`off2 == 0`、
+  非 deref、`pty`/`idx` 皆无、非 fat）直接返回
+  `Rvalue::Ref { place: spill_slot(base), ... }`，不产生 load/free。
+- 保持老路径的三种形状：指针基（临时量里存的就是指针，`&temp` 即同一
+  地址，精确）、带投影的借用（投影作用于 load 出的值，不作用于槽）、
+  fat 借用。
+- 单元测试 +2：`scalar_phi_ref_borrows_slot`（借槽、无 load/free）、
+  `scalar_phi_ref_projected_keeps_temp`（投影走老临时量路径）。
+
+### 回归样例（3 个，全部双通道 run+build，修前 2 个 FAIL）
+- `mut_borrow_loop`：`n=42 i=3`。
+- `mut_borrow_loop_ctl`：`n=42 i=3`。
+- `mut_borrow_cross_block`：`n=42`（修前已过，作回归对照）。
+
+### 落地内容（文件级，相对 HEAD b4155ca，提交 396b46d）
+- `rsc/mir2sa/src/phi.rs`（+60）：修复本体 + 2 个单元测试。
+- 样例 3 对（`.rsa` + `.out`）已在 b4155ca 入仓，本轮未新增样例。
+全量验证：`bash tools/rsa-e2e.sh` PASS=41 FAIL=0
+（`/media/vdb/rsa-work/e2e-full5-20261203.log`）；mir2sa 单元测试
+197 passed, 0 failed。修前/修后对照日志：
+`/media/vdb/rsa-work/loop-phi-failbefore-20261203.log`。
+
+### 剩余卡点与下一步
+- §5 五条至此全部修完；循环体与跨块两项未练形态现已闭合（循环体修完、
+  跨块本来就过）。
+- 邻接缺口（只记账，不扩范围、不修）：`Rvalue::RawPtr` 的 phi 改写未测，
+  本轮修复只覆盖 `Rvalue::Ref` 分支；需用时另起最小复现。
+- 第 12 节留下的其他已知限制不变：嵌套字段借用（`off2 != 0`）、deref
+  链、聚合类型字段本身的借用仍走老路径；i32 checked 算术溢出不 trap。
