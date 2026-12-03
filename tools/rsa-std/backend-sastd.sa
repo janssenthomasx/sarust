@@ -10,7 +10,7 @@
 @import "sa_std/io/print.sai"
 @import "sa_std/core/memory/raw.sa"
 @extern sa_std_fs_read_file(&path: ptr, path_len: u64, max_bytes: u64, &out_handle: ptr) -> i32
-@extern sa_fs_read_buffer_data(handle: u64) -> ptr
+@extern sa_fs_read_buffer_data(handle: u64) -> &ptr
 @extern sa_fs_read_buffer_len(handle: u64) -> u64
 
 // Linux only: the argv bytes come from /proc/self/cmdline (NUL separated).
@@ -22,7 +22,7 @@
 L_NA_ENTRY:
     one = 1
     zero = 0
-    bpl = 21
+    bpl = 18
     bp = alloc bpl
     call @sa_mem_copy(&bp, &RSA_PROC_CMDLINE, bpl)
     _hc = alloc 8
@@ -71,7 +71,9 @@ L_NA_CBODY:
 L_NA_CINC:
     ip2 = add i, one
     ine = eq ip2, n
-    br ine -> L_NA_CDONE, L_NA_CNEXT
+    br ine -> L_NA_CDONE, L_NA_CINC_COUNT
+L_NA_CINC_COUNT:
+    c = add c, one
 L_NA_CNEXT:
     i = add i, one
     jmp L_NA_CTOP
@@ -84,8 +86,8 @@ L_NA_CDONE:
     store hdl+8, 0 as u64
     // walk the args, recording (ptr, len)
     j = 0
-    base = 16
-    at = add hdl, 16
+    base = 0
+    at = 16
     jmp L_NA_TOP
 L_NA_TOP:
     jmore = slt j, c
@@ -137,23 +139,77 @@ L_NA_OUT:
     !n
     !c
     !i
-    !ip
     !ib
     !isz
     !ip2
     !ine
-    !sp
     !sb
     !sskip
     !k
-    !lp
     !lb
     !lz
-    !pp
-    !argp
     !sz
     !tot
     !j
     !base
     !at
     return hdl
+
+// ---- std::fs::read_to_string(&str) -> Result<String, io::Error> ----------
+// Native channel: same Result record as backend-sys.sa ([tag][payload],
+// tag 0 = Ok with the String at +0, tag -1 (niche) = Err with the error
+// record at +8), built over the exported fs helpers instead of the
+// interpreter's sys_read_file builtin. First real user of
+// sa_std_fs_read_file beyond argv (REPORT section 5 (3) left the handle
+// semantics open); if the handle comes back empty this shows up as a
+// native-channel diff, not a silent pass.
+@rsa_read_to_string(&_a0: ptr) -> ptr:
+L_RT_ENTRY:
+    one = 1
+    zero = 0
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    _hc = alloc 8
+    st = call @sa_std_fs_read_file(&bp, bl, 1048576, &_hc)
+    ok = eq st, 0
+    br ok -> L_RT_READ, L_RT_ERR
+L_RT_READ:
+    h = load _hc+0 as u64
+    data = call @sa_fs_read_buffer_data(h)
+    n = call @sa_fs_read_buffer_len(h)
+    b = alloc n
+    call @sa_mem_copy(&b, &data, n)
+    s = alloc 24
+    store s+0, ^b as ptr
+    store s+8, n as u64
+    store s+16, n as u64
+    out = alloc 16
+    store out+0, ^s as ptr
+    store out+8, 0 as u64
+    !one
+    !zero
+    !bp
+    !bl
+    !_hc
+    !st
+    !ok
+    !h
+    !data
+    !n
+    !_a0
+    return out
+L_RT_ERR:
+    out = alloc 16
+    store out+0, -1 as i64
+    e = alloc 16
+    store e+0, 1 as i64
+    store out+8, ^e as ptr
+    !one
+    !zero
+    !bp
+    !bl
+    !_hc
+    !st
+    !ok
+    !_a0
+    return out

@@ -5,7 +5,7 @@ use crate::asm::{asm_inout_passthrough, asm_mov_copy, is_plain_local};
 use crate::const_util::routed_static_cell;
 use crate::mir::*;
 use crate::render::*;
-use crate::render_util::{assert_panic_code, assign_loud_const, build_constmap, call_sig_loud, const_needs_loud, flat_comment, is_overflow_assert, loud_const_kind, loud_const_kind_call, loud_operand_reason, render_call_arg, render_operand, sa_ident, sa_label, unreachable_panic_code};
+use crate::render_util::{assert_panic_code, assign_loud_const, build_constmap, call_sig_loud, const_needs_loud, flat_comment, is_overflow_assert, loud_const_kind, loud_const_kind_call, loud_operand_reason, render_call_arg, render_operand, resume_panic_code, sa_ident, sa_label, unreachable_panic_code};
 use crate::spill::{build_spill, spill_slot};
 
 /// Placeholder bind for loud paths: an unbound dest gets `= 0` so
@@ -178,6 +178,70 @@ fn field_zero_load(
         s.push_str(&format!("\n{} = alloc 8\nstore {}+0, {} as {}", slot, slot, dest, t));
     }
     Some(s)
+}
+
+/// Variant-conditional drop (REPORT section 5 (1)): a Drop of an enum
+/// local that sits on one arm of a SwitchInt on that local's discriminant,
+/// where another arm goes straight to the Drop's target (a Return block).
+/// MIR drops the enum only on the live-variant arm because the other
+/// variant's payload was moved out and dropped separately; in SA the local
+/// is a heap cell, so freeing it on one arm only makes the merge see
+/// Consumed vs Active (PhiStateConflict). The cell is not freed on this
+/// arm: it stays Active on both paths and `exit_frees` releases it once
+/// at the Return merge (under-freeing is safe; the payloads are dropped
+/// where MIR says). Returns true when the Drop's `!place` must be
+/// deferred to the merge.
+fn drop_is_variant_conditional(f: &Function, bi: usize, place: &str, target: &str) -> bool {
+    // The merge target must be a Return block (the cell's release is
+    // deferred to the exit free there).
+    let Some(tbi) = f.blocks.iter().position(|b| b.id == target) else {
+        return false;
+    };
+    if !matches!(f.blocks[tbi].terminator, Term::Return { .. }) {
+        return false;
+    }
+    // The discriminant of `place` must be computed somewhere in this
+    // function (the switch below is on that discriminant).
+    let discr_of_place = f.blocks.iter().any(|b| {
+        b.statements.iter().any(|st| match st {
+            Stmt::Assign {
+                rvalue: Rvalue::Discriminant { place: p, .. },
+                ..
+            } => p == place,
+            _ => false,
+        })
+    });
+    if !discr_of_place {
+        return false;
+    }
+    let my_id = &f.blocks[bi].id;
+    f.blocks.iter().any(|s| match &s.terminator {
+        Term::SwitchInt {
+            targets, otherwise, ..
+        } => {
+            let hits_drop = targets.iter().any(|(_, t)| t == my_id);
+            let hits_merge = targets.iter().any(|(_, t)| t == target);
+            if !hits_drop || !hits_merge {
+                return false;
+            }
+            // No other arm of the switch may drop `place` itself: then
+            // both paths to the merge would consume it and skipping
+            // this arm would create the conflict instead of fixing it.
+            let arm_drops_place = |id: &str| -> bool {
+                match f.blocks.iter().find(|b| b.id == id) {
+                    Some(b) => matches!(&b.terminator, Term::Drop { place: p, .. } if p == place),
+                    None => false,
+                }
+            };
+            if arm_drops_place(otherwise) {
+                return false;
+            }
+            targets
+                .iter()
+                .all(|(_, t)| t == my_id || t == target || !arm_drops_place(t))
+        }
+        _ => false,
+    })
 }
 
 pub fn lower_function_with_layouts(
@@ -464,7 +528,7 @@ pub fn lower_function_with_layouts(
                     let phi_place_loud = matches!(
                         rvalue,
                         Rvalue::Ref { place, .. }
-                            | Rvalue::Discriminant { place }
+                            | Rvalue::Discriminant { place, .. }
                             | Rvalue::RawPtr { place, .. }
                         if crate::phi::phi_place(place).is_some()
                     );
@@ -483,7 +547,7 @@ pub fn lower_function_with_layouts(
                         // one loud marker, then the placeholder path below.
                         let base = match rvalue {
                             Rvalue::Ref { place, .. }
-                            | Rvalue::Discriminant { place }
+                            | Rvalue::Discriminant { place, .. }
                             | Rvalue::RawPtr { place, .. } => {
                                 crate::phi::phi_place(place).unwrap_or("?")
                             }
@@ -535,9 +599,38 @@ pub fn lower_function_with_layouts(
                         for l in &phi_loads {
                             out.push(format!("    {}", l));
                         }
-                        let line = render_rvalue(rvalue, dest, dest_place.as_deref(), unsup, &b.id, &mut mv_idx, &cmap, &spill, &agg_copy, &f.local_types);
+                        // Cleanup-block discriminant (REPORT section 5 (1)):
+                        // a block unreachable from the entry is only
+                        // reachable via unwinding, which SA does not model,
+                        // but the Referee still scans it past a `return`,
+                        // so loading the (already freed) enum place would
+                        // trap UseAfterMove. The discriminant value only
+                        // steers switches inside the cleanup region (all
+                        // arms end in Resume/panic or omitted drops), so
+                        // bind a constant instead of loading the place.
+                        let line = if !reachable.contains(&bi)
+                            && matches!(rvalue, Rvalue::Discriminant { .. })
+                        {
+                            cmap.insert(dest.clone(), "0".to_string());
+                            let mut ls = vec![format!("{} = 0", dest)];
+                            if let Some(t) = spill.get(dest) {
+                                let slot = spill_slot(dest);
+                                ls.push(format!("{} = alloc 8", slot));
+                                ls.push(format!("store {}+0, {} as {}", slot, dest, t));
+                            }
+                            ls.join("\n")
+                        } else {
+                            render_rvalue(rvalue, dest, dest_place.as_deref(), unsup, &b.id, &mut mv_idx, &cmap, &spill, &agg_copy, &f.local_types)
+                        };
                         for l in line.split('\n') {
-                            out.push(format!("    {}", l));
+                            // \u{1} marks a block label: SA requires
+                            // column 0, while every other render line is
+                            // statement-indented.
+                            if let Some(label) = l.strip_prefix('\u{1}') {
+                                out.push(label.to_string());
+                            } else {
+                                out.push(format!("    {}", l));
+                            }
                         }
                         for t in &phi_frees {
                             out.push(format!("    !{}", t));
@@ -761,8 +854,10 @@ pub fn lower_function_with_layouts(
                 }
             }
             Term::Resume => {
+                // Numeric code, not a string panic: `sa build` rejects
+                // `panic("unwind-resume")` with bare InvalidOperand.
                 out.push("    // MIR Resume (cleanup path)".to_string());
-                out.push("    panic(\"unwind-resume\")".to_string());
+                out.push(format!("    panic({})", resume_panic_code(&b.id)));
             }
             Term::Call { func, func_raw, args, dest, target, sig } => {
                 // Phi rewrite (C2): conflict call args become slot loads.
@@ -946,6 +1041,13 @@ pub fn lower_function_with_layouts(
                     // path already freed this place and the unwind path never
                     // runs, so no second `!p` (Referee scans past `return`).
                     out.push(format!("    // cleanup drop {} (omitted: main path owns the release)", place));
+                } else if drop_is_variant_conditional(f, bi, place, target) {
+                    // Variant-conditional drop (REPORT section 5 (1)): the
+                    // enum is dropped only on the live-variant arm, but in
+                    // SA the local is a heap cell, so `!place` here makes
+                    // the merge see Consumed vs Active (PhiStateConflict).
+                    // The cell is freed once at the Return merge instead.
+                    out.push(format!("    // deferred drop {} (variant-conditional: freed once at the return merge)", place));
                 } else {
                     // Borrow-end (see borrow_end.rs): NLL-dead borrowers end
                     // here so `!p` doesn't trap BorrowConflict. Unresolvable
@@ -1600,7 +1702,7 @@ fn mentions(rvalue: &crate::mir::Rvalue, d: &str) -> bool {
         Rvalue::Use { op } => op_hit(op, d),
         Rvalue::Ref { place, .. } => place == d,
         Rvalue::RawPtr { place, .. } => place == d,
-        Rvalue::Discriminant { place } => place == d,
+        Rvalue::Discriminant { place, .. } => place == d,
         Rvalue::Aggregate { elems, .. } => elems.iter().any(|e| op_hit(e, d)),
         Rvalue::Call { args, .. } => args.iter().any(|e| op_hit(e, d)),
         _ => false,

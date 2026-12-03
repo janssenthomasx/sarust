@@ -447,7 +447,7 @@ pub fn version_function(f: &Function) -> Function {
                             rewrite_operand(op, bi, pos, &numbered, &inn)
                         }
                         Rvalue::ThreadLocal { .. } => {}
-                        Rvalue::Discriminant { place } => {
+                        Rvalue::Discriminant { place, .. } => {
                             // Conflict places keep their kind: the phi
                             // marker lets lower() resolve (slot load) or
                             // go loud, instead of losing the rvalue shape.

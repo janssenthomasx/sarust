@@ -1,7 +1,7 @@
 //! mir2sa::render.
 use crate::asm::{cast_dst_short, lower_cast, CastLower};
 use crate::const_util::{repeat_plan, sa_scalar_ty};
-use crate::layout::{lower_adt_init, lower_array_init, tls_key};
+use crate::layout::{lower_adt_init_tagged, lower_array_init, tls_key};
 use crate::mir::*;
 use crate::render_util::*;
 
@@ -32,7 +32,7 @@ pub fn build_agg_copy(blocks: &[Block]) -> AggCopyMap {
     let mut map = AggCopyMap::new();
     for b in blocks {
         for st in &b.statements {
-            let Stmt::Assign { dest, dest_place: Some(_), rvalue: Rvalue::Aggregate { elems, layout } } = st else {
+            let Stmt::Assign { dest, dest_place: Some(_), rvalue: Rvalue::Aggregate { elems, layout, .. } } = st else {
                 continue;
             };
             if elems.len() < 2 {
@@ -567,9 +567,96 @@ pub fn render_rvalue(
                 }
             }
         }
-        Rvalue::Discriminant { place } => {
-            // Tag lives at offset 0 (mirrors SetDisc `store +0`).
-            format!("{} = load {}+0 as i64", dest, place)
+        Rvalue::Discriminant { place, tag } => {
+            let mut lines = Vec::new();
+            match tag {
+                None => {
+                    // Tag lives at offset 0 (mirrors SetDisc `store +0`).
+                    lines.push(format!("{} = load {}+0 as i64", dest, place));
+                }
+                Some(t) => {
+                    let loaded = format!("_ndisc_{}_{}", bid, mv_idx);
+                    *mv_idx += 1;
+                    let lt = match t.size {
+                        1 => "i8",
+                        2 => "i16",
+                        4 => "i32",
+                        8 => "i64",
+                        _ => "i64",
+                    };
+                    lines.push(format!("{} = load {}+{} as {}", loaded, place, t.offset, lt));
+                    if let (Some(niche_start), Some(first), Some(last)) =
+                        (t.niche_start, t.niche_first, t.niche_last)
+                    {
+                        let untagged = t.untagged_variant.unwrap_or(0);
+                        let done = format!("dndone_{}_{}", bid, mv_idx);
+                        *mv_idx += 1;
+                        let fallback = format!("dnnext_{}_{}", bid, *mv_idx);
+                        *mv_idx += 1;
+                        // Tagged variants, in order. Each check's `br`
+                        // targets the next check's label (or the fallback
+                        // for the last one); every label is emitted below.
+                        // The old code reassigned `next` inside the loop,
+                        // so the first `br` jumped to a label that was
+                        // never emitted and `sa run` failed with
+                        // InvalidInstruction on the untagged (Ok) path.
+                        let tagged: Vec<u32> =
+                            (first..=last).filter(|v| *v != untagged).collect();
+                        let mut check_labels: Vec<String> = Vec::new();
+                        for variant in &tagged {
+                            check_labels.push(format!(
+                                "dnnext_{}_{}_{}",
+                                bid, mv_idx, variant
+                            ));
+                            *mv_idx += 1;
+                        }
+                        for (i, variant) in tagged.iter().enumerate() {
+                            if i > 0 {
+                                lines.push(format!("\u{1}L_{}:", check_labels[i]));
+                            }
+                            let cond = format!("dndisc_{}_{}_{}", bid, mv_idx, variant);
+                            *mv_idx += 1;
+                            let hit = format!("dnhit_{}_{}_{}", bid, mv_idx, variant);
+                            *mv_idx += 1;
+                            let tag_value =
+                                (niche_start as u128 + (*variant - first) as u128) as u64;
+                            // SA integer literals are signed i64: a niche
+                            // value above i64::MAX (e.g. the String null
+                            // niche 2^64-1) must be written as -1.
+                            let tag_lit = if tag_value > i64::MAX as u64 {
+                                format!("{}", tag_value as i64)
+                            } else {
+                                format!("{}", tag_value)
+                            };
+                            lines.push(format!("{} = eq {}, {}", cond, loaded, tag_lit));
+                            let next = if i + 1 < tagged.len() {
+                                check_labels[i + 1].clone()
+                            } else {
+                                fallback.clone()
+                            };
+                            lines.push(format!("br {} -> L_{}, L_{}", cond, hit, next));
+                            lines.push(format!("\u{1}L_{}:", hit));
+                            lines.push(format!("{} = {}", dest, variant));
+                            lines.push(format!("jmp L_{}", done));
+                        }
+                        // Any value not matching a tagged niche variant is
+                        // the untagged variant (its payload IS the value).
+                        lines.push(format!("\u{1}L_{}:", fallback));
+                        lines.push(format!("{} = {}", dest, untagged));
+                        lines.push(format!("\u{1}L_{}:", done));
+                    } else {
+                        // Direct tag: the MIR discriminant value is the
+                        // stored tag word itself.
+                        lines.push(format!("{} = {}", dest, loaded));
+                    }
+                }
+            }
+            if let Some(t) = spill.get(dest) {
+                let slot = crate::spill::spill_slot(dest);
+                lines.push(format!("{} = alloc 8", slot));
+                lines.push(format!("store {}+0, {} as {}", slot, dest, t));
+            }
+            lines.join("\n")
         }
         Rvalue::RawPtr { place, off, off2, deref, deref_first, deref_last, pty, .. } => {
             // Index-ref: same element-address rule as Ref.
@@ -631,25 +718,41 @@ pub fn render_rvalue(
             // Lowered to the shared registry (sci/sa_std/thread_local.sai).
             format!("// thread-local registry slot\n{} = call @sa_thread_local_slot({})", dest, tls_key(def))
         }
-        Rvalue::Aggregate { elems, layout } => {
-            if elems.is_empty() {
-                format!("// zero-elem aggregate (unit/niche; tag via SetDisc when present)\n{} = 0", dest)
-            } else if elems.len() == 1 {
+        Rvalue::Aggregate { elems, layout, tag, .. } => {
+            let tagged = tag.is_some();
+            if elems.is_empty() && !tagged {
+                return format!(
+                    "// zero-elem aggregate (unit/niche; tag via SetDisc when present)\n{} = 0",
+                    dest
+                );
+            }
+            if elems.is_empty() && tagged {
+                if let Some(place) = dest_place {
+                    if let Some(mut lines) = lower_adt_init_tagged(bid, dest, place, elems, layout.as_ref(), tag.as_ref()) {
+                        crate::spill::spill_slot_lines(&mut lines, bid, spill);
+                        if let Some(ty) = spill.get(dest) {
+                            let slot = crate::spill::spill_slot(dest);
+                            lines.push(format!("{} = alloc 8", slot));
+                            lines.push(format!("store {}+0, {} as {}", slot, dest, ty));
+                        }
+                        return lines.join("\n");
+                    }
+                }
+                return format!(
+                    "// zero-elem aggregate (unit/niche; tag via SetDisc when present)\n{} = 0",
+                    dest
+                );
+            }
+            if elems.len() == 1 && !tagged {
                 // Field-precision: a projected elem loads its field
                 // value (a spill reload would bind the base pointer).
                 let mut s = if crate::render_util::operand_is_projected(&elems[0]) {
                     let lines = crate::render_util::field_value_into(
                         &elems[0], dest, bid, mv_idx,
                     );
-                    format!(
-                        "// single-elem aggregate (field)\n{}",
-                        lines.join("\n")
-                    )
+                    format!("// single-elem aggregate (field)\n{}", lines.join("\n"))
                 } else if let Some(t) = spill_reg(&elems[0], spill) {
-                    format!(
-                        "// single-elem aggregate (spill reload)\n{} = {}",
-                        dest, t
-                    )
+                    format!("// single-elem aggregate (spill reload)\n{} = {}", dest, t)
                 } else {
                     format!("// single-elem aggregate (exact)\n{} = {}", dest, render_operand(&elems[0]))
                 };
@@ -664,38 +767,36 @@ pub fn render_rvalue(
                 s
             } else if let Some(place) = dest_place {
                 // Array fast path first (exact [T; N] all-const, incl. ManuallyDrop backing).
-                if let Some(mut lines) = lower_array_init(bid, place, elems) {
-                    crate::spill::spill_slot_lines(&mut lines, bid, spill);
-                    // uam-tail: a spilled multi-elem Aggregate dest
-                    // keeps its own slot too, so later field Copy or
-                    // Move uses reload instead of moving the buffer.
-                    if let Some(ty) = spill.get(dest) {
-                        let slot = crate::spill::spill_slot(dest);
-                        lines.push(format!("{} = alloc 8", slot));
-                        lines.push(format!("store {}+0, {} as {}", slot, dest, ty));
+                let array_lines = if tagged { None } else { lower_array_init(bid, place, elems) };
+                let mut lines = match array_lines.or_else(|| {
+                    lower_adt_init_tagged(bid, dest, place, elems, layout.as_ref(), tag.as_ref())
+                }) {
+                    Some(lines) => lines,
+                    None => {
+                        let e: Vec<String> = elems.iter().map(render_operand).collect();
+                        unsup.push(format!("{}:{} Aggregate", bid, dest));
+                        return format!(
+                            "// UNSUPPORTED aggregate -> {} @ {}: {}",
+                            dest,
+                            place.trim(),
+                            e.join(", ")
+                        );
                     }
-                    lines.join("\n")
-                } else if let Some(mut lines) = lower_adt_init(bid, dest, place, elems, layout.as_ref()) {
-                    crate::spill::spill_slot_lines(&mut lines, bid, spill);
-                    // uam-tail: a spilled multi-elem Aggregate dest
-                    // keeps its own slot too, so later field Copy or
-                    // Move uses reload instead of moving the buffer.
-                    if let Some(ty) = spill.get(dest) {
-                        let slot = crate::spill::spill_slot(dest);
-                        lines.push(format!("{} = alloc 8", slot));
-                        lines.push(format!("store {}+0, {} as {}", slot, dest, ty));
-                    }
-                    lines.join("\n")
-                } else {
-                    let e: Vec<String> = elems.iter().map(render_operand).collect();
-                    unsup.push(format!("{}:{} Aggregate", bid, dest));
-                    format!("// UNSUPPORTED multi-elem aggregate -> {} @ {}: {}",
-                            dest, place.trim(), e.join(", "))
+                };
+                crate::spill::spill_slot_lines(&mut lines, bid, spill);
+                // uam-tail: a spilled multi-elem Aggregate dest
+                // keeps its own slot too, so later field Copy or
+                // Move uses reload instead of moving the buffer.
+                if let Some(ty) = spill.get(dest) {
+                    let slot = crate::spill::spill_slot(dest);
+                    lines.push(format!("{} = alloc 8", slot));
+                    lines.push(format!("store {}+0, {} as {}", slot, dest, ty));
                 }
+                lines.join("\n")
             } else {
                 let e: Vec<String> = elems.iter().map(render_operand).collect();
                 unsup.push(format!("{}:{} Aggregate", bid, dest));
-                format!("// UNSUPPORTED multi-elem aggregate -> {}: {}", dest, e.join(", "))
+                format!("// UNSUPPORTED aggregate -> {}: {}", dest, e.join(", "))
             }
         }
         Rvalue::Unsupported { text } => {
@@ -726,6 +827,7 @@ mod render_tests {
                         Operand::Move { place: "_11".to_string() , off: 0, off2: 0, deref: false, deref_first: false, pty: None, proj_loud: false , deref_last: false },
                     ],
                     layout: Some(crate::mir::AdtLayout { size: 16, offsets: vec![0, 8] }),
+                    variant: None, tag: None,
                 },
             }],
             terminator: Term::Goto { target: "bb3".to_string() },
@@ -766,6 +868,7 @@ mod render_tests {
                         Operand::Const { value: "Val(1)".to_string(), str_bytes: None, str_len: None, static_bytes: None, static_size: None },
                     ],
                     layout: Some(crate::mir::AdtLayout { size: 16, offsets: vec![0, 8] }),
+                    variant: None, tag: None,
                 },
             }],
             terminator: Term::Return { ret: None },

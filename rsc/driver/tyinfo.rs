@@ -1,10 +1,84 @@
 //! rsc_driver::tyinfo.
 use crate::util::{local_name, trunc};
+use rustc_abi::{HasDataLayout, TagEncoding, VariantIdx, Variants};
 use rustc_middle::mir::interpret::GlobalId;
 use rustc_middle::mir::{Body, Const, ConstOperand, Operand, Place};
 use rustc_middle::ty::{ConstKind, Mutability, Ty, TyCtxt, TyKind};
 use rustc_middle::ty;
 use rustc_span::DUMMY_SP;
+
+/// SA-side description of an enum's tag field, shared by the Aggregate
+/// (construct) and Discriminant (test) JSON records. `offset`/`size` are
+/// the raw byte offset and width of the tag cell; `value` is the in-memory
+/// tag for the aggregate's variant (None for an implicitly encoded niche
+/// variant, which writes no tag). `untagged_variant` and the `niche_*`
+/// fields let mir2sa decode a niche-encoded discriminant instead of
+/// comparing the raw tag word against the variant index.
+#[derive(Debug, Clone)]
+pub struct EnumTag {
+    pub offset: u64,
+    pub size: u64,
+    pub value: Option<u64>,
+    pub untagged_variant: Option<u32>,
+    pub niche_start: Option<u64>,
+    pub niche_first: Option<u32>,
+    pub niche_last: Option<u32>,
+}
+
+/// The tag layout of enum `ty` (None for non-enums or when the layout is
+/// unavailable). `variant` selects the aggregate tag value; discriminant
+/// extraction passes None.
+pub fn enum_tag_info<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    variant: Option<VariantIdx>,
+) -> Option<EnumTag> {
+    let typing_env = ty::TypingEnv::fully_monomorphized();
+    let layout = tcx
+        .layout_of(ty::PseudoCanonicalInput { typing_env, value: ty })
+        .ok()?;
+    let (tag, tag_encoding, tag_field, _variant_count) = match layout.variants {
+        Variants::Multiple { tag, tag_encoding, tag_field, .. } => (tag, tag_encoding, tag_field, 0),
+        _ => return None,
+    };
+    let offset = layout.fields.offset(tag_field.as_usize()).bytes();
+    let size = tag.primitive().size(tcx.data_layout()).bytes();
+    let (untagged_variant, niche_start, niche_first, niche_last) = match tag_encoding {
+        TagEncoding::Direct => (None, None, None, None),
+        TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => (
+            Some(untagged_variant.as_u32()),
+            Some(niche_start as u64),
+            Some(niche_variants.start.as_u32()),
+            Some(niche_variants.last.as_u32()),
+        ),
+    };
+    let value = match variant {
+        Some(variant_idx) => match tag_encoding {
+            TagEncoding::Direct => {
+                let discr = ty.discriminant_for_variant(tcx, variant_idx)?;
+                Some(discr.val as u64)
+            }
+            TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                if variant_idx == untagged_variant {
+                    None
+                } else {
+                    let relative = variant_idx.as_u32() - niche_variants.start.as_u32();
+                    Some((niche_start as u64) + relative as u64)
+                }
+            }
+        },
+        None => None,
+    };
+    Some(EnumTag {
+        offset,
+        size,
+        value,
+        untagged_variant,
+        niche_start,
+        niche_first,
+        niche_last,
+    })
+}
 
 /// Resolve a MIR const to a `Const::Val` when possible.
 ///

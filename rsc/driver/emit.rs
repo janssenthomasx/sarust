@@ -1,9 +1,9 @@
 //! rsc_driver::emit.
 use crate::place::{place_name, place_via};
-use crate::tyinfo::{aggregate_layout, fn_operand_sig, operand_ty_short, place_proj, resolve_const, static_init_bytes, str_const_bytes, ty_sa_sig_opt};
+use crate::tyinfo::{aggregate_layout, enum_tag_info, fn_operand_sig, operand_ty_short, place_proj, resolve_const, static_init_bytes, str_const_bytes, ty_sa_sig_opt};
 use crate::util::{bb_name, esc, local_name, sanitize, trunc};
 use rustc_ast::ast::InlineAsmTemplatePiece;
-use rustc_middle::mir::{Body, BorrowKind, Const, ConstOperand, InlineAsmOperand, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
+use rustc_middle::mir::{AggregateKind, Body, BorrowKind, Const, ConstOperand, InlineAsmOperand, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{ConstKind, TyCtxt, TyKind};
 use rustc_middle::ty;
 use std::fmt::Write as _;
@@ -148,6 +148,9 @@ pub fn rvalue_json<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     layout: Option<&(u64, Vec<u64>)>,
+    variant: Option<u32>,
+    tag: Option<&crate::tyinfo::EnumTag>,
+    discr_tag: Option<&crate::tyinfo::EnumTag>,
     into: &mut String,
 ) {
     match rv {
@@ -225,7 +228,7 @@ pub fn rvalue_json<'tcx>(
             esc(&operand_ty_short(tcx, body, op), into);
             into.push_str("\"}");
         }
-        Rvalue::Aggregate(_kind, ops) => {
+        Rvalue::Aggregate(kind, ops) => {
             into.push_str("{\"kind\": \"Aggregate\", \"elems\": [");
             for (i, o) in ops.iter().enumerate() {
                 if i > 0 {
@@ -244,11 +247,54 @@ pub fn rvalue_json<'tcx>(
                 }
                 into.push_str("]}");
             }
+            if let Some(v) = variant {
+                write!(into, ", \"variant\": {}", v).unwrap();
+            }
+            if let Some(t) = tag {
+                into.push_str(", \"tag\": {\"offset\": ");
+                write!(into, "{}", t.offset).unwrap();
+                write!(into, ", \"size\": {}", t.size).unwrap();
+                if let Some(v) = t.value {
+                    write!(into, ", \"value\": {}", v).unwrap();
+                }
+                if let Some(v) = t.untagged_variant {
+                    write!(into, ", \"untagged\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_start {
+                    write!(into, ", \"niche_start\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_first {
+                    write!(into, ", \"niche_first\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_last {
+                    write!(into, ", \"niche_last\": {}", v).unwrap();
+                }
+                into.push_str("}");
+            }
             into.push('}');
         }
         Rvalue::Discriminant(p) => {
             let (s, _) = place_name(p);
-            write!(into, "{{\"kind\": \"Discriminant\", \"place\": \"{}\"}}", s).unwrap();
+            write!(into, "{{\"kind\": \"Discriminant\", \"place\": \"{}\"", s).unwrap();
+            if let Some(t) = discr_tag {
+                into.push_str(", \"tag\": {\"offset\": ");
+                write!(into, "{}", t.offset).unwrap();
+                write!(into, ", \"size\": {}", t.size).unwrap();
+                if let Some(v) = t.untagged_variant {
+                    write!(into, ", \"untagged\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_start {
+                    write!(into, ", \"niche_start\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_first {
+                    write!(into, ", \"niche_first\": {}", v).unwrap();
+                }
+                if let Some(v) = t.niche_last {
+                    write!(into, ", \"niche_last\": {}", v).unwrap();
+                }
+                into.push_str("}");
+            }
+            into.push_str("}");
         }
         other => {
             into.push_str("{\"kind\": \"Unsupported\", \"text\": \"");
@@ -381,14 +427,51 @@ pub fn body_json<'tcx>(
                     into.push_str("\", \"dest_place\": \"");
                     esc(&full, into);
                     into.push_str("\", \"rvalue\": ");
-                    // p_layout v2 goes only on multi-operand aggregates.
+                    // p_layout v2 and the enum tag ride on every ADT
+                    // aggregate; the tag alone also describes an empty
+                    // payload (e.g. Ok(())), so it cannot be gated on
+                    // arity > 1.
+                    let agg_variant = match rv {
+                        Rvalue::Aggregate(kind, _) => match kind.as_ref() {
+                            AggregateKind::Adt(_, variant_idx, ..) => Some(*variant_idx),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let agg_tag_owned = match (rv, agg_variant) {
+                        (Rvalue::Aggregate(kind, _), Some(variant_idx))
+                            if matches!(kind.as_ref(), AggregateKind::Adt(_, _, ..)) =>
+                        {
+                            let ty = place.ty(&body.local_decls, tcx).ty;
+                            enum_tag_info(tcx, ty, Some(variant_idx))
+                        }
+                        _ => None,
+                    };
                     let layout = match rv {
-                        Rvalue::Aggregate(kind, ops) if ops.len() > 1 => {
+                        Rvalue::Aggregate(kind, ops) => {
                             aggregate_layout(tcx, param_env, body, kind, place, ops.len())
                         }
                         _ => None,
                     };
-                    rvalue_json(rv, tcx, body, layout.as_ref(), into);
+                    let discr_tag_owned = match rv {
+                        Rvalue::Discriminant(p) => {
+                            let ty = p.ty(&body.local_decls, tcx).ty;
+                            enum_tag_info(tcx, ty, None)
+                        }
+                        _ => None,
+                    };
+                    let agg_tag = agg_tag_owned.as_ref();
+                    let discr_tag = discr_tag_owned.as_ref();
+                    rvalue_json(
+                        rv,
+                        tcx,
+                        body,
+                        layout.as_ref(),
+                        agg_variant.map(|v| v.as_u32()),
+                        agg_tag,
+                        discr_tag,
+                        into,
+                    );
                     into.push('}');
                 }
                 StatementKind::StorageLive(l) => {

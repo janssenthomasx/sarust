@@ -1,0 +1,9 @@
+fn show() -> Result<(), std::io::Error> {
+    let s = std::fs::read_to_string("/tmp/rsa-fixture.txt")?;
+    println!("len={}", s.len());
+    Ok(())
+}
+
+fn main() {
+    let _ = show();
+}

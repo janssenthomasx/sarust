@@ -239,6 +239,18 @@ pub fn unreachable_panic_code(bid: &str) -> u32 {
     1600 + (n % 100)
 }
 
+/// Panic code for MIR `Resume` terminators (cleanup path). 1700 range,
+/// distinct from Unreachable (1600 range). Numeric, because `sa build`
+/// rejects a string panic operand (`panic("unwind-resume")` -> bare
+/// `error: InvalidOperand` at build, while check/run accept it).
+pub fn resume_panic_code(bid: &str) -> u32 {
+    let n: u32 = bid
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap_or(0);
+    1700 + (n % 100)
+}
+
 /// Decimal text for a scalar const value (`Val(Scalar(0x..), TY)` or `N_TY`
 /// or bare bool), or None for non-scalars (slices, unevaluated, ZST…) and
 /// floats (no verified float-literal shape yet — stays loud, never guessed).

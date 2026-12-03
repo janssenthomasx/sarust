@@ -1,0 +1,9 @@
+fn show() -> Result<(), std::num::ParseIntError> {
+    let n = "42".parse::<usize>()?;
+    println!("n={}", n);
+    Ok(())
+}
+
+fn main() {
+    let _ = show();
+}

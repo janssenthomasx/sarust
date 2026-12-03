@@ -1,0 +1,7 @@
+fn main() {
+    let r: Result<usize, u8> = Ok(7);
+    match r {
+        Ok(n) => println!("ok={}", n),
+        Err(_) => println!("err"),
+    }
+}

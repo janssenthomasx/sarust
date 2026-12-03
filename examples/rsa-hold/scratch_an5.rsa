@@ -1,0 +1,8 @@
+fn show() -> Result<(), std::env::VarError> {
+    let _v = std::env::var("RSA_AN")?;
+    println!("set={}", _v.len());
+    Ok(())
+}
+fn main() {
+    let _ = show();
+}

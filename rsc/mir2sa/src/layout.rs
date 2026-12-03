@@ -1,6 +1,6 @@
 //! mir2sa::layout.
 use crate::const_util::{array_elem_size, const_array_elem, const_elem_ty, sa_scalar_ty, scalar_hex_value};
-use crate::mir::{AdtLayout, Operand, STR_INLINE_MAX};
+use crate::mir::{AdtLayout, EnumTag, Operand, STR_INLINE_MAX};
 use crate::render_util::field_value_named;
 
 /// `(((*_46).1: ...).0: [i32; 3])` lowers to sla-style `alloc` + `store`
@@ -62,7 +62,24 @@ pub fn lower_adt_init(
     elems: &[Operand],
     layout: Option<&AdtLayout>,
 ) -> Option<Vec<String>> {
-    if elems.len() < 2 {
+    lower_adt_init_tagged(bid, dest, dest_place, elems, layout, None)
+}
+
+/// Same as `lower_adt_init`, plus an enum tag record (`tag` is present
+/// only for enum aggregates). A tagged aggregate may carry fewer payload
+/// fields than two (or none at all): the tag is the whole value then.
+pub fn lower_adt_init_tagged(
+    bid: &str,
+    dest: &str,
+    dest_place: &str,
+    elems: &[Operand],
+    layout: Option<&AdtLayout>,
+    tag: Option<&EnumTag>,
+) -> Option<Vec<String>> {
+    if elems.is_empty() && tag.is_none() {
+        return None;
+    }
+    if elems.len() == 1 && tag.is_none() {
         return None;
     }
     let mut plans: Vec<FieldPlan> = Vec::with_capacity(elems.len());
@@ -154,7 +171,27 @@ pub fn lower_adt_init(
         v1_total = align_agg_offset(v1_total, p.align_size());
         v1_total += p.size();
     }
-    if v1_total == 0 {
+    let tag_write = match tag {
+        Some(tag) => {
+            let sa_ty = match tag.size {
+                1 => "i8",
+                2 => "i16",
+                4 => "i32",
+                8 => "i64",
+                _ => return None,
+            };
+            match tag.value {
+                // SA literals are signed i64: a niche tag value above
+                // i64::MAX (e.g. the String null niche 2^64-1) is
+                // written as -1, matching the runtime's own store.
+                Some(value) => Some((tag.offset, value as i64, sa_ty)),
+                None => None,
+            }
+        }
+        None => None,
+    };
+    let tag_end = tag.map(|t| t.offset + t.size).unwrap_or(0);
+    if v1_total == 0 && tag_end == 0 {
         // All fields zero-sized: no storage, bind a null marker (exact).
         return Some(vec![
             format!("// aggregate Adt init @ {} (all fields zero-sized)", dest_place.trim()),
@@ -181,13 +218,23 @@ pub fn lower_adt_init(
             (off, v1, "p_layout v1: sla tuple/struct ABI")
         }
     };
-    // Never under-allocate against the heuristic (e.g. Move slots assumed 8B
-    // while the true field is smaller); over-allocation is harmless slack.
     let total = v1_total.max(total);
+    let total = total.max(tag.as_ref().map_or(0, |t| (t.offset + t.size) as usize));
+    let total = if total == 0 { tag.map_or(0, |t| t.size as usize) } else { total };
     let base = format!("_agg_{}", bid);
+    let origin_comment = match tag {
+        Some(t) if t.value.is_some() => {
+            format!("{} ({}; enum tag {} store)", origin, dest_place.trim(), t.offset)
+        }
+        Some(_) => format!("{} ({}; niche-encoded tag via payload)", origin, dest_place.trim()),
+        None => format!("{} ({})", origin, dest_place.trim()),
+    };
     let mut lines = pre;
-    lines.push(format!("// aggregate Adt init @ {} ({})", dest_place.trim(), origin));
+    lines.push(format!("// aggregate Adt init @ {}", origin_comment));
     lines.push(format!("{} = alloc {}", base, total));
+    if let Some((off, value, sa_ty)) = tag_write {
+        lines.push(format!("store {}+{}, {} as {}", base, off, value, sa_ty));
+    }
     for (i, p) in plans.iter().enumerate() {
         match p {
             FieldPlan::Store { text: Some(v), sa_ty, .. } => {

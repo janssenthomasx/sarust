@@ -544,7 +544,7 @@ pub fn build_spill(
                                 Rvalue::Repeat { op, .. } => {
                                     count_operand(&mut total_uses, op);
                                 }
-                                Rvalue::Ref { place, .. } | Rvalue::Discriminant { place } | Rvalue::RawPtr { place, .. } => {
+                                Rvalue::Ref { place, .. } | Rvalue::Discriminant { place, .. } | Rvalue::RawPtr { place, .. } => {
                                     count_place(&mut total_uses, place);
                                 }
                                 _ => {}
@@ -748,7 +748,7 @@ pub fn dead_locals(blocks: &[crate::mir::Block], n_params: usize) -> BTreeSet<St
                             }
                         }
                         Rvalue::Ref { place, .. }
-                        | Rvalue::Discriminant { place }
+                        | Rvalue::Discriminant { place, .. }
                         | Rvalue::RawPtr { place, .. } => {
                             if defined.contains(place.as_str()) {
                                 read.insert(place.clone());
@@ -947,6 +947,7 @@ mod spill_tests {
                             Operand::Const { value: "Val(Scalar(0x00000005), i32)".to_string(), str_bytes: None, str_len: None, static_bytes: None, static_size: None },
                         ],
                         layout: Some(crate::mir::AdtLayout { size: 8, offsets: vec![0, 4] }),
+                        variant: None, tag: None,
                     },
                 },
                 Stmt::Assign {
@@ -1094,6 +1095,8 @@ mod spill_tests {
                         rvalue: Rvalue::Aggregate {
                             elems: vec![Operand::Move { place: "_25".to_string() , off: 0, off2: 0, deref: false, deref_first: false, pty: None, proj_loud: false , deref_last: false }],
                             layout: None,
+                            variant: None,
+                            tag: None,
                         },
                     },
                 ],
@@ -1119,6 +1122,8 @@ mod spill_tests {
             &Rvalue::Aggregate {
                 elems: vec![Operand::Move { place: "_25".to_string() , off: 0, off2: 0, deref: false, deref_first: false, pty: None, proj_loud: false , deref_last: false }],
                 layout: None,
+                variant: None,
+                tag: None,
             },
             "_24", Some("_24"), &mut unsup, "bb0", &mut idx,
             &std::collections::HashMap::new(), &m, &std::collections::BTreeMap::new(),
@@ -1146,6 +1151,8 @@ mod spill_tests {
                     rvalue: Rvalue::Aggregate {
                         elems: vec![Operand::Move { place: "_78".to_string() , off: 0, off2: 0, deref: false, deref_first: false, pty: None, proj_loud: false , deref_last: false }],
                         layout: None,
+                        variant: None,
+                        tag: None,
                     },
                 },
             ],
@@ -1386,7 +1393,7 @@ mod spill_tests {
                 Stmt::Assign {
                     dest: "_3".to_string(),
                     dest_place: Some("_3".to_string()),
-                    rvalue: Rvalue::Discriminant { place: "_4".to_string() },
+                    rvalue: Rvalue::Discriminant { place: "_4".to_string(), tag: None },
                 },
                 Stmt::SetDisc { place: "_4".to_string(), variant: 1, place_full: None },
             ],

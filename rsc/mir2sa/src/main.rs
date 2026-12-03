@@ -140,7 +140,7 @@ fn cmd_coverage(args: &[String]) -> ExitCode {
                         let phi_place_fails = matches!(
                             rvalue,
                             Rvalue::Ref { place, .. }
-                                | Rvalue::Discriminant { place }
+                                | Rvalue::Discriminant { place, .. }
                                 | Rvalue::RawPtr { place, .. }
                             if crate::phi::phi_place(place).is_some()
                         );
@@ -177,7 +177,7 @@ fn cmd_coverage(args: &[String]) -> ExitCode {
                                     Operand::Const { value, .. } => repeat_plan(value, len).is_none(),
                                     _ => true,
                                 },
-                                Rvalue::Aggregate { elems, layout } if elems.len() > 1 => match dest_place {
+                                Rvalue::Aggregate { elems, layout, .. } if elems.len() > 1 => match dest_place {
                                     Some(p) => {
                                         lower_array_init(&b.id, p, elems).is_none()
                                             && lower_adt_init(&b.id, dest, p, elems, layout.as_ref()).is_none()

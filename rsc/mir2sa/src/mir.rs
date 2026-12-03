@@ -77,6 +77,29 @@ pub struct AdtLayout {
     pub offsets: Vec<u64>,
 }
 
+/// An enum tag cell: raw byte offset/width, the in-memory tag value written
+/// for an aggregate (`None` = implicitly encoded niche variant, write none),
+/// and the niche layout needed to decode a Discriminant. Field names match
+/// the driver's mir.json (`untagged`, `niche_start`, `niche_first`,
+/// `niche_last`) so old fixtures (all keys absent) parse unchanged.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct EnumTag {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    #[serde(default, rename = "untagged", skip_serializing_if = "Option::is_none")]
+    pub untagged_variant: Option<u32>,
+    #[serde(default, rename = "niche_start", skip_serializing_if = "Option::is_none")]
+    pub niche_start: Option<u64>,
+    #[serde(default, rename = "niche_first", skip_serializing_if = "Option::is_none")]
+    pub niche_first: Option<u32>,
+    #[serde(default, rename = "niche_last", skip_serializing_if = "Option::is_none")]
+    pub niche_last: Option<u32>,
+}
+
 /// Callee signature for typed `@extern` decls (bare `()` decls mismatch
 /// any call with args: CapabilityMismatch). Absent when unresolvable.
 #[derive(Serialize, Deserialize, Clone)]
@@ -157,8 +180,16 @@ pub enum Rvalue {
         elems: Vec<Operand>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         layout: Option<AdtLayout>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variant: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<EnumTag>,
     },
-    Discriminant { place: String },
+    Discriminant {
+        place: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<EnumTag>,
+    },
     RawPtr {
         place: String,
         #[serde(rename = "mut", default, skip_serializing_if = "is_false")] mut_: bool,

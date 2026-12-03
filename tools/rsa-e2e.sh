@@ -38,6 +38,10 @@ if [ ! -x "$SARS" ] || [ -n "$(find "$WT/rsc/driver" -maxdepth 1 -name '*.rs' -n
   (cd "$WT/rsc/driver" && bash build.sh) || { echo "rsa-e2e: sars build failed"; exit 1; }
 fi
 
+# Fixture for the read_to_string samples (result_file_q / result_file_match):
+# exactly 17 bytes, "hello file world" + newline. Rewritten every run so
+# the samples are hermetic and do not depend on a stale /tmp file.
+printf 'hello file world\n' > /tmp/rsa-fixture.txt
 rm -rf "$OUT"; mkdir -p "$OUT"
 pass=0; fail=0; names=("$@")
 if [ ${#names[@]} -eq 0 ]; then

@@ -74,7 +74,7 @@ pub fn build_adt_layout_index(functions: &[Function]) -> AdtLayoutIndex {
             for st in &b.statements {
                 if let Stmt::Assign {
                     dest,
-                    rvalue: Rvalue::Aggregate { elems, layout },
+                    rvalue: Rvalue::Aggregate { elems, layout, .. },
                     ..
                 } = st
                 {
@@ -875,7 +875,7 @@ pub fn plan_agg_place_store(
     if full.contains(" as ") {
         return None;
     }
-    let Rvalue::Aggregate { elems, layout } = rvalue else {
+    let Rvalue::Aggregate { elems, layout, .. } = rvalue else {
         return None;
     };
     if elems.is_empty() {
@@ -1137,6 +1137,7 @@ mod place_store_tests {
                             size: 32,
                             offsets: vec![0, 16],
                         }),
+                        variant: None, tag: None,
                     },
                 }],
                 terminator: Term::Return { ret: None },
@@ -1376,6 +1377,8 @@ mod place_store_tests {
                             size: 16,
                             offsets: vec![8, 0, 12],
                         }),
+                        variant: None,
+                        tag: None,
                     },
                 }],
                 terminator: Term::Return { ret: None },
@@ -1600,7 +1603,7 @@ mod place_store_tests {
         );
     }
     fn agg_rv(elems: Vec<Operand>, layout: Option<AdtLayout>) -> Rvalue {
-        Rvalue::Aggregate { elems, layout }
+        Rvalue::Aggregate { elems, layout, variant: None, tag: None }
     }
 
     fn agg_layout(offsets: Vec<u64>) -> AdtLayout {

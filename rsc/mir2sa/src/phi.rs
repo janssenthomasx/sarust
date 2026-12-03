@@ -201,7 +201,7 @@ fn scan_rvalue(
             }
         }
         Rvalue::Ref { place, .. }
-        | Rvalue::Discriminant { place }
+        | Rvalue::Discriminant { place, .. }
         | Rvalue::RawPtr { place, .. } => {
             if let Some(base) = phi_place(place) {
                 insert_phi(phi, local_types, ret, spill, excluded, base);
@@ -510,13 +510,13 @@ pub fn rewrite_rvalue(
                 src_ty: src_ty.clone(),
             }
         }
-        Rvalue::Aggregate { elems, layout } => {
+        Rvalue::Aggregate { elems, layout, variant, tag } => {
             let multi = elems.len() > 1;
             let mut new_elems = vec![];
             for e in elems {
                 new_elems.push(rw(e, multi, &mut loads, &mut frees)?);
             }
-            Rvalue::Aggregate { elems: new_elems, layout: layout.clone() }
+            Rvalue::Aggregate { elems: new_elems, layout: layout.clone(), variant: *variant, tag: tag.clone() }
         }
         Rvalue::Repeat { op, len } => Rvalue::Repeat {
             op: Box::new(rw(op, true, &mut loads, &mut frees)?),
@@ -550,14 +550,14 @@ pub fn rewrite_rvalue(
                 rv.clone()
             }
         }
-        Rvalue::Discriminant { place } => {
+        Rvalue::Discriminant { place, .. } => {
             if let Some(base) = phi_place(place) {
                 let ty = phi.get(base)?;
                 let temp = format!("_phi_{}_{}", bid, *idx);
                 *idx += 1;
                 loads.push(format!("{} = load {}+0 as {}", temp, spill_slot(base), ty));
                 frees.push(temp.clone());
-                Rvalue::Discriminant { place: temp }
+                Rvalue::Discriminant { place: temp, tag: None }
             } else {
                 rv.clone()
             }
@@ -791,6 +791,7 @@ mod phi_tests {
         let agg = |a: &str, b: &str| Rvalue::Aggregate {
             elems: vec![const_op(a), const_op(b)],
             layout: Some(crate::mir::AdtLayout { size: 16, offsets: vec![0, 8] }),
+            variant: None, tag: None,
         };
         let blocks = vec![
             crate::mir::Block {
@@ -836,6 +837,7 @@ mod phi_tests {
         let agg = Rvalue::Aggregate {
             elems: vec![const_op("11"), const_op("22")],
             layout: Some(crate::mir::AdtLayout { size: 16, offsets: vec![0, 8] }),
+            variant: None, tag: None,
         };
         let blocks = vec![
             crate::mir::Block {

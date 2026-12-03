@@ -67,7 +67,9 @@ L_RT_OK:
     return out
 L_RT_ERR:
     out = alloc 16
-    store out+0, 0 as i64
+    // The niche tag is the all-ones word (String's null niche), not 0:
+    // a 0 pointer is the Ok payload, so a 0 tag would read as Ok.
+    store out+0, -1 as i64
     e = alloc 16
     store e+0, 1 as i64
     store out+8, ^e as ptr

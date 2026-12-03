@@ -400,7 +400,7 @@ fn stmt_places(st: &Stmt) -> Vec<&str> {
             Rvalue::Cast { op, .. } => operand_place(op).into_iter().collect(),
             Rvalue::Aggregate { elems, .. } => elems.iter().filter_map(operand_place).collect(),
             Rvalue::Ref { place, .. } => vec![place.as_str()],
-            Rvalue::Discriminant { place } | Rvalue::RawPtr { place, .. } => vec![place.as_str()],
+            Rvalue::Discriminant { place, .. } | Rvalue::RawPtr { place, .. } => vec![place.as_str()],
             _ => vec![],
         },
         Stmt::SetDisc { place, .. } => vec![place.as_str()],
@@ -995,7 +995,7 @@ pub fn plan_drops(blocks: &[Block], doms: &[HashSet<usize>], spilled: &BTreeSet<
                             edges.push((dest.clone(), place.clone(), bi));
                         }
                     }
-                    Rvalue::Discriminant { place } | Rvalue::RawPtr { place, .. } => {
+                    Rvalue::Discriminant { place, .. } | Rvalue::RawPtr { place, .. } => {
                         used(place, bi);
                     }
                     Rvalue::ThreadLocal { .. } | Rvalue::Unsupported { .. } => {}
@@ -1931,7 +1931,7 @@ mod borrow_end_tests {
         vec![
             blk("bb0", vec![Stmt::Assign {
                 dest: "_2".to_string(), dest_place: None,
-                rvalue: Rvalue::Discriminant { place: "_1".to_string() },
+                rvalue: Rvalue::Discriminant { place: "_1".to_string(), tag: None },
             }], switch("_2", "bb2", "bb1")),
             blk("bb1", vec![const_bool("_0", "Val(Scalar(0x00), bool)")],
                 Term::Goto { target: "bb4".to_string() }),

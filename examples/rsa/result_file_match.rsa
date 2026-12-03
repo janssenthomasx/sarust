@@ -1,0 +1,7 @@
+fn main() {
+    let s = std::fs::read_to_string("/tmp/rsa-fixture.txt");
+    match s {
+        Ok(x) => println!("len={}", x.len()),
+        Err(_) => println!("err"),
+    }
+}

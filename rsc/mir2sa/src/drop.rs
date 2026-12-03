@@ -892,6 +892,20 @@ pub fn exit_frees(
         // redefinition; a loop back-edge free followed by a redefinition
         // before the exit is NOT stale, so the exit keeps its free),
         // params included (unused params leak).
+    // A `load` binds a value read out of memory, not an owned allocation;
+    // freeing it at an exit would release a pointer that was never allocated
+    // (a discriminant/spiller load into a scalar register). Load defs stay
+    // ordinary values for liveness but are never release candidates.
+    let loaded: BTreeSet<String> = body_lines.iter().flat_map(|ls| ls.iter()).filter_map(|l| {
+        let t = l.trim();
+        let eq = t.find(" = ")?;
+        if t[eq + 3..].trim_start().starts_with("load ") {
+            let d = t[..eq].trim();
+            if is_reg(d) { Some(d.to_string()) } else { None }
+        } else {
+            None
+        }
+    }).collect();
         // Dominator blocks of this exit (incl. itself).
         let doms: &std::collections::HashSet<usize> = &dom_sets[bi];
         let mut cand: BTreeSet<String> = def_count
@@ -901,7 +915,7 @@ pub fn exit_frees(
             .filter(|r| {
                 def_blocks.get(r).is_some_and(|bis| bis.iter().all(|b| doms.contains(b)))
             })
-            .filter(|r| !moved.contains(r) && !stale_out[bi].contains(r))
+            .filter(|r| !moved.contains(r) && !stale_out[bi].contains(r) && !loaded.contains(r))
             .collect();
         for p in &params {
             if !moved.contains(p) && !stale_out[bi].contains(p) {
