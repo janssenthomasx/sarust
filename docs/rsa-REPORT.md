@@ -779,3 +779,73 @@ sci、未碰 SAB：
   本轮修复只覆盖 `Rvalue::Ref` 分支；需用时另起最小复现。
 - 第 12 节留下的其他已知限制不变：嵌套字段借用（`off2 != 0`）、deref
   链、聚合类型字段本身的借用仍走老路径；i32 checked 算术溢出不 trap。
+
+## 14. 循环汇合 RawPtr phi 落地记录（2026-12-04，ruili）
+
+### 结论先行
+- 循环汇合 `&raw mut` 裸指针 phi 修完：修复提交 6cf0755
+  （`rsc/mir2sa/src/phi.rs` +78，本地提交、不 push）。
+- 修前/修后同一最小复现同一跑法：修前解释器 `InvalidAddress` rc=1、
+  原生 SIGSEGV rc=139，双通道 diff 皆 FAIL；修后双通道 rc=0，
+  `n=42 i=3`，双通道 diff 皆 ok。
+- 全量 e2e PASS=42 FAIL=0
+  （`/media/vdb/rsa-work/rawptr-postfix-e2e2-20261204.log`）；mir2sa
+  单元测试 200/200（`/media/vdb/rsa-work/mir2sa-test2-20261204.log`）。
+
+### 最小复现与修前失败证据
+- 样例（本轮入仓，`examples/rsa/`）：`rawptr_join_loop`（循环体内
+  `bump(&raw mut n)`，`n=42 i=3`）。探针报告
+  `/media/vdb/rawptr-phi-probe/REPORT.md`（206 行）。
+- 修前：解释器 `error: InvalidAddress` rc=1，原生
+  `Segmentation fault` rc=139，双通道 diff FAIL
+  （`/media/vdb/rsa-work/rawptr-failbefore-20261203.log`）。修后同一跑法
+  双通道 rc=0（`/media/vdb/rsa-work/rawptr-passafter-20261203.log`）。
+- 与 396b46d（循环体 &mut）同根同形：phi 临时量存的是值，不是地址；
+  区别是 RawPtr 没有 `&` 可借槽，须另给地址形态。
+
+### 定位：phi 临时量存的是值，裸指针把它当地址
+- `rewrite_rvalue` 的 `RawPtr` 分支旧路径：先 `load` 出值放进
+  `_phi_bbN_M` 临时量，再由 render 把 plain RawPtr 降为纯复制
+  （`dest = place`），于是被调函数的首次 load 拿到的地址就是数值本身，
+  trap `InvalidAddress`；原生 SIGSEGV。
+- 值的规范地址是它的 spill 槽：临时量改存槽地址
+  （`temp = add slot, 0`，读槽寄存器不消费，与 `field_addr_into`
+  同形），纯复制把临时量移进 dest；写经指针落在槽里，后续槽重载读到
+  同一值。
+
+### 修法（文件级，相对 HEAD 17ad125，提交 6cf0755）
+- `rsc/mir2sa/src/phi.rs`（+78）：`rewrite_rvalue` 的 `RawPtr` 分支里，
+  标量 phi 基、整位 plain 裸指针（`ty != "ptr"` 且 `off == 0`、
+  `off2 == 0`、非 deref、`pty`/`idx` 皆无、非 fat）令临时量存槽地址
+  （`add slot, 0`），再以 plain 复制进 dest。
+- 保持老路径的形状：指针基（临时量里存的就是指针，复制精确）、带投影 /
+  fat 的裸指针（投影作用于 load 出的值，不作用于槽）。
+- 单元测试 +3：`scalar_phi_rawptr_takes_slot_addr`（取槽地址）、
+  `scalar_phi_rawptr_projected_keeps_temp`（投影走老临时量路径）、
+  `ptr_phi_rawptr_keeps_temp`（指针基走老临时量路径）。
+
+### 回归样例（1 个，双通道 run+build，修前双通道 FAIL）
+- `rawptr_join_loop`：`n=42 i=3`。
+
+### 落地内容（文件级，相对 HEAD 17ad125，提交 6cf0755）
+- `rsc/mir2sa/src/phi.rs`（+78）：修复本体 + 3 个单元测试。
+- 样例 1 对（`.rsa` + `.out`）本轮入仓。
+全量验证：`bash tools/rsa-e2e.sh` PASS=42 FAIL=0
+（`/media/vdb/rsa-work/rawptr-postfix-e2e2-20261204.log`）；mir2sa 单元测试
+200 passed, 0 failed（`/media/vdb/rsa-work/mir2sa-test2-20261204.log`）。
+修前/修后对照日志：`/media/vdb/rsa-work/rawptr-failbefore-20261203.log`、
+`/media/vdb/rsa-work/rawptr-passafter-20261203.log`。
+- 附记：首轮修后全量 e2e 曾报 PASS=41 FAIL=1（`env_is_ok` run-diff，
+  `/media/vdb/rsa-work/rawptr-postfix-e2e-20261203.log`），已核实为工具链
+  走错（root shell 用 `/usr/bin/cargo` 1.75.0，旧 sars 链接缺失的
+  1.100.0 librustc_driver），非回归；用 ctyun nightly（含 rustc-dev）重建
+  sars 后单样本重跑 PASS
+  （`/media/vdb/rsa-work/env_is_ok-rerun-20261204.log`），本轮全量 42/42
+  干净。
+
+### 剩余卡点与下一步
+- 30641 指派的三项中，本轮闭合循环汇合 RawPtr phi 一项；其余两项仍只记
+  账、不修：直通形标量基 RawPtr（trap 1009 UseAfterMove）、指针基
+  `&mut → *mut` 丢失写回（`n=0` 错值）。
+- 第 13 节留下的其他已知限制不变：嵌套字段借用（`off2 != 0`）、deref
+  链、聚合类型字段本身的借用仍走老路径；i32 checked 算术溢出不 trap。
