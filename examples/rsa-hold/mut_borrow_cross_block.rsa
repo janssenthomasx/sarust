@@ -1,0 +1,12 @@
+fn bump(x: &mut i32) {
+    *x = 42;
+}
+fn main() {
+    let mut n = 41;
+    let p = &mut n;
+    let go = true;
+    if go {
+        bump(p);
+    }
+    println!("n={}", n);
+}

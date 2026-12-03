@@ -1,0 +1,12 @@
+fn bump(x: &mut i32) {
+    *x = 42;
+}
+fn main() {
+    let mut n = 0;
+    let mut i = 0;
+    while i < 3 {
+        bump(&mut n);
+        i += 1;
+    }
+    println!("n={} i={}", n, i);
+}
