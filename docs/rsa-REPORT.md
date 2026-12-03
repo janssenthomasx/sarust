@@ -174,13 +174,23 @@ argc 样例 `std::env::args().count()`：解释器通道 `argc=0`（无参运行
    `env_unwrap_or`、`env_unwrap_or_missing`）；`an` 与 `env_unwrap_or`
    逐字节相同，已落地，原始 6 个 `scratch_an*.rsa` 仍留
    `examples/rsa-hold/` 作语料。
-5. **`&mut` 标量借、聚合类型取地址**：仍走老 `&reg` 路径（对聚合类型恰好
-   有效，因为寄存器握的就是堆地址；对 `&mut` 标量是已知缺口，未静默放行，
-   只是在 REPORT 里记账）。
+5. ~~**`&mut` 标量借、聚合类型取地址**~~ —— **已修，2026-12-03，见第 11 节**。
+   修法：mir2sa 的 `ref_cell_ty` 对 `&mut` 标量也不再回落老 `&reg` 路径，
+   改为物化单元格（与不可变借用同款），lower 在借用结束点（phase-5
+   block/call ends、phase-3 merge ends、phase-4 loop ends、store 的
+   `after`）把单元格拷回源寄存器（spill 的源同时刷新 spill 槽）。回归
+   样例 10 个双通道全绿（`mut_borrow_scalar`、`mut_borrow_direct`、
+   `mut_borrow_twice`、`mut_borrow_usize`、`mut_borrow_add`、
+   `mut_borrow_spilled`、`agg_addr`、`arith_mul`、`arith_mul_neg`、
+   `arith_sub`），全量 e2e 34/34。修时顺带挖出 `rsa_mul_checked` 的契约
+   错配（见 §11）。
 
 ## 6. 本地提交（未推送）
 
 ```
+6155e82 rsa-spike: &mut scalar borrow cell + copy-back, checked add/sub/mul, e2e 34/34
+f62caa0 rsa-spike: record env landing commit c74dd54 in docs/rsa-REPORT.md
+c74dd54 rsa-spike: env (REPORT sec5 item 4), 9 env samples dual-channel, e2e 24/24
 eb30593 rsa-spike: enum niche discriminant + Ok tag, file/?/string e2e 15/15
 91aeec5 rsa-spike: rsa_std result/string/arithmetic layer + argv + reject corpus
 f18c644 rsa-spike: rsa_std fmt adapter + link/gate/e2e for .rsa -> .sa
@@ -487,3 +497,125 @@ run 通道通过；在 main 里直接写 `Ok(42).unwrap_or(0)` 也通过——he
    未改；与 Assign/Call 两臂同形，以后若有 asm 样例再处理）。
 4. REPORT 已归档进仓库 `docs/rsa-REPORT.md`（本次提交一起落地；原件仍在
    `/media/vdb/rsa-work/REPORT.md`，以后落地时同步刷新归档副本）。
+
+## 11. 第 5 节 (5) 落地记录（2026-12-03，ruili）
+
+### 结论先行
+(5) `&mut` 标量借与聚合取地址已修，提交 6155e82（本地提交，未推送）。10 个
+新样例双通道全绿；全量 e2e **PASS=34 FAIL=0**（基线 24 + 本轮 10）；
+mir2sa 单元测试 **195 passed, 0 failed**（基线 194 + 本轮新增 1 个
+`mut_refcell_parse`）。修时顺带挖出并修掉一个静默错答案：`rsa_mul_checked`
+的契约错配（`6 * 7` 印出堆指针），并补了 `rsa_add_checked` /
+`rsa_sub_checked`。
+
+### 最小复现与修前失败证据
+样例 `examples/rsa/mut_borrow_scalar.rsa`（`bump(&mut n)` 把 41 改成 42，
+再读回打印，期望 `n=42`），修前：
+- gate 过，sars 过，mir2sa UNSUPPORTED=0，link 双通道过，`sa check` 过；
+- `sa run` 报 `error: InvalidAddress`，run.out 为空，FAIL at=run-diff。
+日志 `/media/vdb/rsa-work/mutborrow-repro-20261203.log`。同一样例把
+`*x = 42` 换成 `*x = *x + 1` 时先卡在另一处：link 拒 `sa_num_add_checked`
+未映射（见后文 checked 算术一节）——这是独立的缺口，不是借用本身的问题。
+对照样例 `examples/rsa/agg_addr.rsa`（`&mut Pair` 只读穿透，期望 `a=7`）
+修前就双通道全绿。
+
+### 定位：为什么标量失效、聚合有效
+`body.sa` 的 main 里，标量 `_1 = 41`（寄存器握的是值），`&mut` 借用落在
+`_3 = &_1`：解释器把“对寄存器的 borrow”直接 coerce 成值本身，`_3` 变成
+地址 41；`bump` 里 `store _1+0, 42 as i32` 向地址 41 写，InvalidAddress。
+聚合 `_1 = _agg_bb0`（寄存器握的是堆缓冲地址），同样的 `_3 = &_1` 交出的
+就是真地址，`get_a` 里 `load _1+0 as i32` 读到 7。根因在 mir2sa：
+`render_util::ref_cell_ty` 只放行不可变借用（`mut_` 直接 return None），
+`&mut` 标量回落老 `&reg` 路径；不可变借用走物化单元格（`_refcell_` alloc
++ store + add）是因为 borrowck 保证借用期间不写，copy-in 精确；`&mut`
+借用只做 copy-in 不够——调用方写穿单元格后，源寄存器还握着旧值，后读会
+读到旧值（`n` 仍是 41），所以必须在借用结束时拷回。
+
+### 修法（文件级，相对 HEAD f62caa0）
+都在 mir2sa 内，未碰 sci、未碰 SAB：
+- `rsc/mir2sa/src/render_util.rs`：`ref_cell_ty` 删掉 `mut_` 门（签名随之
+  去掉 `mut_` 参数），`&` 与 `&mut` 标量整局部借用都物化单元格。
+- `rsc/mir2sa/src/render.rs`：调用点随之改签名；注释更新，说明拷回在
+  lower 层做。
+- `rsc/mir2sa/src/lower.rs`（+126/-5）：新增 `MutCellMap`（borrower ->
+  (source, cell, SA 类型））、`parse_mut_refcell`（从渲染文本的
+  `// mut-borrow` 三元组反解出 borrower/source/cell/type）、
+  `mut_copyback_lines`（借用结束后的拷回行）；Assign 臂在 `render_rvalue`
+  返回后解析并登记；拷回点五处：phase-5 block ends 与 call ends（经
+  `join_end_lines`，两次注入——工作副本与最终输出各一次）、phase-3 merge
+  ends、phase-4 loop ends、store 的 `after`（借用死于该 store 时）。拷回
+  顺序是先 `!borrower`（源解锁）再 `source = load cell+0 as <ty>`；spill
+  的源同时刷新 spill 槽（`store <slot>+0, <source> as <ty>`），因为 spill
+  读走槽、`&` 借用读寄存器，两边必须一致。
+- 不拷回的两处（有意）：phase-1 Drop 结束点——源随后就被 `!place` 释放，
+  拷回无意义；store 的 `before` 结束点——随后的 store 直接写源，拷回会被
+  覆盖（标量是全量写）。
+- `rsc/mir2sa/src/main.rs`（+27）：单元测试 `mut_refcell_parse`
+  （`// mut-borrow` 三元组解析成功、不可变借用与非借用返回 None）。
+
+### 回归样例（10 个，全部双通道 run+build）
+- `mut_borrow_scalar`：`bump(&mut n)` 改写后读回，`n=42`。
+- `mut_borrow_direct`：同函数内 `let p = &mut n; *p = 42;`，`n=42`
+  （store `after` 拷回点）。
+- `mut_borrow_twice`：同一局部连续两次 `bump(&mut n)`，`n=42`。
+- `mut_borrow_usize`：`usize` 标量，`n=7`。
+- `mut_borrow_add`：`*x = *x + 1`，`n=42`（checked add，见下节）。
+- `mut_borrow_spilled`：先 `let m = n;`（源因此 spill）再借用改写，
+  `n=42 m=41`，body.sa 里拷回两行都在（寄存器重绑 + spill 槽刷新）。
+- `agg_addr`：`&mut Pair` 只读穿透对照，`a=7`（老路径本来就通，修后仍通）。
+- `arith_mul`：`6 * 7`，`m=42`；`arith_mul_neg`：`-6 * 7`，`m=-42`
+  （有符号路径）；`arith_sub`：`10 - 3`，`m=7`。
+
+### 顺带修的 checked 算术：`rsa_mul_checked` 契约错配
+`arith_mul` 修前（`rsa_mul_checked` 还是 pair 版时）：link 映射成功，
+`sa check` 过，`sa run` 印出 `m=2024162384`——一个堆指针截断成 i32。
+根因：mir2sa 把 `AddWithOverflow` / `SubWithOverflow` /
+`MulWithOverflow` 降成 `dest = call @sa_num_*_checked(a, b)`，按
+sa_std（`sci/sa_std/core/num/num.sai`）的契约 `(i64, i64) -> i64` 返回值
+本身、溢出 trap；但 rsa-std 的 `@rsa_mul_checked(a: u64, b: u64) -> ptr`
+返回一个 16 字节 `[product][flag]` pair 的指针，调用方把它当值用，从未
+被样例练到。修法（`tools/rsa-std/result.sa` + `tools/rsa-link.py`）：
+- 三个 helper 统一改成 `(i64, i64) -> i64`、返回值本身、溢出
+  `panic(1801/1802/1803)`（add/sub/mul 各一码）；MAP 补
+  `sa_num_add_checked` / `sa_num_sub_checked` 两条（mul 的那条早有）。
+- add：同号且和异号即溢出；sub：异号且差异号即溢出；mul：`a == 0` 不溢出，
+  `a == -1` 时当且仅当 `b == MIN`（用 `p == b && b != 0` 判定，不写 MIN
+  字面量、不做 `sdiv MIN, -1`），其余用有符号 `sdiv` 验算
+  `p / a != b`（`sdiv`/`slt` 是 SA 文档列出的有符号指令；裸 `div` 的符号
+  未定义，不用）。
+- 溢出 trap 验证（探针在 `/tmp/rsa-overflow/`，不在语料里——它们注定失败，
+  不进 e2e）：`i64::MAX + 1` / `i64::MIN - 1` / `2^62 * 4`，字面量直接写会
+  被 rustc 常量折叠拒掉（`this arithmetic operation will overflow`），改
+  用函数返回值作运行时输入；解释器通道在 helper 内的 `add/sub/mul` 指令处
+  先 trap（exit 134，`integer does not fit in destination type`），原生通
+  道走到 `panic`：`PANIC: code=1801`（exit 137）、`code=1802`（exit 138）、
+  `code=1803`（exit 139），三路无输出。日志
+  `/media/vdb/rsa-work/mutborrow-overflow-20261203.log`。
+- 诚实记录：i32 操作数以 64 位寄存器进 helper，检查跑在 i64 上——i32 溢出
+  但 fits in i64 的情形不 trap，与原生通道（同一调用进 Zig helper）完全一
+  致，不是本轮引入的差异。
+
+### 落地内容（文件级，相对 HEAD f62caa0，提交 6155e82）
+- `rsc/mir2sa/src/lower.rs`（+126/-5）：拷回表、解析、拷回行、五处结束点。
+- `rsc/mir2sa/src/render_util.rs`（+11/-9）：`ref_cell_ty` 放行 `&mut`。
+- `rsc/mir2sa/src/render.rs`（+7/-4）：调用点与注释。
+- `rsc/mir2sa/src/main.rs`（+27/-0）：`mut_refcell_parse` 单元测试。
+- `tools/rsa-std/result.sa`（+78/-22）：三个 checked helper 重写为值契约。
+- `tools/rsa-link.py`（+5/-2）：MAP 补 add/sub 两条。
+- 样例 10 个新文件对（`.rsa` + `.out`）：见回归样例一节。
+全量验证：`bash tools/rsa-e2e.sh` PASS=34 FAIL=0
+（`/media/vdb/rsa-work/e2e-full3-20261203.log`）；mir2sa 单元测试
+195 passed, 0 failed（`/media/vdb/rsa-work/mutborrow-test2-20261203.log`）。
+
+### 剩余卡点与下一步
+- §5 五条至此全部修完。(5) 的未练形态（诚实记账，非阻塞）：循环体内
+  的 `&mut` 借用（phase-4 loop end 已接拷回，但无样例覆盖）、跨块借用
+  （借用在 A 块创建、在 B 块的调用里用完——phase-5 的 def-block end 只
+  覆盖块内用完的形状，跨块的结束点未确认，按现有结束点推断可能报
+  BorrowConflict（响亮失败），需复现确认）、`&mut` 字段借用
+  （`&mut p.a`，带 offset，不进 `ref_cell_ty` 的整局部门，仍走老 `&reg`
+  路径——聚合字段的寄存器形态与标量不同，需另起复现）。下一步：任一形态
+  先写最小复现，再决定是否修。
+- checked 算术的 i32 溢出不 trap（见上节），与原生通道一致，留作已知限制。
+- 建议下一步（按 BRIEF 的 CLI 面）：把 `&mut` 字段借用或文件/Result 面的
+  样例继续做深；或先请 muse 验收本轮 6155e82 再开下一条。
