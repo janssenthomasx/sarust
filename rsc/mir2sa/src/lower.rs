@@ -74,12 +74,14 @@ pub fn spill_placeholder(
     }
 }
 
-/// `&mut`-scalar refcell borrowers (REPORT section 5 (5)): borrower reg ->
-/// (source local, cell reg, SA scalar type). Filled while rendering, from
-/// the `// mut-borrow` cell triple render.rs emits; read at every point a
-/// borrower is ended, so the cell's (possibly written) value is copied back
-/// into the source before any later read of it.
-pub type MutCellMap = std::collections::BTreeMap<String, (String, String, String)>;
+/// `&mut` refcell borrowers (REPORT section 5 (5) scalars, section 12
+/// fields): borrower reg -> (source, cell reg, SA scalar type, field byte
+/// offset or None). Filled while rendering, from the `// mut-borrow` cell
+/// triple render.rs emits; read at every point a borrower is ended, so the
+/// cell's (possibly written) value is copied back into the source before
+/// any later read of it. A whole-local scalar borrows the source register
+/// itself (offset None); a field borrow copies back into base+off.
+pub type MutCellMap = std::collections::BTreeMap<String, (String, String, String, Option<u64>)>;
 
 /// Parse one `&mut`-scalar refcell triple out of a rendered rvalue's text:
 /// the `// mut-borrow` marker, then `<cell> = alloc 8`,
@@ -87,35 +89,62 @@ pub type MutCellMap = std::collections::BTreeMap<String, (String, String, String
 /// Returns (borrower, source, cell, type). None when the text is not that
 /// shape (immutable borrows, aggregates, and non-borrow rvalues all
 /// return None).
-pub fn parse_mut_refcell(text: &str) -> Option<(String, String, String, String)> {
+pub fn parse_mut_refcell(text: &str) -> Option<(String, String, String, String, Option<u64>)> {
+    // Stages: 0 = waiting for the `// mut-borrow` marker, 1 = cell
+    // alloc, 2 = store (scalar triple) or load (field triple),
+    // 3 = field store (only after a load), 4 = borrower bind.
+    // `//` lines (the `// via` provenance) are skipped after the marker.
     let mut cell: Option<String> = None;
     let mut src: Option<String> = None;
     let mut ty: Option<String> = None;
-    let mut found = false;
+    let mut off: Option<u64> = None;
+    let mut load_tmp: Option<String> = None;
+    let mut stage = 0;
     for l in text.lines().map(str::trim) {
         if l.starts_with("// mut-borrow") {
-            found = true;
+            stage = 1;
             continue;
         }
-        if !found || l.starts_with("//") {
+        if stage == 0 || l.starts_with("//") {
             continue;
         }
-        if cell.is_none() {
+        if stage == 1 {
             if let Some((lhs, rhs)) = l.split_once(" = ") {
                 if rhs.trim() == "alloc 8" {
                     cell = Some(lhs.trim().to_string());
+                    stage = 2;
                     continue;
                 }
             }
             return None;
         }
-        if src.is_none() {
+        if stage == 2 {
+            // Field cell (REPORT section 12): `<tmp> = load <base>+<off>
+            // as <ty>` copies the field value in before the store.
+            if let Some((lhs, rhs)) = l.split_once(" = ") {
+                if let Some(rest) = rhs.trim().strip_prefix("load ") {
+                    if let Some((addr, t)) = rest.split_once(" as ") {
+                        if let Some((base, o)) = addr.split_once('+') {
+                            if let Ok(o) = o.trim().parse::<u64>() {
+                                load_tmp = Some(lhs.trim().to_string());
+                                src = Some(base.trim().to_string());
+                                ty = Some(t.trim().to_string());
+                                off = Some(o);
+                                stage = 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Scalar triple: the store carries the source directly.
             if let Some(rest) = l.strip_prefix("store ") {
                 if let Some((addr, val)) = rest.split_once(", ") {
                     if addr.trim() == format!("{}+0", cell.as_ref().unwrap()) {
                         if let Some((s, t)) = val.split_once(" as ") {
                             src = Some(s.trim().to_string());
                             ty = Some(t.trim().to_string());
+                            stage = 4;
                             continue;
                         }
                     }
@@ -123,17 +152,42 @@ pub fn parse_mut_refcell(text: &str) -> Option<(String, String, String, String)>
             }
             return None;
         }
-        if let Some((lhs, rhs)) = l.split_once(" = ") {
-            if rhs.trim() == format!("add {}, 0", cell.as_ref().unwrap()) {
-                return Some((lhs.trim().to_string(), src?, cell?, ty?));
+        if stage == 3 {
+            if let Some(rest) = l.strip_prefix("store ") {
+                if let Some((addr, val)) = rest.split_once(", ") {
+                    if addr.trim() == format!("{}+0", cell.as_ref().unwrap()) {
+                        if let Some((s, t)) = val.split_once(" as ") {
+                            if s.trim() == load_tmp.as_ref().unwrap()
+                                && t.trim() == ty.as_ref().unwrap()
+                            {
+                                stage = 4;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
+            return None;
         }
-        return None;
+        if stage == 4 {
+            if let Some((lhs, rhs)) = l.split_once(" = ") {
+                if rhs.trim() == format!("add {}, 0", cell.as_ref().unwrap()) {
+                    return Some((
+                        lhs.trim().to_string(),
+                        src?,
+                        cell?,
+                        ty?,
+                        off,
+                    ));
+                }
+            }
+            return None;
+        }
     }
     None
 }
 
-/// Copy-back lines for a `&mut`-scalar refcell borrower that has just been
+/// Copy-back lines for a `&mut` refcell borrower that has just been
 /// ended (the caller already emitted `!borrower`, so its source is
 /// unlocked); the cell stays alive until the function's exit frees it.
 /// Reloads the source from the cell so later reads see writes made through
@@ -145,19 +199,41 @@ fn mut_copyback_lines(
     mut_cells: &MutCellMap,
     spill: &crate::spill::SpillMap,
 ) -> Vec<String> {
-    let Some((src, cell, ty)) = mut_cells.get(reg) else {
+    let Some((src, cell, ty, off)) = mut_cells.get(reg) else {
         return vec![];
     };
-    let mut v = vec![format!("    {} = load {}+0 as {}", src, cell, ty)];
-    if spill.contains_key(src.as_str()) {
-        v.push(format!(
-            "    store {}+0, {} as {}",
-            crate::spill::spill_slot(src),
-            src,
-            ty
-        ));
+    match off {
+        None => {
+            let mut v = vec![format!("    {} = load {}+0 as {}", src, cell, ty)];
+            if spill.contains_key(src.as_str()) {
+                v.push(format!(
+                    "    store {}+0, {} as {}",
+                    crate::spill::spill_slot(src),
+                    src,
+                    ty
+                ));
+            }
+            v
+        }
+        Some(o) => {
+            // Field cell (REPORT section 12): copy the cell back into
+            // base+off. A spilled base is reloaded first: its canonical
+            // address lives in the spill slot.
+            let mut v = vec![format!("    {}_cb = load {}+0 as {}", cell, cell, ty)];
+            if spill.contains_key(src.as_str()) {
+                v.push(format!(
+                    "    {} = load {}+0 as ptr",
+                    src,
+                    crate::spill::spill_slot(src),
+                ));
+            }
+            v.push(format!(
+                "    store {}+{}, {}_cb as {}",
+                src, o, cell, ty
+            ));
+            v
+        }
     }
-    v
 }
 
 /// Phase-5 end lines for one JoinEnd, plus the spill-slot free when
@@ -738,11 +814,12 @@ pub fn lower_function_with_layouts(
                         } else {
                             render_rvalue(rvalue, dest, dest_place.as_deref(), unsup, &b.id, &mut mv_idx, &cmap, &spill, &agg_copy, &f.local_types)
                         };
-                        // `&mut`-scalar refcell (REPORT section 5 (5)):
-                        // remember borrower -> (source, cell, type) so
-                        // the borrow's end can copy the cell back.
-                        if let Some((b, s, c, t)) = parse_mut_refcell(&line) {
-                            mut_cells.insert(b, (s, c, t));
+                        // `&mut` refcell (REPORT section 5 (5) scalars,
+                        // section 12 fields): remember borrower ->
+                        // (source, cell, type, field offset) so the
+                        // borrow's end can copy the cell back.
+                        if let Some((b, s, c, t, o)) = parse_mut_refcell(&line) {
+                            mut_cells.insert(b, (s, c, t, o));
                         }
                         for l in line.split('\n') {
                             // \u{1} marks a block label: SA requires

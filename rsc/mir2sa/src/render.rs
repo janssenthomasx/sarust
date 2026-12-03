@@ -265,6 +265,25 @@ pub fn render_rvalue(
                 if let Some(v) = via {
                     lines.push(format!("// via {}", flat_comment(v)));
                 }
+                // Scalar field of an aggregate local: materialize a
+                // private cell (REPORT section 12) instead of aliasing
+                // the aggregate buffer -- the borrow-end `!` would
+                // otherwise invalidate the buffer (see
+                // ref_field_cell_ty).
+                if let Some((ty, foff)) = crate::render_util::ref_field_cell_ty(
+                    place, *off, *off2, *deref, *deref_first, *deref_last,
+                    pty.as_deref(), local_types,
+                ) {
+                    lines.append(&mut crate::render_util::field_cell_lines(
+                        place, foff, &ty, dest, bid, mv_idx,
+                    ));
+                    if let Some(t) = spill.get(dest) {
+                        let s = crate::spill::spill_slot(dest);
+                        lines.push(format!("{} = alloc 8", s));
+                        lines.push(format!("store {}+0, {} as {}", s, dest, t));
+                    }
+                    return lines.join("\n");
+                }
                 lines.append(&mut crate::render_util::field_addr_into(
                     place,
                     *off,
@@ -311,6 +330,22 @@ pub fn render_rvalue(
                 lines.push(format!("{} = add {}, 0", dest, cell));
                 // Spilled borrow temps keep a slot: their MIR Copy-uses
                 // reload, so the later `drop(b)` still finds `b` bound.
+                if let Some(t) = spill.get(dest) {
+                    let s = crate::spill::spill_slot(dest);
+                    lines.push(format!("{} = alloc 8", s));
+                    lines.push(format!("store {}+0, {} as {}", s, dest, t));
+                }
+                return lines.join("\n");
+            }
+            // Scalar field of an aggregate local at offset 0 (REPORT
+            // section 12): same cell treatment as the off != 0 arm above.
+            if let Some((ty, foff)) = crate::render_util::ref_field_cell_ty(
+                place, *off, *off2, *deref, *deref_first, *deref_last,
+                pty.as_deref(), local_types,
+            ) {
+                lines.append(&mut crate::render_util::field_cell_lines(
+                    place, foff, &ty, dest, bid, mv_idx,
+                ));
                 if let Some(t) = spill.get(dest) {
                     let s = crate::spill::spill_slot(dest);
                     lines.push(format!("{} = alloc 8", s));

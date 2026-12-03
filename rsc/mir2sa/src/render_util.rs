@@ -418,6 +418,80 @@ pub fn ref_cell_ty(
     Some(sa.to_string())
 }
 
+/// SA type + byte offset of the cell a field borrow needs, or None when
+/// the borrow is not that shape.
+///
+/// Gates (all must hold): a scalar field of an aggregate local -- the
+/// referent type `pty` is a scalar primitive, the borrowed local's type
+/// in `local_types` is an aggregate (not a scalar, not a reference, not
+/// `buf`), no deref chain and no second offset (nested projections keep
+/// the old path). The byte offset comes from the MIR Ref's `off`, which
+/// is authoritative (the field-precision renderer already computes the
+/// same `add <place>, <off>` for it).
+///
+/// Why a cell: a field borrow hands out an address inside the aggregate's
+/// heap buffer (base or base+off), and the borrow-end `!` on a register
+/// holding such an address invalidates the buffer -- a later read of any
+/// field of the same aggregate then traps InvalidAddress (REPORT
+/// section 12: minimal SA repro X3, two-field println probe H). A
+/// private cell breaks the aliasing: the borrower points at the cell,
+/// the borrow-end `!` frees only the cell, and for `&mut` lower.rs
+/// copies the cell back into base+off when the borrow ends.
+pub fn ref_field_cell_ty(
+    place: &str,
+    off: u64,
+    off2: u64,
+    deref: bool,
+    deref_first: bool,
+    deref_last: bool,
+    pty: Option<&str>,
+    local_types: &std::collections::BTreeMap<String, String>,
+) -> Option<(String, u64)> {
+    if off2 != 0 || deref || deref_first || deref_last {
+        return None;
+    }
+    let pty = pty?;
+    let sa = match pty {
+        "bool" => "u8",
+        "usize" => "u64",
+        "isize" => "i64",
+        "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "char" => pty,
+        _ => return None,
+    };
+    let base = local_types.get(place)?;
+    match base.as_str() {
+        "bool" | "usize" | "isize" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "char" | "buf" => {
+            return None
+        }
+        b if b.starts_with('&') => return None,
+        _ => {}
+    }
+    Some((sa.to_string(), off))
+}
+
+/// Lines materializing a field-borrow cell: copy the field's current
+/// value in from base+off, hand out the cell's address. The caller has
+/// already pushed the `// mut-borrow` marker (when `mut_`) and the
+/// `// via` line; lower.rs parses this shape back via parse_mut_refcell
+/// (REPORT section 12).
+pub fn field_cell_lines(
+    place: &str,
+    off: u64,
+    ty: &str,
+    dest: &str,
+    bid: &str,
+    mv_idx: &mut usize,
+) -> Vec<String> {
+    let cell = format!("_refcell_{}_{}", bid, *mv_idx);
+    *mv_idx += 1;
+    vec![
+        format!("{} = alloc 8", cell),
+        format!("{}_v = load {}+{} as {}", cell, place, off, ty),
+        format!("store {}+0, {}_v as {}", cell, cell, ty),
+        format!("{} = add {}, 0", dest, cell),
+    ]
+}
+
 /// Index view of a Ref/RawPtr rvalue, Some only when an index form is
 /// present (a plain fat deref without an index keeps the old path:
 /// its address IS the pair address, not the data pointer).

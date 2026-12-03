@@ -1,0 +1,7 @@
+struct Pair { a: i32, b: i32 }
+fn main() {
+    let mut p = Pair { a: 7, b: 2 };
+    let q = &mut p.b;
+    *q = 9;
+    println!("a={} b={}", p.a, p.b);
+}

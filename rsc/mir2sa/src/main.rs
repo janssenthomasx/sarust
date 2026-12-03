@@ -1319,7 +1319,26 @@ _3 = add _refcell_bb0_0, 0"#;
                 "_3".to_string(),
                 "_1".to_string(),
                 "_refcell_bb0_0".to_string(),
-                "i32".to_string()
+                "i32".to_string(),
+                None
+            ))
+        );
+        // Field cell (REPORT section 12): the load line carries the
+        // base+off, and the copy-back target is base+off.
+        let field = r#"// mut-borrow (Phase1: & + Referee)
+// via (_1.1: i32)
+_refcell_bb0_0 = alloc 8
+_refcell_bb0_0_v = load _1+4 as i32
+store _refcell_bb0_0+0, _refcell_bb0_0_v as i32
+_3 = add _refcell_bb0_0, 0"#;
+        assert_eq!(
+            crate::lower::parse_mut_refcell(field),
+            Some((
+                "_3".to_string(),
+                "_1".to_string(),
+                "_refcell_bb0_0".to_string(),
+                "i32".to_string(),
+                Some(4)
             ))
         );
         // Immutable borrow: no marker, no triple.

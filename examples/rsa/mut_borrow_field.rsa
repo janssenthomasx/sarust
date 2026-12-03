@@ -1,0 +1,9 @@
+struct Pair { a: i32, b: i32 }
+fn bump_a(x: &mut i32) {
+    *x = 42;
+}
+fn main() {
+    let mut p = Pair { a: 7, b: 2 };
+    bump_a(&mut p.a);
+    println!("a={} b={}", p.a, p.b);
+}
