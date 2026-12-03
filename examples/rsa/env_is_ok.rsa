@@ -1,0 +1,4 @@
+fn main() {
+    let ok = std::env::var("RSA_AN").is_ok();
+    println!("ok={}", ok);
+}

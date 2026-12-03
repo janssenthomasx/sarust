@@ -417,6 +417,34 @@ pub fn move_frees(body_lines: &[Vec<String>]) -> BTreeMap<usize, Vec<String>> {
             }
         }
     }
+    // Registers stored into a spill slot escape the block: the slot is
+    // reloaded later (join/return), so freeing the register at the end
+    // of its def block frees the allocation the slot points to and the
+    // reload dangles (REPORT section 5 (4): phi def stores `_0_v1` /
+    // `_0_v0` into `_0_spill`, returned by `show` and read back by the
+    // caller's `unwrap_or` -- the interpreter traps InvalidAddress).
+    // A slot store is `store <base>_spill+0, <r> as <ty>`, or with the
+    // phi-def move prefix, `store <base>_spill+0, ^<r> as <ty>` (the
+    // move already consumes the def; freeing it again would double
+    // the release). Under-freeing here is safe (a leak, not a trap);
+    // the slot's consumer frees the allocation.
+    let mut slot_stored: BTreeSet<String> = BTreeSet::new();
+    for ls in body_lines.iter() {
+        for l in ls {
+            let t = l.trim_start();
+            if let Some(rest) = t.strip_prefix("store ") {
+                if let Some((slot, val)) = rest.split_once("+0, ") {
+                    if slot.trim_end().ends_with("_spill") {
+                        let r = val.split(" as ").next().unwrap_or("").trim();
+                        let r = r.strip_prefix('^').unwrap_or(r);
+                        if is_reg(r) {
+                            slot_stored.insert(r.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut out: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for (bi, ls) in body_lines.iter().enumerate() {
         if ls.is_empty() {
@@ -465,6 +493,11 @@ pub fn move_frees(body_lines: &[Vec<String>]) -> BTreeMap<usize, Vec<String>> {
                 continue;
             }
             if def_count.get(d).is_some_and(|&n| n != 1) {
+                continue;
+            }
+            // A value stored into a spill slot escapes through the slot:
+            // freeing it here dangles the later reload.
+            if slot_stored.contains(d) {
                 continue;
             }
             if moved.contains(d) || freed_anywhere.contains(d) || borrow_sources.contains(d) {
@@ -1361,6 +1394,68 @@ mod drop_tests {
         ];
         let frees = exit_frees(&body, &doms, 0);
         assert!(frees.values().all(|v| !v.contains(&"_1".to_string())));
+    }
+
+    #[test]
+    fn move_frees_skips_spill_stored() {
+        // REPORT section 5 (4): a plain-move def stored into a spill
+        // slot escapes through the slot (join/return reload), so freeing
+        // it at its def block's end dangles the reload (the interpreter
+        // traps InvalidAddress; native only tolerated it). The slot's
+        // consumer frees the allocation.
+        let body = vec![
+            lines(&[
+                "L_bb6:",
+                "_agg_bb6 = alloc 16",
+                "store _agg_bb6+0, -2 as i64",
+                "_0_v1 = _agg_bb6",
+                "store _0_spill+0, _0_v1 as ptr",
+                "jmp L_bb7",
+            ]),
+            lines(&[
+                "L_bb7:",
+                "_phi_bb7_0 = load _0_spill+0 as ptr",
+                "!_0_spill",
+                "return _phi_bb7_0",
+            ]),
+        ];
+        let out = move_frees(&body);
+        assert!(
+            out.values().all(|v| !v.contains(&"_0_v1".to_string())),
+            "spill-stored _0_v1 must not be move-freed: {:?}",
+            out
+        );
+    }
+
+    #[test]
+    fn move_frees_skips_caret_spill_stored() {
+        // REPORT section 5 (4): a phi def moved (`^`) into its spill
+        // slot is already consumed by the store; move_frees must still
+        // veto it (the `^` prefix must not hide the slot escape --
+        // re-emitting `!_0_v1` freed the block and env_q_len's run
+        // channel trapped InvalidAddress).
+        let body = vec![
+            lines(&[
+                "L_bb6:",
+                "_agg_bb6 = alloc 16",
+                "store _agg_bb6+0, -2 as i64",
+                "_0_v1 = _agg_bb6",
+                "store _0_spill+0, ^_0_v1 as ptr",
+                "jmp L_bb7",
+            ]),
+            lines(&[
+                "L_bb7:",
+                "_phi_bb7_0 = load _0_spill+0 as ptr",
+                "!_0_spill",
+                "return _phi_bb7_0",
+            ]),
+        ];
+        let out = move_frees(&body);
+        assert!(
+            out.values().all(|v| !v.contains(&"_0_v1".to_string())),
+            "caret spill-stored _0_v1 must not be move-freed: {:?}",
+            out
+        );
     }
 
     #[test]

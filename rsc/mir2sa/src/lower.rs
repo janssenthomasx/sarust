@@ -340,6 +340,13 @@ pub fn lower_function_with_layouts(
     // entry-allocated slot that every versioned def stores into; conflict
     // uses load from it (see phi.rs for the soundness gates).
     let reachable = crate::order::reachable_blocks(&f.blocks);
+    // Block id -> index, for the cleanup-region switch check below.
+    let block_idx: std::collections::HashMap<&str, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.as_str(), i))
+        .collect();
     let phi = crate::phi::build_phi(&f.blocks, &f.local_types, f.ret.as_deref(), &spill, &reachable);
     let phi_empty: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let phi_returns = crate::phi::return_blocks(&f.blocks);
@@ -651,11 +658,26 @@ pub fn lower_function_with_layouts(
                     // Phi def store: every versioned def of a phi local
                     // refreshes the slot (skipped for dead literals, whose
                     // dest binds nothing; rebinds `continue` above, and
-                    // their first value is already in the slot).
+                    // their first value is already in the slot). When the
+                    // def is dead after this store, move (`^`) it into
+                    // the slot: the register becomes Consumed, so `sa
+                    // check` no longer reports it live at return, while
+                    // the allocation stays alive in the slot for the join
+                    // load / return / caller (REPORT section 5 (4): the
+                    // plain store left `_0_v0`/`_0_v1` Active and
+                    // result_parse_q leaked; the old `!d` release freed
+                    // the block and dangled the caller's read).
                     if !dead_literal {
                         let base = crate::asm::strip_version_suffix(dest).to_string();
                         if let Some(ty) = phi_b.get(&base) {
-                            out.push(format!("    store {}+0, {} as {}", spill_slot(&base), dest, ty));
+                            let mv = if phi_def_dead_after(b, si, dest) { "^" } else { "" };
+                            out.push(format!(
+                                "    store {}+0, {}{} as {}",
+                                spill_slot(&base),
+                                mv,
+                                dest,
+                                ty
+                            ));
                         }
                     }
                 }
@@ -985,27 +1007,29 @@ pub fn lower_function_with_layouts(
                             out.push(format!("    store {}+0, {} as {}", slot, d, ty));
                         }
                         // Phi def store (non-rebind call dests only).
+                        // No release of the dest follows: the value now
+                        // lives in the slot, and releasing the dest would
+                        // free the very allocation the slot points to --
+                        // the slot load (join/return) then dangles and the
+                        // interpreter traps InvalidAddress on first read
+                        // (REPORT section 5 (4): `?` in a Result-returning
+                        // `show`, read back by the caller's `unwrap_or`).
+                        // The slot's consumer (the join load, the return,
+                        // ultimately the caller) frees the allocation.
+                        // The old code claimed the interpreter marks a ptr
+                        // store's source interior so the release is a
+                        // no-op; that is false for a slot store (dropping
+                        // `!_0_v0` fixes the env `?` samples' run channel;
+                        // native only tolerated it because freed bytes
+                        // stay readable there).
                         let base = crate::asm::strip_version_suffix(d).to_string();
                         if let Some(ty) = phi_b.get(&base) {
-                            out.push(format!("    store {}+0, {} as {}", spill_slot(&base), d, ty));
-                            // The value now lives in the slot, so the dest
-                            // register is dead here. Release it when nothing
-                            // else in this block reads it: the interpreter
-                            // marks a ptr store's source interior, so the
-                            // release is a no-op at runtime (no dangling
-                            // slot pointer). Without this, a call dest whose
-                            // block does not dominate the exit (e.g. the
-                            // error arm of a `?`) leaks through the verifier
-                            // as "live registers remain at function exit".
-                            let later = b.statements.iter().any(|st| match st {
-                                crate::mir::Stmt::Assign { dest: dd, rvalue, .. } => {
-                                    dd.as_str() == d.as_str() || mentions(rvalue, d)
-                                }
-                                _ => false,
-                            });
-                            if !later {
-                                out.push(format!("    !{}", d));
-                            }
+                            // Move (`^`) the dest into the slot: it is
+                            // bound by this terminator call, so no later
+                            // statement can read it and successors read
+                            // the slot, not the def (same ownership
+                            // transfer as the Assign arm, REPORT 5 (4)).
+                            out.push(format!("    store {}+0, ^{} as {}", spill_slot(&base), d, ty));
                         }
                     }
                 }
@@ -1084,6 +1108,29 @@ pub fn lower_function_with_layouts(
                 // compares via `eq` + two-target `br` (inline `==` is
                 // ForbiddenSyntax); fallthrough lands on per-arm labels.
                 // Unresolvable const discriminants go loud (control preserved).
+                // Cleanup-region switch (REPORT section 5 (4), `an` bb9):
+                // the block is unreachable from the entry (only reachable
+                // via unwinding, which SA does not model) and every arm
+                // stays inside the cleanup region, so the discriminant
+                // value is unobservable: no arm can run, and a slot load
+                // there would trap in `sa check` (phi.rs). Keep the
+                // control-preserving jump to `otherwise` without counting
+                // UNSUPPORTED -- same justification as the cleanup-block
+                // Discriminant binding above (REPORT section 5 (1)).
+                let cleanup_switch = !reachable.contains(&bi)
+                    && targets.iter().all(|(_, t)| {
+                        block_idx
+                            .get(t.as_str())
+                            .is_some_and(|j| !reachable.contains(j))
+                    })
+                    && block_idx
+                        .get(otherwise.as_str())
+                        .is_some_and(|j| !reachable.contains(j));
+                if cleanup_switch && const_needs_loud(discr) {
+                    out.push("    // cleanup-region switch: unresolvable discriminant in an unreachable block, all arms stay in the cleanup region (control preserved, otherwise arm)".to_string());
+                    out.push(format!("    jmp {}", sa_label(otherwise)));
+                    continue;
+                }
                 if const_needs_loud(discr) {
                     let kind = loud_const_kind(discr).unwrap_or("ConstValue");
                     unsup.push(format!("{}: Switch{}", b.id, kind));
@@ -1096,6 +1143,11 @@ pub fn lower_function_with_layouts(
                 // discriminant loads into a temp first (a plain `tmp =
                 // place` would bind the root local).
                 if crate::render_util::operand_proj_loud(discr) {
+                    if cleanup_switch {
+                        out.push("    // cleanup-region switch: unrenderable field projection in an unreachable block, all arms stay in the cleanup region (control preserved, otherwise arm)".to_string());
+                        out.push(format!("    jmp {}", sa_label(otherwise)));
+                        continue;
+                    }
                     unsup.push(format!("{}: SwitchFieldProjection", b.id));
                     out.push("    // UNSUPPORTED switch-discr: unrenderable field projection (control preserved)".to_string());
                     out.push(format!("    jmp {}", sa_label(otherwise)));
@@ -1646,6 +1698,130 @@ pub fn extern_decl(name: &str, sig: &Option<(Vec<String>, String)>) -> String {
 /// closure decls plus one body per function. Shared by `lower` (one
 /// input file) and `link` (several merged files) so both emit the
 /// same header/extern/body shape; returns (sa_text, unsupported).
+/// True when an rvalue mentions register `d` as a source place (restored
+/// from the pre-(4) phi-store release: it decided whether a phi-stored
+/// dest was dead after its store inside one block). Places are compared
+/// by base local, so versioned (`_0_v1`) and unversioned (`_0`) forms
+/// match the same local.
+fn mentions(rvalue: &crate::mir::Rvalue, d: &str) -> bool {
+    use crate::mir::{Operand, Rvalue};
+    fn same_base(place: &str, d: &str) -> bool {
+        place == d || crate::asm::strip_version_suffix(place) == d
+    }
+    fn op_hit(o: &Operand, d: &str) -> bool {
+        match o {
+            Operand::Move { place, .. }
+            | Operand::Copy { place, .. }
+            | Operand::Conflict { place, .. }
+            | Operand::Index { place, .. } => same_base(place, d),
+            Operand::Const { .. } => false,
+        }
+    }
+    match rvalue {
+        Rvalue::Use { op } => op_hit(op, d),
+        Rvalue::Ref { place, .. } => same_base(place, d),
+        Rvalue::RawPtr { place, .. } => same_base(place, d),
+        Rvalue::Discriminant { place, .. } => same_base(place, d),
+        Rvalue::Aggregate { elems, .. } => elems.iter().any(|e| op_hit(e, d)),
+        Rvalue::Call { args, .. } => args.iter().any(|e| op_hit(e, d)),
+        _ => false,
+    }
+}
+
+/// True when an operand mentions register `d` as a source place.
+fn operand_mentions(op: &crate::mir::Operand, d: &str) -> bool {
+    use crate::mir::Operand;
+    match op {
+        Operand::Move { place, .. }
+        | Operand::Copy { place, .. }
+        | Operand::Conflict { place, .. }
+        | Operand::Index { place, .. } => {
+            place == d || crate::asm::strip_version_suffix(place) == d
+        }
+        Operand::Const { .. } => false,
+    }
+}
+
+/// True when a place string (e.g. `(_0)`, `(*_1)`) names local `d`.
+fn place_mentions(place: &str, d: &str) -> bool {
+    place
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == d || crate::asm::strip_version_suffix(tok) == d)
+}
+
+/// True when a phi def `dest` (versioned, e.g. `_0_v1`) has no later use
+/// in its block: no later statement reads or redefines its base local,
+/// and the terminator does not use the base. Then the def's value is
+/// dead after the phi-slot store and the store may move (`^`) it into
+/// the slot, transferring ownership there (REPORT section 5 (4)).
+fn phi_def_dead_after(block: &crate::mir::Block, si: usize, dest: &str) -> bool {
+    use crate::mir::{Stmt, Term};
+    let base = crate::asm::strip_version_suffix(dest);
+    for st in block.statements.iter().skip(si + 1) {
+        match st {
+            Stmt::Assign { dest: dd, rvalue, .. } => {
+                if dd.as_str() == base || mentions(rvalue, base) {
+                    return false;
+                }
+            }
+            Stmt::SetDisc { place, .. } => {
+                if place_mentions(place, base) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    match &block.terminator {
+        Term::Call { args, dest: td, .. } => {
+            if args.iter().any(|a| operand_mentions(a, base)) {
+                return false;
+            }
+            if td
+                .as_deref()
+                .is_some_and(|t| crate::asm::strip_version_suffix(t) == base)
+            {
+                return false;
+            }
+        }
+        Term::SwitchInt { discr, .. } => {
+            if operand_mentions(discr, base) {
+                return false;
+            }
+        }
+        Term::Assert { cond, .. } => {
+            if operand_mentions(cond, base) {
+                return false;
+            }
+        }
+        Term::Return { ret } => {
+            if ret.as_deref().is_some_and(|r| {
+                r == dest || crate::asm::strip_version_suffix(r) == base
+            }) {
+                return false;
+            }
+        }
+        Term::Drop { place, .. } => {
+            if place_mentions(place, base) {
+                return false;
+            }
+        }
+        Term::InlineAsm { ins, outs, .. } => {
+            if ins.iter().any(|a| operand_mentions(a, base)) {
+                return false;
+            }
+            if outs
+                .iter()
+                .any(|o| crate::asm::strip_version_suffix(o) == base)
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 pub fn render_sa(mir: &MirFile) -> (String, Vec<String>) {
     let mut unsup = vec![];
     // Bodies joined by "\n"; each body already ends with one trailing newline.
@@ -1686,28 +1862,6 @@ pub fn render_sa(mir: &MirFile) -> (String, Vec<String>) {
     (sa_compat, unsup)
 }
 
-/// True when an rvalue renders none/some of register `d`: used to decide
-/// whether a phi-stored call dest is dead after its store inside one block.
-fn mentions(rvalue: &crate::mir::Rvalue, d: &str) -> bool {
-    use crate::mir::{Operand, Rvalue};
-    fn op_hit(o: &Operand, d: &str) -> bool {
-        match o {
-            Operand::Move { place, .. } | Operand::Copy { place, .. } => place == d,
-            Operand::Conflict { place, .. } => place == d,
-            Operand::Index { place, .. } => place == d,
-            Operand::Const { .. } => false,
-        }
-    }
-    match rvalue {
-        Rvalue::Use { op } => op_hit(op, d),
-        Rvalue::Ref { place, .. } => place == d,
-        Rvalue::RawPtr { place, .. } => place == d,
-        Rvalue::Discriminant { place, .. } => place == d,
-        Rvalue::Aggregate { elems, .. } => elems.iter().any(|e| op_hit(e, d)),
-        Rvalue::Call { args, .. } => args.iter().any(|e| op_hit(e, d)),
-        _ => false,
-    }
-}
 
 pub fn cmd_lower(args: &[String]) -> ExitCode {
     let (mut input, mut out, mut strict) = (None, None, false);

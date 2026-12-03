@@ -12,6 +12,9 @@
 @extern sa_std_fs_read_file(&path: ptr, path_len: u64, max_bytes: u64, &out_handle: ptr) -> i32
 @extern sa_fs_read_buffer_data(handle: u64) -> &ptr
 @extern sa_fs_read_buffer_len(handle: u64) -> u64
+@extern sa_env_get(key: ptr, key_len: u64) -> u64
+@extern sa_env_buffer_data(buffer: u64) -> &ptr
+@extern sa_env_buffer_len(buffer: u64) -> u64
 
 // Linux only: the argv bytes come from /proc/self/cmdline (NUL separated).
 @const RSA_PROC_CMDLINE = utf8:"/proc/self/cmdline"
@@ -211,5 +214,55 @@ L_RT_ERR:
     !_hc
     !st
     !ok
+    !_a0
+    return out
+
+// ---- std::env::var(&str) -> Result<String, VarError> -----------------------
+// Native channel: sa_env_get returns a registry handle (u64), 0 = missing
+// (or policy-denied). sa_env_buffer_data/len read the value bytes out of
+// the handle, same shape as the fs read buffer in @rsa_read_to_string.
+// Result record (plain tag -- the Discriminant/SwitchInt lowering for
+// Result<String, VarError> compares the tag word to 0/1, see the env
+// samples' body.sa): [tag: i64][payload: ptr], tag 0 = Ok (String record
+// at +8), tag 1 = Err (VarError record at +8; NotPresent = 0 at +0, never
+// inspected except through FromResidual's verbatim copy).
+@rsa_env_var(&_a0: ptr) -> ptr:
+L_EV_ENTRY:
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    h = call @sa_env_get(&bp, bl)
+    missing = eq h, 0
+    br missing -> L_EV_ERR, L_EV_READ
+L_EV_READ:
+    data = call @sa_env_buffer_data(h)
+    n = call @sa_env_buffer_len(h)
+    b = alloc n
+    call @sa_mem_copy(&b, &data, n)
+    s = alloc 24
+    store s+0, ^b as ptr
+    store s+8, n as u64
+    store s+16, n as u64
+    out = alloc 16
+    store out+0, 0 as i64
+    store out+8, ^s as ptr
+    !bp
+    !bl
+    !h
+    !data
+    !n
+    !missing
+    !_a0
+    return out
+L_EV_ERR:
+    out = alloc 16
+    store out+0, 1 as i64
+    e = alloc 16
+    store e+0, 0 as i64
+    store e+8, 0 as u64
+    store out+8, ^e as ptr
+    !bp
+    !bl
+    !h
+    !missing
     !_a0
     return out

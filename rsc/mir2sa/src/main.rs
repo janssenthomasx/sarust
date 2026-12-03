@@ -828,6 +828,29 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_region_switch_conflict_is_quiet() {
+        // REPORT section 5 (4), `an` bb9: a SwitchInt on a join-conflicted
+        // drop flag inside an unreachable cleanup block, with every arm
+        // staying in the cleanup region, is unobservable (SA has no
+        // unwinding) -- it keeps the control-preserving jump to `otherwise`
+        // without counting UNSUPPORTED.
+        let f = blank_fn("f_cleanup_sw", vec![
+            blank_block("bb0", Term::Return { ret: None }),
+            blank_block("bb7", Term::Resume),
+            blank_block("bb8", Term::Drop { place: "_2".to_string(), target: "bb7".to_string() }),
+            blank_block("bb9", Term::SwitchInt {
+                discr: Box::new(Operand::Conflict { place: "_7".to_string(), off: 0, off2: 0, deref: false, deref_first: false, deref_last: false, pty: None, proj_loud: false }),
+                targets: vec![("0".to_string(), "bb7".to_string())],
+                otherwise: "bb8".to_string(),
+            }),
+        ]);
+        let mut unsup = vec![];
+        let sa = lower_function_with_layouts(&f, &mut unsup, &crate::place_store::AdtLayoutIndex::default());
+        assert!(unsup.is_empty(), "unsup: {:?}", unsup);
+        assert!(sa.contains("jmp L_bb8"), "otherwise jump:\n{}", sa);
+    }
+
+    #[test]
     fn static_cell_two_defs_share_one_cell_via_add() {
         // 118: two address locals for the same static bind one entry
         // cell. The bind must be `add cell, 0` (a read), never a plain

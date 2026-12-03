@@ -1,0 +1,8 @@
+fn show() -> Result<usize, Box<dyn std::error::Error>> {
+    let v = std::env::var("RSA_NEVER_SET_XYZ").unwrap_or("fallback".to_string());
+    Ok(v.len())
+}
+fn main() {
+    let r = show();
+    println!("{}", r.unwrap_or(0));
+}

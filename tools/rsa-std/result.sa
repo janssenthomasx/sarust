@@ -153,6 +153,87 @@ L_SP_OUT:
 // inside sa_std when the interpreter cannot call the Zig one). rsa_std
 // owns a pure-SA implementation so both channels run: unsigned overflow is
 // exact via `a != 0 && product / a != b`.
+// <str as std::string::ToString>::to_string(&str) -> String
+// Input is mir2sa's (bytes ptr, len) pair. The bytes are copied into a
+// fresh buffer (the caller's literal buffer is released after the call),
+// and the String record owns it -- same construction as @rsa_read_to_string.
+@rsa_str_to_string(&_a0: ptr) -> ptr:
+L_ST_ENTRY:
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    b = alloc bl
+    call @sa_mem_copy(&b, &bp, bl)
+    s = alloc 24
+    store s+0, ^b as ptr
+    store s+8, bl as u64
+    store s+16, bl as u64
+    !bp
+    !bl
+    !_a0
+    return s
+
+// <Result<String, VarError>>::unwrap_or(self, default: String) -> String
+// The env Result is a plain-tag record [tag: i64][payload: ptr] (tag 0 =
+// Ok, String record at +8; tag 1 = Err). Ok moves the String record
+// pointer out (the caller frees only the 16-byte Result cell afterwards,
+// which does not touch the String record -- same as @rsa_try_branch's
+// verbatim copy). Err returns a fresh COPY of the default String record:
+// the caller frees the default record after the call, so returning its
+// pointer would dangle; the copy shares the byte buffer but does not own
+// it (plain store, not `^`), so the copy's later drop frees only the
+// record, never the buffer twice.
+@rsa_result_unwrap_or_string(&_a0: ptr, &_a1: ptr) -> ptr:
+L_UOS_ENTRY:
+    w0 = load _a0+0 as i64
+    ok = eq w0, 0
+    br ok -> L_UOS_OK, L_UOS_ERR
+L_UOS_OK:
+    s = load _a0+8 as ptr
+    !w0
+    !ok
+    !_a0
+    !_a1
+    return s
+L_UOS_ERR:
+    p0 = load _a1+0 as ptr
+    p1 = load _a1+8 as u64
+    p2 = load _a1+16 as u64
+    r = alloc 24
+    store r+0, p0 as ptr
+    store r+8, p1 as u64
+    store r+16, p2 as u64
+    !w0
+    !ok
+    !p1
+    !p2
+    !_a0
+    !_a1
+    return r
+
+// <Result<usize, Box<dyn Error>>>::unwrap_or(self, default: usize) -> usize
+// Same shape as @rsa_unwrap_or_usize_varerror, but the Ok tag is 0 (the
+// driver's tag value for this instantiation; the Err case never arrives
+// in the env samples, `show` always returns Ok). The by-value default
+// must be consumed on the Ok path too (`!_a1`, a u64 no-op) or the join
+// traps PhiStateConflict -- see the varerror adapter.
+@rsa_result_unwrap_or_usize_boxerr(&_a0: ptr, _a1: u64) -> u64:
+L_UOB_ENTRY:
+    tag = load _a0+0 as i64
+    isok = eq tag, 0
+    br isok -> L_UOB_OK, L_UOB_ERR
+L_UOB_OK:
+    v = load _a0+8 as u64
+    !_a1
+    jmp L_UOB_OUT
+L_UOB_ERR:
+    v = _a1
+    jmp L_UOB_OUT
+L_UOB_OUT:
+    !tag
+    !isok
+    !_a0
+    return v
+
 @rsa_mul_checked(a: u64, b: u64) -> ptr:
 L_MC_ENTRY:
     p = mul a, b
@@ -183,3 +264,49 @@ L_MC_OUT:
     !a
     !b
     return out
+
+// <Result<String, VarError>>::is_ok(&self) -> bool
+// The env Result is a plain-tag record [tag: i64][payload: ptr] (tag 0 =
+// Ok, tag 1 = Err). Borrowed: the caller releases the record after the
+// call, so this only reads the tag word.
+@rsa_result_string_is_ok(&_a0: ptr) -> u8:
+L_RIO_ENTRY:
+    w0 = load _a0+0 as i64
+    is0 = eq w0, 0
+    br is0 -> L_RIO_ONE, L_RIO_ZERO
+L_RIO_ONE:
+    ok = 1
+    jmp L_RIO_OUT
+L_RIO_ZERO:
+    ok = 0
+    jmp L_RIO_OUT
+L_RIO_OUT:
+    !w0
+    !is0
+    !_a0
+    return ok
+
+// <Result<usize, VarError>>::unwrap_or(self, default) -> usize
+// The Ok tag for Result<usize, VarError> is the niche value -2 (sars
+// enum_tag_info: value 18446744073709551614, untagged variant 0); the
+// Err tag is whatever FromResidual copied through from the env Err
+// record (1, from @rsa_env_var), i.e. anything != -2. self is consumed
+// (Move) -- the caller releases the record right after the call, so the
+// helper only reads the payload word, it never takes ownership of it.
+@rsa_unwrap_or_usize_varerror(&_a0: ptr, _a1: u64) -> u64:
+L_UOU_ENTRY:
+    tag = load _a0+0 as i64
+    isok = eq tag, -2
+    br isok -> L_UOU_OK, L_UOU_ERR
+L_UOU_OK:
+    v = load _a0+8 as u64
+    !_a1
+    jmp L_UOU_OUT
+L_UOU_ERR:
+    v = _a1
+    jmp L_UOU_OUT
+L_UOU_OUT:
+    !tag
+    !isok
+    !_a0
+    return v

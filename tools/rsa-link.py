@@ -83,6 +83,12 @@ MAP = [
     (r"^sa_num_mul_checked$", "rsa_mul_checked", ["", ""]),
     (r"^std_env_args$", "rsa_env_args", []),
     (r"^std_env_Args_as_std_iter_Iterator_count$", "rsa_env_args_count", ["&"]),
+    (r"^std_env_var_str$", "rsa_env_var", ["&"]),
+    (r"^std_result_Result_std_string_String_std_env_VarError_is_ok$", "rsa_result_string_is_ok", ["&"]),
+    (r"^std_result_Result_usize_std_env_VarError_unwrap_or$", "rsa_unwrap_or_usize_varerror", ["&", ""]),
+    (r"^str_as_std_string_ToString_to_string$", "rsa_str_to_string", ["&"]),
+    (r"^std_result_Result_std_string_String_std_env_VarError_unwrap_or$", "rsa_result_unwrap_or_string", ["&", "&"]),
+    (r"^std_result_Result_usize_std_boxed_Box_dyn_std_error_Error_unwrap_or$", "rsa_result_unwrap_or_usize_boxerr", ["&", ""]),
 ]
 
 # Channel backends: the interpreter (sa run) resolves the sys_* built-ins and

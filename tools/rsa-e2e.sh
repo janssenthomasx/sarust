@@ -42,6 +42,7 @@ fi
 # exactly 17 bytes, "hello file world" + newline. Rewritten every run so
 # the samples are hermetic and do not depend on a stale /tmp file.
 printf 'hello file world\n' > /tmp/rsa-fixture.txt
+export RSA_AN=hello  # fixture for the env samples (REPORT section 5 (4)); len 5
 rm -rf "$OUT"; mkdir -p "$OUT"
 pass=0; fail=0; names=("$@")
 if [ ${#names[@]} -eq 0 ]; then

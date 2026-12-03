@@ -1,0 +1,7 @@
+fn show() -> Result<usize, std::env::VarError> {
+    let v = std::env::var("RSA_AN")?;
+    Ok(v.len())
+}
+fn main() {
+    println!("{}", show().unwrap_or(0));
+}

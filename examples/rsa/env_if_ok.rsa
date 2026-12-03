@@ -1,0 +1,4 @@
+fn main() {
+    let v = std::env::var("RSA_AN");
+    if v.is_ok() { println!("ok"); } else { println!("missing"); }
+}

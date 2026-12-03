@@ -97,3 +97,203 @@ L_EA_ENTRY:
     !n
     return h
 
+
+// ---- std::env::var(&str) -> Result<String, VarError> -----------------------
+// Run channel: the interpreter has no env syscall, so read the
+// interpreter's own environ (the process that runs `sa run` carries the
+// caller's environment) via the vetted sys_read_file primitive and scan
+// the NUL-separated KEY=VALUE entries for the requested key. Same Result
+// layout as the native backend: [tag: i64][payload: ptr], tag 0 = Ok
+// (String record at +8), tag 1 = Err (VarError record at +8).
+@const RSA_PROC_ENVIRON = utf8:"/proc/self/environ"
+@rsa_env_var(&_a0: ptr) -> ptr:
+L_EV_ENTRY:
+    one = 1
+    zero = 0
+    bp = load _a0+0 as ptr
+    bl = load _a0+8 as u64
+    epl = 18
+    ep = alloc epl
+    call @sa_mem_copy(&ep, &RSA_PROC_ENVIRON, epl)
+    _lc = alloc 8
+    store _lc+0, 0 as u64
+    data = call @sys_read_file(*ep, epl, *_lc)
+    n = load _lc+0 as u64
+    failed = eq data, 0
+    i = 0
+    j = 0
+    k = 0
+    more = 0
+    jmore = 0
+    kmore = 0
+    vmore = 0
+    p1 = 0
+    c1 = 0
+    p2 = 0
+    c2 = 0
+    same = 0
+    p3 = 0
+    c3 = 0
+    iseq = 0
+    p4 = 0
+    c4 = 0
+    isz = 0
+    p5 = 0
+    c5 = 0
+    isz5 = 0
+    vstart = 0
+    vlen = 0
+    vsrc = 0
+    br failed -> L_EV_ERR, L_EV_SCAN
+L_EV_SCAN:
+    jmp L_EV_TOP
+L_EV_TOP:
+    more = slt i, n
+    br more -> L_EV_CMP, L_EV_ERR
+L_EV_CMP:
+    j = 0
+    jmp L_EV_JTOP
+L_EV_JTOP:
+    jmore = slt j, bl
+    br jmore -> L_EV_JBODY, L_EV_JDONE
+L_EV_JBODY:
+    p1 = add data, i
+    p1 = add p1, j
+    c1 = load p1+0 as u8
+    p2 = add bp, j
+    c2 = load p2+0 as u8
+    same = eq c1, c2
+    br same -> L_EV_JNEXT, L_EV_SKIP
+L_EV_JNEXT:
+    j = add j, one
+    jmp L_EV_JTOP
+L_EV_JDONE:
+    p3 = add data, i
+    p3 = add p3, bl
+    c3 = load p3+0 as u8
+    iseq = eq c3, 61
+    br iseq -> L_EV_FOUND, L_EV_SKIP
+L_EV_SKIP:
+    k = add i, zero
+    jmp L_EV_KTOP
+L_EV_KTOP:
+    kmore = slt k, n
+    br kmore -> L_EV_KBODY, L_EV_ERR
+L_EV_KBODY:
+    p4 = add data, k
+    c4 = load p4+0 as u8
+    isz = eq c4, 0
+    br isz -> L_EV_KDONE, L_EV_KNEXT
+L_EV_KNEXT:
+    k = add k, one
+    jmp L_EV_KTOP
+L_EV_KDONE:
+    i = add k, one
+    jmp L_EV_TOP
+L_EV_FOUND:
+    vstart = add i, bl
+    vstart = add vstart, one
+    k = add vstart, zero
+    jmp L_EV_VTOP
+L_EV_VTOP:
+    vmore = slt k, n
+    br vmore -> L_EV_VBODY, L_EV_VDONE
+L_EV_VBODY:
+    p5 = add data, k
+    c5 = load p5+0 as u8
+    isz5 = eq c5, 0
+    br isz5 -> L_EV_VDONE, L_EV_VNEXT
+L_EV_VNEXT:
+    k = add k, one
+    jmp L_EV_VTOP
+L_EV_VDONE:
+    vlen = sub k, vstart
+    b = alloc vlen
+    vsrc = add data, vstart
+    call @sa_mem_copy(&b, &vsrc, vlen)
+    s = alloc 24
+    store s+0, ^b as ptr
+    store s+8, vlen as u64
+    store s+16, vlen as u64
+    out = alloc 16
+    store out+0, 0 as i64
+    store out+8, ^s as ptr
+    !one
+    !zero
+    !bp
+    !bl
+    !epl
+    !ep
+    !_lc
+    !data
+    !n
+    !failed
+    !i
+    !j
+    !k
+    !more
+    !jmore
+    !kmore
+    !vmore
+    !p1
+    !c1
+    !p2
+    !c2
+    !same
+    !p3
+    !c3
+    !iseq
+    !p4
+    !c4
+    !isz
+    !p5
+    !c5
+    !isz5
+    !vstart
+    !vlen
+    !vsrc
+    !_a0
+    return out
+L_EV_ERR:
+    out = alloc 16
+    store out+0, 1 as i64
+    e = alloc 16
+    store e+0, 0 as i64
+    store e+8, 0 as u64
+    store out+8, ^e as ptr
+    !one
+    !zero
+    !bp
+    !bl
+    !epl
+    !ep
+    !_lc
+    !data
+    !n
+    !failed
+    !i
+    !j
+    !k
+    !more
+    !jmore
+    !kmore
+    !vmore
+    !p1
+    !c1
+    !p2
+    !c2
+    !same
+    !p3
+    !c3
+    !iseq
+    !p4
+    !c4
+    !isz
+    !p5
+    !c5
+    !isz5
+    !vstart
+    !vlen
+    !vsrc
+    !_a0
+    return out

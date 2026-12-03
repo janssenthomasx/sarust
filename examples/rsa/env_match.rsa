@@ -1,0 +1,7 @@
+fn main() {
+    let v = std::env::var("RSA_AN");
+    match v {
+        Ok(s) => println!("len={}", s.len()),
+        Err(_) => println!("err"),
+    }
+}
