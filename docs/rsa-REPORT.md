@@ -188,6 +188,7 @@ argc 样例 `std::env::args().count()`：解释器通道 `argc=0`（无参运行
 ## 6. 本地提交（未推送）
 
 ```
+059d849 rsa-spike: &mut field borrow cell + copy-back, e2e 38/38
 6155e82 rsa-spike: &mut scalar borrow cell + copy-back, checked add/sub/mul, e2e 34/34
 f62caa0 rsa-spike: record env landing commit c74dd54 in docs/rsa-REPORT.md
 c74dd54 rsa-spike: env (REPORT sec5 item 4), 9 env samples dual-channel, e2e 24/24
@@ -612,10 +613,103 @@ sa_std（`sci/sa_std/core/num/num.sai`）的契约 `(i64, i64) -> i64` 返回值
   的 `&mut` 借用（phase-4 loop end 已接拷回，但无样例覆盖）、跨块借用
   （借用在 A 块创建、在 B 块的调用里用完——phase-5 的 def-block end 只
   覆盖块内用完的形状，跨块的结束点未确认，按现有结束点推断可能报
-  BorrowConflict（响亮失败），需复现确认）、`&mut` 字段借用
-  （`&mut p.a`，带 offset，不进 `ref_cell_ty` 的整局部门，仍走老 `&reg`
-  路径——聚合字段的寄存器形态与标量不同，需另起复现）。下一步：任一形态
+  BorrowConflict（响亮失败），需复现确认）、`&mut` 字段借用——**已修，2026-12-03，见第 12 节**。下一步：任一形态
   先写最小复现，再决定是否修。
 - checked 算术的 i32 溢出不 trap（见上节），与原生通道一致，留作已知限制。
-- 建议下一步（按 BRIEF 的 CLI 面）：把 `&mut` 字段借用或文件/Result 面的
-  样例继续做深；或先请 muse 验收本轮 6155e82 再开下一条。
+- 建议下一步（按 BRIEF 的 CLI 面）：把循环体内或跨块的 `&mut` 借用、或文件/Result 面的
+  样例继续做深；或先请 muse 验收本轮 059d849 再开下一条。
+
+## 12. &mut 字段借用落地记录（2026-12-03，ruili）
+
+### 结论先行
+第 11 节记账的 `&mut` 字段借用已修，提交 059d849（本地提交，未推送）。4 个
+新样例双通道全绿；全量 e2e **PASS=38 FAIL=0**（基线 34 + 本轮 4）；
+mir2sa 单元测试 **195 passed, 0 failed**（与基线持平，未新增测试函数，
+`mut_refcell_parse` 已扩展覆盖字段三元组）。
+
+### 最小复现与修前失败证据
+样例 `examples/rsa/mut_borrow_field.rsa`（`bump_a(&mut p.a)` 把 7 改成 42，
+再双字段打印，期望 `a=42 b=2`），修前：
+- gate 过，sars 过，mir2sa UNSUPPORTED=0，link 双通道过，`sa check` 过；
+- `sa run` 报 `error: InvalidAddress`，run.out 为空，FAIL at=run-diff。
+日志 `/media/vdb/rsa-work/mutborrow-field-repro-20261203.log`。
+
+### 定位：字段借用走老路径，借用结束的释放使聚合缓冲失效
+单变量探针（探针文件已删、结论留档；修后 10 个形状全绿，日志
+`/media/vdb/rsa-work/mutborrow-field-postfix-20261203.log`）：
+- 探针 A：`bump_a(&mut p.a)` 后只打印常量 `done`——PASS。调用本身没错。
+- 探针 B：`bump_b(&mut p.b)`（offset 4）后双字段打印——FAIL，InvalidAddress。
+- 探针 C：`bump_b(&mut p.b)` 后只打印 `done`——PASS。写穿本身没错。
+- 探针 D：函数内 `let q = &mut p.b; *q = 9;` 后双字段打印——FAIL。
+- 探针 E：不可变 `let r = &p.a;` 后分两次单字段打印——PASS。
+- 探针 F/G：`&mut p.b` 写穿后单字段读回 `b=9`——PASS（调用形与直接形）。
+- 探针 H：无任何 `&mut`，`println!("a={} b={}", p.a, p.b)`——FAIL。
+  决定性证据：失败与 `&mut` 本身无关，只与“借用结束后双字段同打”有关。
+- 探针 I：`&mut p.b` 写穿后单读 `p.a`——PASS。
+- SA 层最小复现（`/tmp/sa-bang/`，手写 .sa，不进语料）：X3——借缓冲基
+  址、释放、再读缓冲，`error: InvalidAddress`；X1/X2 跨块同错；`h_shape`
+  复现 H 的完整形状；W1（去掉块 2 的解引用）通过，W2（块 2 改现场算地址）
+  与 W3（把释放移到解引用之后）仍错——错在借用结束的释放，不在元组、
+  不在跨块、不在释放点位置。
+根因在 mir2sa：字段借用不进 `ref_cell_ty` 的整局部门——`off != 0` 直接
+return None（`p.b`），`off == 0` 时基类型 `Pair` 不是标量也 return None
+（`p.a`）——回落老 `&reg` / `field_addr` 路径，借用人直接握着聚合堆缓冲
+的基址或基址+偏移；借用结束的 `!借用人` 使该缓冲失效，后读任一字段都
+报 InvalidAddress。`&mut` 的写穿本身是对的（探针 F/G 写穿后单读正确），
+错的是借用人的地址与聚合缓冲别名。
+
+### 修法（文件级，相对 HEAD e6631d4，提交 059d849）
+与第 11 节的标量修法同形：字段借用也物化私有单元格，借用人只握单元格
+地址；`&mut` 在借用结束时把单元格拷回基址+偏移。都在 mir2sa 内，未碰
+sci、未碰 SAB：
+- `rsc/mir2sa/src/render_util.rs`（+74）：新增 `ref_field_cell_ty`
+  （门：标量字段类型、基类型是聚合、非引用非 buf、无 deref 链、无第二偏
+  移；偏移取 MIR Ref 的 `off`）与 `field_cell_lines`（`alloc` + 从基址+偏
+  移 `load` 进单元格 + `store` + `borrower = add cell, 0`）。
+- `rsc/mir2sa/src/render.rs`（+35）：Ref 的字段精度臂（`off != 0`）与
+  整局部回落臂（`off == 0`）在老路径前先查 `ref_field_cell_ty`，命中则
+  发单元格；`&` 与 `&mut` 都物化（不可变借用只拷入，借用期不可写，精确）。
+- `rsc/mir2sa/src/lower.rs`（+141/-33）：`parse_mut_refcell` 改五元组，
+  接受字段三元组的可选 `load` 行（`_v = load base+off`），返回
+  （borrower, source, cell, type, field offset）；`MutCellMap` 值改四元组；
+  `mut_copyback_lines` 按偏移分支：无偏移沿用寄存器重载，有偏移发
+  `cell_cb = load cell+0` + `store base+off, cell_cb`（基 spill 时先从
+  spill 槽重载基址）。
+- `rsc/mir2sa/src/main.rs`（+21）：`mut_refcell_parse` 扩展，字段三元组
+  解析出 `Some(4)`。
+修后 body.sa（`mut_borrow_field`）：`_refcell_bb0_0 = alloc 8`、
+`_v = load _1+0`、`store cell+0, _v`、`_3 = add cell, 0`；调用结束
+`!_3` 后 `_cb = load cell+0`、`store _1+0, _cb` 拷回；bb1 的两个不可变
+字段借用也各成单元格。
+
+### 回归样例（4 个，全部双通道 run+build，修前皆 FAIL）
+- `mut_borrow_field`：`bump_a(&mut p.a)` 改写后双字段读回，`a=42 b=2`。
+- `mut_borrow_field_b`：`bump_b(&mut p.b)`（offset 4），`a=7 b=9`。
+- `mut_borrow_field_direct`：函数内 `let q = &mut p.b; *q = 9;`，
+  `a=7 b=9`（store 的 `after` 拷回点）。
+- `two_field_read`：不可变双字段同打 `a=7 b=2`（定位时发现的同根形状，
+  同门修复）。
+
+### 落地内容（文件级，相对 HEAD e6631d4，提交 059d849）
+- `rsc/mir2sa/src/render_util.rs`（+74）：`ref_field_cell_ty`、
+  `field_cell_lines`。
+- `rsc/mir2sa/src/render.rs`（+35）：两处查门与单元格发射。
+- `rsc/mir2sa/src/lower.rs`（+141/-33）：五元组解析、拷回分支、注册。
+- `rsc/mir2sa/src/main.rs`（+21/-0）：`mut_refcell_parse` 字段用例。
+- 样例 4 个新文件对（`.rsa` + `.out`）：见回归样例一节。
+全量验证：`bash tools/rsa-e2e.sh` PASS=38 FAIL=0
+（`/media/vdb/rsa-work/e2e-full4-20261203.log`）；mir2sa 单元测试
+195 passed, 0 failed（`/media/vdb/rsa-work/mutborrow-field-test-20261203.log`）。
+修后 10 形状全绿日志：`/media/vdb/rsa-work/mutborrow-field-postfix-20261203.log`。
+
+### 剩余卡点与下一步
+- §5 五条至此全部修完；第 11 节的三项未练形态现余两项（诚实记账，非阻塞）：
+  循环体内的 `&mut` 借用（phase-4 loop end 已接拷回，但无样例覆盖）、跨块
+  借用（借用在 A 块创建、在 B 块的调用里用完——phase-5 的 def-block end 只
+  覆盖块内用完的形状，跨块的结束点未确认，按现有结束点推断可能报
+  BorrowConflict，需复现确认）。下一步：任一形态先写最小复现，再决定是否修。
+- 本轮门的边界（有意不扩，留作已知限制）：嵌套字段借用（`off2 != 0`，
+  如 `p.inner.x`）与 deref 链（`&mut (*p).a`）仍走老路径；聚合类型字段本身
+  的借用（`&mut p.inner`，字段类型非标量）仍走老路径；以上形状未做复现，
+  需用时另起。
+- checked 算术的 i32 溢出不 trap（见 §11），与原生通道一致，留作已知限制。
