@@ -597,6 +597,43 @@ pub fn rewrite_rvalue(
         Rvalue::RawPtr { place, mut_, off, off2, deref, deref_first, deref_last, pty, proj_loud, idx: ridx, idx_size: ridx_size, idx_const: ridx_const, idx_fe: ridx_fe, fat: rfat, .. } => {
             if let Some(base) = phi_place(place) {
                 let ty = phi.get(base)?;
+                // Scalar phi base, plain whole-place raw pointer: the
+                // phi temp would hold the VALUE, and render.rs lowers
+                // plain RawPtr to a pure copy (`dest = place`), so the
+                // pointer would be the value itself as an address (the
+                // callee's first load traps InvalidAddress; native
+                // SIGSEGV) -- the same root and shape as the loop-body
+                // &mut defect (396b46d), but RawPtr has no `&` to borrow
+                // the slot with. Instead the temp holds the slot's
+                // ADDRESS (`add slot, 0`, which reads the slot register
+                // without consuming it, same form as field_addr_into),
+                // and the plain copy moves the temp into dest. The slot
+                // is the value's canonical cell (every versioned def
+                // stores into it), so a write through the pointer lands
+                // where later slot reloads read it.
+                // Pointer bases keep the temp path: the temp holds the
+                // pointer, so the copy is exact. Projected / fat raw
+                // pointers keep the temp path too: their projection
+                // applies to the loaded value, not the slot.
+                if ty != "ptr"
+                    && *off == 0
+                    && *off2 == 0
+                    && !*deref
+                    && !*deref_first
+                    && !*deref_last
+                    && pty.is_none()
+                    && ridx.is_none()
+                    && !*rfat
+                {
+                    let temp = format!("_phi_{}_{}", bid, *idx);
+                    *idx += 1;
+                    loads.push(format!("{} = add {}, 0", temp, spill_slot(base)));
+                    return Some((
+                        Rvalue::RawPtr { place: temp, mut_: *mut_, off: *off, off2: *off2, deref: *deref, deref_first: *deref_first, pty: pty.clone(), proj_loud: *proj_loud, deref_last: *deref_last, idx: ridx.clone(), idx_size: *ridx_size, idx_const: *ridx_const, idx_fe: *ridx_fe, fat: *rfat },
+                        loads,
+                        frees,
+                    ));
+                }
                 let temp = format!("_phi_{}_{}", bid, *idx);
                 *idx += 1;
                 loads.push(format!("{} = load {}+0 as {}", temp, spill_slot(base), ty));
@@ -763,6 +800,47 @@ mod phi_tests {
         assert_eq!(loads, vec!["_phi_bb4_0 = load _1_spill+0 as i32"]);
         assert!(frees.is_empty());
         assert!(matches!(out, Rvalue::Ref { place, .. } if place == "_phi_bb4_0"));
+    }
+
+    #[test]
+    fn scalar_phi_rawptr_takes_slot_addr() {
+        // RawPtr phi twin of the loop-body &mut defect: a raw pointer
+        // to a spilled scalar loop variable must hand out the spill
+        // slot's address, not the loaded value as an address (which
+        // traps InvalidAddress at the callee's first load).
+        let rv = Rvalue::RawPtr { place: "__PHI__:_1".to_string(), mut_: true, off: 0, off2: 0, deref: false, deref_first: false, proj_loud: false, pty: None, deref_last: false, idx: None, idx_size: 0, idx_const: None, idx_fe: None, fat: false };
+        let mut idx = 0;
+        let (out, loads, frees) =
+            rewrite_rvalue(&rv, &phi_map(), "bb4", &mut idx, true).unwrap();
+        assert_eq!(loads, vec!["_phi_bb4_0 = add _1_spill, 0"]);
+        assert!(frees.is_empty());
+        assert!(matches!(out, Rvalue::RawPtr { place, .. } if place == "_phi_bb4_0"));
+    }
+
+    #[test]
+    fn scalar_phi_rawptr_projected_keeps_temp() {
+        // A projected scalar raw pointer keeps the old temp path: the
+        // projection applies to the loaded value, not the slot.
+        let rv = Rvalue::RawPtr { place: "__PHI__:_1".to_string(), mut_: true, off: 8, off2: 0, deref: false, deref_first: false, proj_loud: false, pty: None, deref_last: false, idx: None, idx_size: 0, idx_const: None, idx_fe: None, fat: false };
+        let mut idx = 0;
+        let (out, loads, frees) =
+            rewrite_rvalue(&rv, &phi_map(), "bb4", &mut idx, true).unwrap();
+        assert_eq!(loads, vec!["_phi_bb4_0 = load _1_spill+0 as i32"]);
+        assert!(frees.is_empty());
+        assert!(matches!(out, Rvalue::RawPtr { place, .. } if place == "_phi_bb4_0"));
+    }
+
+    #[test]
+    fn ptr_phi_rawptr_keeps_temp() {
+        // A pointer-base raw pointer keeps the old temp path: the temp
+        // holds the pointer itself, so the plain copy is exact.
+        let rv = Rvalue::RawPtr { place: "__PHI__:_2".to_string(), mut_: true, off: 0, off2: 0, deref: false, deref_first: false, proj_loud: false, pty: None, deref_last: false, idx: None, idx_size: 0, idx_const: None, idx_fe: None, fat: false };
+        let mut idx = 0;
+        let (out, loads, frees) =
+            rewrite_rvalue(&rv, &phi_map(), "bb4", &mut idx, true).unwrap();
+        assert_eq!(loads, vec!["_phi_bb4_0 = load _2_spill+0 as ptr"]);
+        assert!(frees.is_empty());
+        assert!(matches!(out, Rvalue::RawPtr { place, .. } if place == "_phi_bb4_0"));
     }
 
     #[test]

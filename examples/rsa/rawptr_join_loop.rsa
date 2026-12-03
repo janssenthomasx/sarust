@@ -1,0 +1,13 @@
+fn bump(p: *mut i32) {
+    unsafe { *p = 42; }
+}
+fn main() {
+    let mut n = 0;
+    let mut i = 0;
+    while i < 3 {
+        if i == 1 { n = 10; } else { n = 20; }
+        bump(&raw mut n);
+        i += 1;
+    }
+    println!("n={} i={}", n, i);
+}
