@@ -1,0 +1,4 @@
+// expect: 'unsafe'
+fn main() {
+    unsafe { }
+}

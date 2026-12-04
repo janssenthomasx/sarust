@@ -1,0 +1,3 @@
+// expect: lifetime
+fn f<'a>(x: &'a i32) {}
+fn main() {}

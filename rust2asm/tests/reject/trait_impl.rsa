@@ -1,0 +1,3 @@
+// expect: trait impl
+impl Clone for S {}
+fn main() {}

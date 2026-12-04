@@ -1,0 +1,3 @@
+// expect: macro invocation 'macro_rules!'
+macro_rules! foo { () => {} }
+fn main() {}

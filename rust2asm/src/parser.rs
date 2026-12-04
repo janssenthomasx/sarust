@@ -1,0 +1,1001 @@
+//! rust2asm parser: tokens -> AST, with loud rejection of everything
+//! outside the v1 subset (PLAN.md §1). A rejection names the construct and
+//! its line:col position and never silently works around it.
+//!
+//! M0 scope: items (`fn`/`use`/`struct`/`enum`/`const`/`static`/inherent
+//! `impl`), fn bodies (`let`/`return`/expression statements), expressions
+//! (literals, paths, calls, method calls, field/index, `&`/`&mut`/`*`,
+//! binary ops with precedence, `as` casts, blocks, `if`/`loop`/`while`/
+//! `for`/`match`, builtin `print!` forms). `match` arms and struct/enum
+//! bodies are skipped raw in M0 and parsed for real in M2.
+
+use crate::ast::{Expr, File, FnItem, GenericParam, Item, Stmt};
+use crate::error::{RsaError, RsaResult};
+use crate::lexer::{lex, Tok, Token};
+
+/// print!/println!/eprintln!/format! are builtin syntax forms, not macros
+/// (muse 32350(a)): the frontend lowers them by hand to rsa_std calls.
+const BUILTIN_PRINTS: &[&str] = &["print", "println", "eprintln", "format"];
+
+pub fn parse_source(src: &str) -> RsaResult<File> {
+    let toks = lex(src)?;
+    let mut p = Parser::new(toks);
+    p.parse_file()
+}
+
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+}
+
+const BIN_PREC: &[(&str, u8)] = &[
+    ("||", 1),
+    ("&&", 2),
+    ("==", 3),
+    ("!=", 3),
+    ("<", 4),
+    ("<=", 4),
+    (">", 4),
+    (">=", 4),
+    ("|", 5),
+    ("^", 6),
+    ("&", 7),
+    ("<<", 8),
+    (">>", 8),
+    ("+", 9),
+    ("-", 9),
+    ("*", 10),
+    ("/", 10),
+    ("%", 10),
+];
+
+impl Parser {
+    pub fn new(toks: Vec<Token>) -> Self {
+        Self { toks, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.toks[self.pos]
+    }
+
+    fn next(&mut self) -> Token {
+        let t = self.toks[self.pos].clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn err(&self, tok: &Token, msg: impl Into<String>) -> RsaError {
+        RsaError::new(tok.line, tok.col, msg)
+    }
+
+    fn at_punct(&self, p: &str) -> bool {
+        matches!(&self.peek().tok, Tok::Punct(q) if q == p)
+    }
+
+    fn eat_punct(&mut self, p: &str) -> bool {
+        if self.at_punct(p) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punct(&mut self, p: &str) -> RsaResult<Token> {
+        if self.at_punct(p) {
+            Ok(self.next())
+        } else {
+            let t = self.peek().clone();
+            Err(self.err(
+                &t,
+                format!("expected '{p}' but found {}", t.describe()),
+            ))
+        }
+    }
+
+    fn at_ident(&self, s: &str) -> bool {
+        matches!(&self.peek().tok, Tok::Ident(q) if q == s)
+    }
+
+    fn eat_ident(&mut self, s: &str) -> bool {
+        if self.at_ident(s) {
+            self.next();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident(&mut self) -> RsaResult<(String, usize, usize)> {
+        let t = self.peek().clone();
+        match &t.tok {
+            Tok::Ident(s) => {
+                let s = s.clone();
+                self.next();
+                Ok((s, t.line, t.col))
+            }
+            _ => Err(self.err(&t, format!("expected identifier but found {}", t.describe()))),
+        }
+    }
+
+    fn expect_ident_or_star(&mut self) -> RsaResult<String> {
+        if self.at_punct("*") {
+            self.next();
+            return Ok("*".to_string());
+        }
+        Ok(self.expect_ident()?.0)
+    }
+
+    /// Skip a balanced pair, counting nesting on tokens (braces inside
+    /// string literals are StrLit tokens, so they cannot confuse this).
+    fn skip_balanced(&mut self, open: &str, close: &str) -> RsaResult<()> {
+        self.expect_punct(open)?;
+        let mut depth = 1usize;
+        loop {
+            let t = self.next();
+            match &t.tok {
+                Tok::Eof => {
+                    return Err(self.err(&t, format!("unexpected end of file: unclosed '{open}'")));
+                }
+                Tok::Punct(p) if p == open => depth += 1,
+                Tok::Punct(p) if p == close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn skip_to_semicolon(&mut self) -> RsaResult<()> {
+        let mut depth = 0usize;
+        loop {
+            let t = self.peek().clone();
+            match &t.tok {
+                Tok::Eof => {
+                    return Err(self.err(&t, "unexpected end of file: expected ';'"));
+                }
+                Tok::Punct(p) if p == "{" || p == "(" || p == "[" => {
+                    depth += 1;
+                    self.next();
+                }
+                Tok::Punct(p) if p == "}" || p == ")" || p == "]" => {
+                    if depth == 0 {
+                        return Err(self.err(&t, format!("unexpected '{}'", p)));
+                    }
+                    depth -= 1;
+                    self.next();
+                }
+                Tok::Punct(p) if p == ";" && depth == 0 => {
+                    self.next();
+                    return Ok(());
+                }
+                _ => {
+                    self.next();
+                }
+            }
+        }
+    }
+
+    pub fn parse_file(&mut self) -> RsaResult<File> {
+        let mut items = Vec::new();
+        loop {
+            match self.peek().tok {
+                Tok::Eof => break,
+                _ => {
+                    if let Some(item) = self.parse_item()? {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+        Ok(File { items })
+    }
+
+    fn parse_item(&mut self) -> RsaResult<Option<Item>> {
+        if self.eat_ident("pub") {
+            if self.at_punct("(") {
+                self.skip_balanced("(", ")")?;
+            }
+        }
+        let t = self.peek().clone();
+        if self.at_punct("#") {
+            return Err(self.err(
+                &t,
+                "attribute '#[...]' is rejected in rust2asm v1: procedural-macro attributes (including derive) are not supported",
+            ));
+        }
+        // Macro invocation at item level: ident! ...
+        if let Tok::Ident(name) = &t.tok {
+            let next_is_bang = self
+                .toks
+                .get(self.pos + 1)
+                .map(|nt| matches!(&nt.tok, Tok::Punct(p) if p == "!"))
+                .unwrap_or(false);
+            if next_is_bang {
+                return Err(self.err(
+                    &t,
+                    format!("macro invocation '{name}!' is rejected: rust2asm supports no macros; use rsa_std function calls instead"),
+                ));
+            }
+        }
+        match &t.tok {
+            Tok::Eof => Ok(None),
+            Tok::Ident(s) => match s.as_str() {
+                "fn" => {
+                    self.next();
+                    Ok(Some(Item::Fn(self.parse_fn()?)))
+                }
+                "use" => {
+                    self.next();
+                    let mut path = String::new();
+                    loop {
+                        let seg = self.expect_ident_or_star()?;
+                        path.push_str(&seg);
+                        if self.eat_punct("::") {
+                            path.push_str("::");
+                            continue;
+                        }
+                        break;
+                    }
+                    self.expect_punct(";")?;
+                    let first = path.split("::").next().unwrap_or("");
+                    if first != "rsa_std" {
+                        return Err(self.err(
+                            &t,
+                            format!("use of '{path}' is rejected: only 'rsa_std' may be imported in rust2asm v1"),
+                        ));
+                    }
+                    Ok(Some(Item::Use { path }))
+                }
+                "struct" => {
+                    self.next();
+                    let (name, _, _) = self.expect_ident()?;
+                    if self.at_punct("{") {
+                        self.skip_balanced("{", "}")?;
+                    } else if self.at_punct("(") {
+                        self.skip_balanced("(", ")")?;
+                        self.expect_punct(";")?;
+                    } else {
+                        self.expect_punct(";")?;
+                    }
+                    Ok(Some(Item::Struct { name }))
+                }
+                "enum" => {
+                    self.next();
+                    let (name, _, _) = self.expect_ident()?;
+                    if self.at_punct("{") {
+                        self.skip_balanced("{", "}")?;
+                    }
+                    Ok(Some(Item::Enum { name }))
+                }
+                "const" => {
+                    self.next();
+                    let (name, _, _) = self.expect_ident()?;
+                    self.skip_to_semicolon()?;
+                    Ok(Some(Item::Const { name }))
+                }
+                "static" => {
+                    self.next();
+                    if self.eat_ident("mut") {
+                        return Err(self.err(
+                            &t,
+                            "'static mut' is rejected in rust2asm v1: no mutable globals",
+                        ));
+                    }
+                    let (name, _, _) = self.expect_ident()?;
+                    self.skip_to_semicolon()?;
+                    Ok(Some(Item::Static {
+                        name,
+                        mutable: false,
+                    }))
+                }
+                "impl" => {
+                    self.next();
+                    if self.at_punct("<") {
+                        return Err(self.err(
+                            &t,
+                            "generic impl blocks are rejected in rust2asm v1",
+                        ));
+                    }
+                    let mut ty = String::new();
+                    loop {
+                        let (seg, _, _) = self.expect_ident()?;
+                        ty.push_str(&seg);
+                        if self.eat_punct("::") {
+                            ty.push_str("::");
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.at_ident("for") {
+                        return Err(self.err(
+                            &t,
+                            format!("trait impl 'impl {ty} for ...' is rejected in rust2asm v1: trait impls are out of the subset"),
+                        ));
+                    }
+                    if self.at_punct("{") {
+                        self.skip_balanced("{", "}")?;
+                    }
+                    Ok(Some(Item::Impl { ty }))
+                }
+                "trait" => Err(self.err(
+                    &t,
+                    "trait definitions are rejected in rust2asm v1: only bounded-trait name parsing on fn generics is supported",
+                )),
+                "mod" => Err(self.err(
+                    &t,
+                    "modules are rejected in rust2asm v1: single-file .rsa only",
+                )),
+                "async" => Err(self.err(
+                    &t,
+                    "'async' is rejected in rust2asm v1: no async/await",
+                )),
+                "unsafe" => Err(self.err(
+                    &t,
+                    "'unsafe' is rejected in rust2asm v1: no unsafe code",
+                )),
+                "extern" => Err(self.err(
+                    &t,
+                    "extern crate and extern blocks are rejected in rust2asm v1",
+                )),
+                _ => Err(self.err(
+                    &t,
+                    format!("unexpected item starting with {}", t.describe()),
+                )),
+            },
+            _ => Err(self.err(&t, format!("unexpected {} at top level", t.describe()))),
+        }
+    }
+
+    fn parse_fn(&mut self) -> RsaResult<FnItem> {
+        let (name, _, _) = self.expect_ident()?;
+        let mut generics = Vec::new();
+        if self.eat_punct("<") {
+            loop {
+                let t = self.peek().clone();
+                match &t.tok {
+                    Tok::Lifetime(n) => {
+                        return Err(self.err(
+                            &t,
+                            format!("explicit lifetime annotations are rejected in rust2asm v1 (found lifetime '{n}')"),
+                        ));
+                    }
+                    Tok::Ident(n) => {
+                        let name = n.clone();
+                        self.next();
+                        let mut bounds = Vec::new();
+                        if self.eat_punct(":") {
+                            loop {
+                                let (b, _, _) = self.expect_ident()?;
+                                bounds.push(b);
+                                if self.eat_punct("+") {
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        generics.push(GenericParam { name, bounds });
+                    }
+                    _ => {
+                        return Err(self.err(
+                            &t,
+                            format!("unexpected {} in generic parameter list", t.describe()),
+                        ));
+                    }
+                }
+                if self.eat_punct(",") {
+                    continue;
+                }
+                self.expect_punct(">")?;
+                break;
+            }
+        }
+        self.expect_punct("(")?;
+        let mut params = Vec::new();
+        loop {
+            if self.eat_punct(")") {
+                break;
+            }
+            if self.at_punct("&") {
+                self.next();
+                let is_mut = self.eat_ident("mut");
+                let (n, _, _) = self.expect_ident()?;
+                if n != "self" {
+                    return Err(self.err(
+                        &self.peek().clone(),
+                        "expected 'self' after '&' in parameter list".to_string(),
+                    ));
+                }
+                params.push((
+                    "self".to_string(),
+                    if is_mut {
+                        "&mut self".to_string()
+                    } else {
+                        "&self".to_string()
+                    },
+                ));
+            } else {
+                let (n, _, _) = self.expect_ident()?;
+                if n == "self" {
+                    params.push(("self".to_string(), "Self".to_string()));
+                } else {
+                    self.expect_punct(":")?;
+                    let ty = self.parse_type()?;
+                    params.push((n, ty));
+                }
+            }
+            if self.eat_punct(",") {
+                continue;
+            }
+            self.expect_punct(")")?;
+            break;
+        }
+        let mut ret = None;
+        if self.eat_punct("->") {
+            ret = Some(self.parse_type()?);
+        }
+        let body = self.parse_block()?;
+        Ok(FnItem {
+            name,
+            generics,
+            params,
+            ret,
+            body,
+        })
+    }
+
+    /// Types are kept as strings in M0 (a real type AST lands in M2).
+    /// Rejects lifetimes, `dyn` and `impl Trait` while collecting tokens.
+    fn parse_type(&mut self) -> RsaResult<String> {
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            let t = self.peek().clone();
+            match &t.tok {
+                Tok::Eof => break,
+                Tok::Punct(p)
+                    if depth == 0
+                        && (p == ","
+                            || p == ")"
+                            || p == ">"
+                            || p == ";"
+                            || p == "="
+                            || p == "{"
+                            || p == "=>") =>
+                {
+                    break
+                }
+                Tok::Punct(p) if p == "<" || p == "(" || p == "[" => {
+                    depth += 1;
+                    parts.push(p.clone());
+                    self.next();
+                }
+                Tok::Punct(p) if p == ">" || p == ")" || p == "]" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    parts.push(p.clone());
+                    self.next();
+                }
+                Tok::Lifetime(n) => {
+                    return Err(self.err(
+                        &t,
+                        format!("explicit lifetime annotations are rejected in rust2asm v1 (found lifetime '{n}')"),
+                    ));
+                }
+                Tok::Ident(s) if s == "dyn" && depth == 0 => {
+                    return Err(self.err(
+                        &t,
+                        "'dyn' trait objects are rejected in rust2asm v1",
+                    ));
+                }
+                Tok::Ident(s) if s == "impl" => {
+                    return Err(self.err(
+                        &t,
+                        "'impl Trait' return types are rejected in rust2asm v1",
+                    ));
+                }
+                Tok::Ident(s) => {
+                    parts.push(s.clone());
+                    self.next();
+                }
+                Tok::Punct(p) => {
+                    parts.push(p.clone());
+                    self.next();
+                }
+                Tok::IntLit(s) => {
+                    parts.push(s.clone());
+                    self.next();
+                }
+                Tok::StrLit(_) | Tok::CharLit(_) | Tok::FloatLit(_) => {
+                    return Err(self.err(
+                        &t,
+                        format!("unexpected {} in type", t.describe()),
+                    ));
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(self.err(&self.peek().clone(), "expected a type".to_string()));
+        }
+        Ok(parts.join(" "))
+    }
+
+    fn parse_block(&mut self) -> RsaResult<Vec<Stmt>> {
+        self.expect_punct("{")?;
+        let mut stmts = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            let t = self.peek().clone();
+            if let Tok::Eof = t.tok {
+                return Err(self.err(&t, "unexpected end of file: unclosed block".to_string()));
+            }
+            if self.at_punct(";") {
+                self.next();
+                continue;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_stmt(&mut self) -> RsaResult<Stmt> {
+        let t = self.peek().clone();
+        if let Tok::Ident(s) = &t.tok {
+            match s.as_str() {
+                "let" => {
+                    self.next();
+                    let is_mut = self.eat_ident("mut");
+                    let (name, _, _) = self.expect_ident()?;
+                    let mut ty = None;
+                    if self.eat_punct(":") {
+                        ty = Some(self.parse_type()?);
+                    }
+                    let mut init = None;
+                    if self.eat_punct("=") {
+                        init = Some(self.parse_expr()?);
+                    }
+                    self.expect_punct(";")?;
+                    return Ok(Stmt::Let {
+                        name,
+                        mutable: is_mut,
+                        ty,
+                        init,
+                    });
+                }
+                "return" => {
+                    self.next();
+                    let mut expr = None;
+                    if !self.at_punct(";") {
+                        expr = Some(self.parse_expr()?);
+                    }
+                    self.expect_punct(";")?;
+                    return Ok(Stmt::Return(expr));
+                }
+                "unsafe" => {
+                    return Err(self.err(
+                        &t,
+                        "'unsafe' is rejected in rust2asm v1: no unsafe blocks",
+                    ));
+                }
+                "async" => {
+                    return Err(self.err(
+                        &t,
+                        "'async' is rejected in rust2asm v1: no async/await",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let e = self.parse_expr()?;
+        if self.eat_punct(";") {
+            return Ok(Stmt::Expr(e));
+        }
+        match &e {
+            Expr::Block(_)
+            | Expr::If { .. }
+            | Expr::Loop(_)
+            | Expr::While { .. }
+            | Expr::For { .. } => Ok(Stmt::Expr(e)),
+            _ => Err(self.err(
+                &self.peek().clone(),
+                "expected ';' after expression statement".to_string(),
+            )),
+        }
+    }
+
+    fn parse_expr(&mut self) -> RsaResult<Expr> {
+        self.parse_binary(0)
+    }
+
+    fn parse_binary(&mut self, min_prec: u8) -> RsaResult<Expr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let (op, prec) = match &self.peek().tok {
+                Tok::Punct(p) => match BIN_PREC.iter().find(|(o, _)| o == p) {
+                    Some((o, pr)) => (o.to_string(), *pr),
+                    None => break,
+                },
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            self.next();
+            let rhs = self.parse_binary(prec + 1)?;
+            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> RsaResult<Expr> {
+        let t = self.peek().clone();
+        if let Tok::Punct(p) = &t.tok {
+            match p.as_str() {
+                "!" => {
+                    self.next();
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Unary("!".to_string(), Box::new(e)));
+                }
+                "-" => {
+                    self.next();
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Unary("-".to_string(), Box::new(e)));
+                }
+                "*" => {
+                    self.next();
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Deref(Box::new(e)));
+                }
+                "&" => {
+                    self.next();
+                    let is_mut = self.eat_ident("mut");
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Ref {
+                        mutable: is_mut,
+                        inner: Box::new(e),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> RsaResult<Expr> {
+        let mut e = self.parse_primary()?;
+        loop {
+            if self.at_punct(".") {
+                self.next();
+                let (name, _, _) = self.expect_ident()?;
+                if name == "await" {
+                    return Err(self.err(
+                        &self.peek().clone(),
+                        "'await' is rejected in rust2asm v1: no async/await".to_string(),
+                    ));
+                }
+                if self.at_punct("(") {
+                    self.next();
+                    let mut args = Vec::new();
+                    while !self.at_punct(")") {
+                        args.push(self.parse_expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    e = Expr::MethodCall {
+                        recv: Box::new(e),
+                        name,
+                        args,
+                    };
+                } else {
+                    e = Expr::Field {
+                        recv: Box::new(e),
+                        name,
+                    };
+                }
+                continue;
+            }
+            if self.at_punct("[") {
+                self.next();
+                let idx = self.parse_expr()?;
+                self.expect_punct("]")?;
+                e = Expr::Index {
+                    recv: Box::new(e),
+                    idx: Box::new(idx),
+                };
+                continue;
+            }
+            if self.at_punct("(") {
+                self.next();
+                let mut args = Vec::new();
+                while !self.at_punct(")") {
+                    args.push(self.parse_expr()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct(")")?;
+                e = Expr::Call {
+                    func: Box::new(e),
+                    args,
+                };
+                continue;
+            }
+            break;
+        }
+        if self.at_ident("as") {
+            self.next();
+            let ty = self.parse_type()?;
+            e = Expr::Cast(Box::new(e), ty);
+        }
+        Ok(e)
+    }
+
+    fn parse_primary(&mut self) -> RsaResult<Expr> {
+        let t = self.peek().clone();
+        match &t.tok {
+            Tok::IntLit(s) => {
+                let s = s.clone();
+                self.next();
+                Ok(Expr::Int(s))
+            }
+            Tok::StrLit(s) => {
+                let s = s.clone();
+                self.next();
+                Ok(Expr::Str(s))
+            }
+            Tok::CharLit(s) => {
+                let s = s.clone();
+                self.next();
+                Ok(Expr::Char(s))
+            }
+            Tok::FloatLit(s) => Err(self.err(
+                &t,
+                format!("floating-point literals are rejected in rust2asm v1 (found {s})"),
+            )),
+            Tok::Lifetime(n) => Err(self.err(
+                &t,
+                format!("explicit lifetime annotations are rejected in rust2asm v1 (found lifetime '{n}')"),
+            )),
+            Tok::Punct(p) if p == "(" => {
+                self.next();
+                if self.eat_punct(")") {
+                    return Ok(Expr::Tuple(vec![]));
+                }
+                let first = self.parse_expr()?;
+                if self.eat_punct(",") {
+                    let mut items = vec![first];
+                    while !self.at_punct(")") {
+                        items.push(self.parse_expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    Ok(Expr::Tuple(items))
+                } else {
+                    self.expect_punct(")")?;
+                    Ok(first)
+                }
+            }
+            Tok::Punct(p) if p == "[" => {
+                self.next();
+                let mut items = Vec::new();
+                while !self.at_punct("]") {
+                    items.push(self.parse_expr()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct("]")?;
+                Ok(Expr::Array(items))
+            }
+            Tok::Punct(p) if p == "{" => {
+                let stmts = self.parse_block()?;
+                Ok(Expr::Block(stmts))
+            }
+            Tok::Punct(p) if p == "|" => Err(self.err(
+                &t,
+                "closures are rejected in rust2asm v1".to_string(),
+            )),
+            Tok::Ident(s) => {
+                let name = s.clone();
+                match name.as_str() {
+                    "true" => {
+                        self.next();
+                        Ok(Expr::Bool(true))
+                    }
+                    "false" => {
+                        self.next();
+                        Ok(Expr::Bool(false))
+                    }
+                    "if" => self.parse_if(),
+                    "match" => self.parse_match(),
+                    "loop" => {
+                        self.next();
+                        let b = self.parse_block()?;
+                        Ok(Expr::Loop(b))
+                    }
+                    "while" => {
+                        self.next();
+                        let cond = self.parse_expr()?;
+                        let body = self.parse_block()?;
+                        Ok(Expr::While {
+                            cond: Box::new(cond),
+                            body,
+                        })
+                    }
+                    "for" => {
+                        self.next();
+                        let (var, _, _) = self.expect_ident()?;
+                        if !self.eat_ident("in") {
+                            return Err(self.err(
+                                &self.peek().clone(),
+                                "expected 'in' after for-loop variable".to_string(),
+                            ));
+                        }
+                        let iter = self.parse_expr()?;
+                        let body = self.parse_block()?;
+                        Ok(Expr::For {
+                            var,
+                            iter: Box::new(iter),
+                            body,
+                        })
+                    }
+                    "unsafe" => Err(self.err(
+                        &t,
+                        "'unsafe' is rejected in rust2asm v1: no unsafe blocks",
+                    )),
+                    "async" => Err(self.err(
+                        &t,
+                        "'async' is rejected in rust2asm v1: no async/await",
+                    )),
+                    "await" => Err(self.err(
+                        &t,
+                        "'await' is rejected in rust2asm v1: no async/await",
+                    )),
+                    "dyn" => Err(self.err(
+                        &t,
+                        "'dyn' trait objects are rejected in rust2asm v1",
+                    )),
+                    "return" => Err(self.err(
+                        &t,
+                        "unexpected 'return' in expression position".to_string(),
+                    )),
+                    "move" => Err(self.err(
+                        &t,
+                        "'move' closures are rejected in rust2asm v1",
+                    )),
+                    _ => {
+                        self.next();
+                        let mut path = name.clone();
+                        while self.at_punct("::") {
+                            self.next();
+                            let (seg, _, _) = self.expect_ident()?;
+                            path.push_str("::");
+                            path.push_str(&seg);
+                        }
+                        if self.at_punct("!") {
+                            let bang = self.next();
+                            let last = path.rsplit("::").next().unwrap_or(&path).to_string();
+                            if BUILTIN_PRINTS.contains(&last.as_str()) {
+                                self.expect_punct("(")?;
+                                let mut args = Vec::new();
+                                while !self.at_punct(")") {
+                                    args.push(self.parse_expr()?);
+                                    if !self.eat_punct(",") {
+                                        break;
+                                    }
+                                }
+                                self.expect_punct(")")?;
+                                return Ok(Expr::BuiltinPrint { name: last, args });
+                            }
+                            return Err(self.err(
+                                &bang,
+                                format!("macro invocation '{last}!' is rejected: rust2asm supports no macros; use rsa_std function calls instead (builtin print!/println!/eprintln!/format! forms are the only exception)"),
+                            ));
+                        }
+                        Ok(Expr::Path(path))
+                    }
+                }
+            }
+            _ => Err(self.err(&t, format!("unexpected {}", t.describe()))),
+        }
+    }
+
+    fn parse_if(&mut self) -> RsaResult<Expr> {
+        self.next(); // 'if'
+        let cond = self.parse_expr()?;
+        let then = self.parse_block()?;
+        let mut els = None;
+        if self.eat_ident("else") {
+            if self.at_ident("if") {
+                els = Some(Box::new(self.parse_expr()?));
+            } else {
+                let b = self.parse_block()?;
+                els = Some(Box::new(Expr::Block(b)));
+            }
+        }
+        Ok(Expr::If {
+            cond: Box::new(cond),
+            then,
+            els,
+        })
+    }
+
+    fn parse_match(&mut self) -> RsaResult<Expr> {
+        self.next(); // 'match'
+        let scrut = self.parse_expr()?;
+        // M0: arms are skipped raw; M2 parses them.
+        self.skip_balanced("{", "}")?;
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrut),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_main_with_builtin_print() {
+        let f = parse_source("fn main() { println!(\"hi\"); }").unwrap();
+        assert_eq!(f.items.len(), 1);
+        match &f.items[0] {
+            Item::Fn(fun) => {
+                assert_eq!(fun.name, "main");
+                assert_eq!(fun.body.len(), 1);
+                match &fun.body[0] {
+                    Stmt::Expr(Expr::BuiltinPrint { name, args }) => {
+                        assert_eq!(name, "println");
+                        assert_eq!(args.len(), 1);
+                    }
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_let_call_and_return() {
+        let src = "fn helper(x: i32) -> i32 { return x + 1; }\nfn main() { let y = helper(41); println!(\"y={}\", y); return; }";
+        let f = parse_source(src).unwrap();
+        assert_eq!(f.items.len(), 2);
+    }
+
+    #[test]
+    fn rejects_vec_macro() {
+        let e = parse_source("fn main() { let v = vec![1, 2]; }").unwrap_err();
+        assert!(e.to_string().contains("macro invocation 'vec!'"), "{e}");
+    }
+
+    #[test]
+    fn rejects_external_crate_use() {
+        let e = parse_source("use std::collections::HashMap; fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("only 'rsa_std'"), "{e}");
+    }
+
+    #[test]
+    fn rejects_lifetime() {
+        let e = parse_source("fn f<'a>(x: &'a i32) {} fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("lifetime"), "{e}");
+    }
+
+    #[test]
+    fn accepts_rsa_std_use() {
+        let f = parse_source("use rsa_std::io::println; fn main() {}").unwrap();
+        assert_eq!(f.items.len(), 2);
+    }
+}

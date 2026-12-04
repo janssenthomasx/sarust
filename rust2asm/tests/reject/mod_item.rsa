@@ -1,0 +1,3 @@
+// expect: module
+mod foo {}
+fn main() {}

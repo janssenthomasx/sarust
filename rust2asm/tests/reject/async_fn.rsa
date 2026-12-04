@@ -1,0 +1,2 @@
+// expect: 'async'
+async fn main() {}

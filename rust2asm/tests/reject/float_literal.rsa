@@ -1,0 +1,4 @@
+// expect: floating-point
+fn main() {
+    let x = 1.5;
+}

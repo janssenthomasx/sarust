@@ -1,0 +1,4 @@
+// expect: macro invocation 'assert!'
+fn main() {
+    assert!(1 == 1);
+}

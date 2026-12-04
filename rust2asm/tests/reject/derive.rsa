@@ -1,0 +1,4 @@
+// expect: attribute
+#[derive(Debug)]
+struct S { a: i32 }
+fn main() {}

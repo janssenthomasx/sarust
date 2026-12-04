@@ -1,0 +1,3 @@
+// expect: 'dyn'
+fn f(x: &dyn Clone) {}
+fn main() {}

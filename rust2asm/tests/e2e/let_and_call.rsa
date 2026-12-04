@@ -1,0 +1,9 @@
+fn helper(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn main() {
+    let y = helper(41);
+    println!("y={}", y);
+    return;
+}

@@ -1,0 +1,4 @@
+// expect: macro invocation 'panic!'
+fn main() {
+    panic!("boom");
+}

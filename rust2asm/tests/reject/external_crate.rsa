@@ -1,0 +1,3 @@
+// expect: only 'rsa_std'
+use std::collections::HashMap;
+fn main() {}

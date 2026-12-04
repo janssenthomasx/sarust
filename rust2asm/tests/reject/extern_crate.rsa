@@ -1,0 +1,3 @@
+// expect: extern
+extern crate std;
+fn main() {}
