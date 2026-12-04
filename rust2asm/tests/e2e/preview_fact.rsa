@@ -1,0 +1,13 @@
+fn fact(n: i32) -> i32 {
+    if n <= 1 {
+        return 1;
+    } else {
+        return n * fact(n - 1);
+    }
+}
+
+fn main() -> i32 {
+    let f = fact(10);
+    println!("fact(10)={}", f);
+    return 0;
+}

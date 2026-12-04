@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let argc = std::env::args().count();
+    println!("argc={}", argc);
+    return 0;
+}

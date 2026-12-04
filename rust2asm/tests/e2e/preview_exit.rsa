@@ -1,0 +1,10 @@
+fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn main() -> i32 {
+    let s = add(40, 2);
+    let msg = format!("40+2={}", s);
+    println!("{}", msg);
+    return 3;
+}
