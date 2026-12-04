@@ -1,0 +1,7 @@
+// demo 13_array_sum, subset form: arrays + .iter().sum() are M3;
+// the same sum written with explicit addition.
+fn main() -> i32 {
+    let sum = 1 + 2 + 3 + 4;
+    println!("{}", sum);
+    return 0;
+}
