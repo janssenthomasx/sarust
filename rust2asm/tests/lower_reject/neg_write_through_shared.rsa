@@ -1,0 +1,9 @@
+// expect: cannot write through shared borrow
+// P08: write through a shared & borrow.
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    *r = 42;
+    println!("x={}", x);
+    return 0;
+}

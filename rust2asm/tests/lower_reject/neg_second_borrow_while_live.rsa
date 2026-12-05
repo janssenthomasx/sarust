@@ -1,0 +1,9 @@
+// expect: cannot borrow `x` while borrow `r` is still live
+// q17: second borrow of x while r = &x is still live.
+fn main() -> i32 {
+    let x = 42;
+    let r = &x;
+    let r2 = &x;
+    println!("{} {}", *r, *r2);
+    return 0;
+}

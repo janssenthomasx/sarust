@@ -1,0 +1,9 @@
+// expect: cannot assign to `x` while borrow `r` is still live
+// q01: assign to x while r = &x is still live (use after the assign).
+fn main() -> i32 {
+    let mut x = 42;
+    let r = &x;
+    x = 2;
+    println!("{}", *r);
+    return 0;
+}

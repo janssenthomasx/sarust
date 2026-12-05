@@ -1,0 +1,6 @@
+// expect: borrow-typed field
+// Borrow-typed struct field: no lifetime story in the M4 slice.
+struct S { r: &i32 }
+fn main() -> i32 {
+    return 0;
+}

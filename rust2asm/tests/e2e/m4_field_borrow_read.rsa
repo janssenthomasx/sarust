@@ -1,0 +1,9 @@
+// M4: read-only disjoint field borrows (q09 / probe_field_immut shape).
+struct Pair { a: i32, b: i32 }
+fn main() -> i32 {
+    let p = Pair { a: 7, b: 2 };
+    let ra = &p.a;
+    let rb = &p.b;
+    println!("a={} b={}", *ra, *rb);
+    return 0;
+}

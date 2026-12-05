@@ -1,0 +1,10 @@
+// expect: cannot borrow `n` while borrow `r` is still live
+// P10: & and &mut live together.
+fn main() -> i32 {
+    let mut n = 1;
+    let r = &n;
+    let m = &mut n;
+    *m = 5;
+    println!("{} {}", *r, n);
+    return 0;
+}

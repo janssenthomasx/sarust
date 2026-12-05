@@ -1,0 +1,7 @@
+// M4: two shared temp borrows of the same local in one call (q31b shape).
+fn f(a: &i32, b: &i32) -> i32 { return *a + *b; }
+fn main() -> i32 {
+    let x = 21;
+    println!("s={}", f(&x, &x));
+    return 0;
+}

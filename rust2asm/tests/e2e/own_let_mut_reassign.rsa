@@ -1,4 +1,4 @@
-// expect: assignment statements are rejected
+// M4 P01: let mut reassignment (accepted since M4; was parse-rejected before).
 // P1: let mut reassignment. Rejection is via the assignment surface (M4);
 // the mutability rule itself is untestable until assignment statements land.
 fn main() -> i32 {

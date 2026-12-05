@@ -1,0 +1,7 @@
+// M4 P01: let mut reassignment.
+fn main() -> i32 {
+    let mut x = 1;
+    x = 2;
+    println!("x={}", x);
+    return 0;
+}

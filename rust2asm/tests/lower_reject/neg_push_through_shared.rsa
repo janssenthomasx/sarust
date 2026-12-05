@@ -1,0 +1,11 @@
+// expect: cannot call mutating method `push` through shared borrow
+// q28b shape: push through a shared borrow binding (Rust-illegal;
+// SLA lets it through, so the frontend must reject it).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let r = &v;
+    r.push(30);
+    println!("len={}", v.len());
+    return 0;
+}

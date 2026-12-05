@@ -1,0 +1,12 @@
+// M4 B desugar: two sequential shared borrows (P04b shape) + assign
+// after the last use. Each borrow is released after its last use.
+fn main() -> i32 {
+    let mut x = 21;
+    let r1 = &x;
+    println!("a={}", *r1);
+    let r2 = &x;
+    println!("b={}", *r2);
+    x = 2;
+    println!("x={}", x);
+    return 0;
+}

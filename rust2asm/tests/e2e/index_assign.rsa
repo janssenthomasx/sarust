@@ -1,4 +1,4 @@
-// expect: index assignment 'v[i] = ...' is rejected
+// M4: index assignment v[i] = ... (accepted since M4; was parse-rejected before).
 fn main() -> i32 {
     let mut v: Vec<i32> = Vec::new();
     v.push(1);

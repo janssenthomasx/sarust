@@ -1,0 +1,9 @@
+// expect: index borrow) lands after M4
+// &v[i]: index borrows land after M4.
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let r = &v[0];
+    println!("{}", *r);
+    return 0;
+}

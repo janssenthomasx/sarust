@@ -82,12 +82,24 @@ pub struct EnumVariant {
     pub payload: Vec<String>,
 }
 
+/// A fn parameter (M4: `mut` parameters land with the M4 borrow
+/// face; the P03 parser gap — `fn take(mut v: Vec<i32>)` — is closed
+/// here. `mutable` is the declared `mut` before the name; `&self` /
+/// `&mut self` keep their existing type strings and are never mutable
+/// bindings in this sense).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub ty: String,
+    pub mutable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnItem {
     pub name: String,
     pub vis: Vis,
     pub generics: Vec<GenericParam>,
-    pub params: Vec<(String, String)>,
+    pub params: Vec<Param>,
     pub ret: Option<String>,
     pub body: Vec<Stmt>,
 }
@@ -108,6 +120,38 @@ pub enum Stmt {
     },
     Return(Option<Expr>),
     Expr(Expr),
+    /// M4: assignment statements (`x = v`, `p.a = v`, `v[i] = v`,
+    /// `*r = v`). The P07/P08 mutability checks live in the lowering
+    /// borrow pass, not here.
+    Assign {
+        target: AssignTarget,
+        value: Expr,
+    },
+    /// M4: `break;` / `continue;` (value-carrying `break v` is a loud
+    /// rejection in the parser; the lowering checks loop depth).
+    Break,
+    Continue,
+    /// M4 (B desugar): explicit SLA borrow release (`!name;`), emitted
+    /// by the borrow pass after a borrow binding's last use. Never
+    /// written by hand in `.rsa` (the parser has no such statement).
+    Release(String),
+}
+
+/// An assignment target (M4). `Deref` is `*r = v` (write through a
+/// borrow binding); the borrow pass decides whether the binding is
+/// `&mut` (allowed) or `&` (P08 loud rejection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssignTarget {
+    Path(String),
+    Field {
+        recv: Box<Expr>,
+        name: String,
+    },
+    Index {
+        recv: Box<Expr>,
+        idx: Box<Expr>,
+    },
+    Deref(Box<Expr>),
 }
 
 /// A `match` arm pattern in the M2 first slice: an enum variant

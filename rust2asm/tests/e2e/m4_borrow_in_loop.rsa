@@ -1,0 +1,14 @@
+// M4: borrow used inside a while body; release after the loop (q42 shape),
+// then assign.
+fn main() -> i32 {
+    let mut x = 3;
+    let r = &x;
+    let mut i = 0;
+    while i < 2 {
+        println!("v={}", *r);
+        i = i + 1;
+    }
+    x = 9;
+    println!("x={}", x);
+    return 0;
+}

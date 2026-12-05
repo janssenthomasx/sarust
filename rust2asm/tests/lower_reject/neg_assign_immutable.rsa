@@ -1,0 +1,8 @@
+// expect: cannot assign to immutable local
+// P07: assign to an immutable let.
+fn main() -> i32 {
+    let x = 1;
+    x = 2;
+    println!("x={}", x);
+    return 0;
+}

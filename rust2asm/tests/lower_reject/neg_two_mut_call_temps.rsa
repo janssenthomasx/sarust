@@ -1,0 +1,9 @@
+// expect: cannot borrow `n` twice as `&mut` in one call
+// q32b shape: two &mut temp borrows of the same local in one call.
+fn h(a: &mut i32, b: &mut i32) -> i32 { return 0; }
+fn main() -> i32 {
+    let mut n = 41;
+    h(&mut n, &mut n);
+    println!("n={}", n);
+    return 0;
+}

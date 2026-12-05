@@ -1,9 +1,0 @@
-// expect: assignment statements are rejected
-// N2: assign to immutable let. Same error as P1: the immutability rule is
-// indistinguishable from the missing-assignment surface until M4.
-fn main() -> i32 {
-    let x = 1;
-    x = 2;
-    println!("x={}", x);
-    return 0;
-}

@@ -1,0 +1,8 @@
+// M4: *r = 2 through a &mut binding (own_mut_borrow_write shape).
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &mut x;
+    *r = 2;
+    println!("x={}", x);
+    return 0;
+}

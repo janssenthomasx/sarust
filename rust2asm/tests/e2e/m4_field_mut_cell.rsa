@@ -1,0 +1,13 @@
+// M4: &mut p.a via the ref_field_cell_ty cell desugar (m2-borrow-probe
+// silent-zero shape: must print a=42 b=2, never b=0).
+struct Pair { a: i32, b: i32 }
+fn bump(x: &mut i32) -> i32 {
+    *x = 42;
+    return 0;
+}
+fn main() -> i32 {
+    let mut p = Pair { a: 7, b: 2 };
+    bump(&mut p.a);
+    println!("a={} b={}", p.a, p.b);
+    return 0;
+}

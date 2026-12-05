@@ -18,7 +18,8 @@
 //! index assignment named as an M4-landing rejection.
 
 use crate::ast::{
-    EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Pattern, Stmt, Vis,
+    AssignTarget, EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param,
+    Pattern, Stmt, Vis,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
@@ -539,22 +540,35 @@ impl Parser {
                         "expected 'self' after '&' in parameter list".to_string(),
                     ));
                 }
-                params.push((
-                    "self".to_string(),
-                    if is_mut {
+                params.push(Param {
+                    name: "self".to_string(),
+                    ty: if is_mut {
                         "&mut self".to_string()
                     } else {
                         "&self".to_string()
                     },
-                ));
+                    mutable: false,
+                });
             } else {
+                // M4 (P03): `mut` parameters are native Rust syntax;
+                // the parser used to choke on `mut v: T` with
+                // `expected ':'`. `mut self` is accepted the same way.
+                let is_mut = self.eat_ident("mut");
                 let (n, _, _) = self.expect_ident()?;
                 if n == "self" {
-                    params.push(("self".to_string(), "Self".to_string()));
+                    params.push(Param {
+                        name: "self".to_string(),
+                        ty: "Self".to_string(),
+                        mutable: is_mut,
+                    });
                 } else {
                     self.expect_punct(":")?;
                     let ty = self.parse_type()?;
-                    params.push((n, ty));
+                    params.push(Param {
+                        name: n,
+                        ty,
+                        mutable: is_mut,
+                    });
                 }
             }
             if self.eat_punct(",") {
@@ -764,6 +778,31 @@ impl Parser {
                     self.expect_punct(";")?;
                     return Ok(Stmt::Return(expr));
                 }
+                "break" => {
+                    // M4: `break;` ends the innermost loop. A value
+                    // (`break v;`) is a loop-value form and lands later.
+                    self.next();
+                    if !self.at_punct(";") {
+                        return Err(self.err(
+                            &self.peek().clone(),
+                            "`break` with a value lands after M4 in rust2asm v1: use plain `break;`".to_string(),
+                        ));
+                    }
+                    self.next();
+                    return Ok(Stmt::Break);
+                }
+                "continue" => {
+                    // M4: `continue;` starts the next loop iteration.
+                    self.next();
+                    if !self.at_punct(";") {
+                        return Err(self.err(
+                            &self.peek().clone(),
+                            "expected ';' after `continue`".to_string(),
+                        ));
+                    }
+                    self.next();
+                    return Ok(Stmt::Continue);
+                }
                 "unsafe" => {
                     return Err(self.err(
                         &t,
@@ -783,22 +822,39 @@ impl Parser {
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
-        // Assignment statements land in M4 (PLAN.md §3); name the
-        // shape instead of reporting a stray `=`.
+        // M4: assignment statements land here (PLAN.md §3). The
+        // target must be a local, a field, an index, or a dereference;
+        // anything else is named loudly instead of falling out as a
+        // stray `=` error. (P07/P08 mutability checks live in the
+        // lowering borrow pass, not in the parser.)
         if self.at_punct("=") {
-            let t = self.peek().clone();
-            return Err(self.err(
-                &t,
-                match &e {
-                    Expr::Index { .. } => {
-                        "index assignment 'v[i] = ...' is rejected in the M3 slice: assignment statements land in M4 (index read 'v[i]' only)"
-                    }
-                    _ => {
-                        "assignment statements are rejected in the M3 slice: assignment lands in M4"
-                    }
+            self.next();
+            let value = self.parse_expr()?;
+            self.expect_punct(";")?;
+            let target = match e {
+                Expr::Path(name) => AssignTarget::Path(name),
+                Expr::Field { recv, name } => AssignTarget::Field { recv, name },
+                Expr::Index { recv, idx } => AssignTarget::Index { recv, idx },
+                Expr::Deref(inner) => AssignTarget::Deref(inner),
+                _ => {
+                    return Err(self.err(
+                        &t,
+                        "cannot assign to this expression in rust2asm v1: assignment targets are a local, a field, an index, or a dereference".to_string(),
+                    ));
                 }
-                .to_string(),
-            ));
+            };
+            return Ok(Stmt::Assign { target, value });
+        }
+        // Compound assignment (`x += 1`, ...) lands after M4: name it
+        // instead of reporting a stray operator.
+        for op in ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="] {
+            if self.at_punct(op) {
+                let t = self.peek().clone();
+                return Err(self.err(
+                    &t,
+                    format!("compound assignment '{op}' lands after M4 in rust2asm v1: use 'x = x + ...' instead"),
+                ));
+            }
         }
         match &e {
             Expr::Block(_)

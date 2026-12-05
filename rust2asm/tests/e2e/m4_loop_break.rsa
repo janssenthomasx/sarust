@@ -1,0 +1,20 @@
+// M4: loop + break + while sum.
+fn main() -> i32 {
+    let mut i = 0;
+    let mut s = 0;
+    loop {
+        i = i + 1;
+        if i == 3 {
+            break;
+        }
+        s = s + i;
+    }
+    let mut j = 0;
+    let mut t = 0;
+    while j < 3 {
+        t = t + j;
+        j = j + 1;
+    }
+    println!("s={} t={}", s, t);
+    return 0;
+}

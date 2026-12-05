@@ -1,0 +1,11 @@
+// expect: cannot borrow `n` while borrow `a` is still live
+// P09: two live &mut aliases of the same local.
+fn main() -> i32 {
+    let mut n = 1;
+    let a = &mut n;
+    let b = &mut n;
+    *a = 2;
+    *b = 3;
+    println!("n={}", n);
+    return 0;
+}

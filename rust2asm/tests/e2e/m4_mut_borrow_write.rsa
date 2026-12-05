@@ -1,0 +1,11 @@
+// M4 P02: bump(&mut n) write-through, n=42.
+fn bump(x: &mut i32) -> i32 {
+    *x = 42;
+    return 0;
+}
+fn main() -> i32 {
+    let mut n = 1;
+    bump(&mut n);
+    println!("n={}", n);
+    return 0;
+}

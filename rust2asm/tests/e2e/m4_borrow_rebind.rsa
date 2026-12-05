@@ -1,0 +1,10 @@
+// M4: release + rebind a borrow binding (q40 shape).
+fn main() -> i32 {
+    let x = 1;
+    let y = 2;
+    let mut r = &x;
+    println!("a={}", *r);
+    r = &y;
+    println!("b={}", *r);
+    return 0;
+}

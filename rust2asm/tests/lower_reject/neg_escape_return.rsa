@@ -1,0 +1,9 @@
+// expect: cannot return a borrow
+// P11: return a borrow of a function-local value.
+fn f() -> &i32 {
+    let x = 1;
+    return &x;
+}
+fn main() -> i32 {
+    return 0;
+}

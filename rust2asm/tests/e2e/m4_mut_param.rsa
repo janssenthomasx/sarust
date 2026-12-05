@@ -1,0 +1,12 @@
+// M4 P03: mut fn parameter (parser gap registered in own-mut-probe).
+fn take(mut v: Vec<i32>) -> i32 {
+    v.push(7);
+    return v.len();
+}
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    let n = take(v);
+    println!("len={}", n);
+    return 0;
+}
