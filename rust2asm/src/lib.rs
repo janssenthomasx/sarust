@@ -1,8 +1,12 @@
 //! rust2asm: self-developed .rsa subset parser lowering directly to SLA.
 //!
 //! M0: parse check only. M1: `--emit-sla` lowering lands here.
+//! M2 second step: `--emit-sla` goes through the crate driver
+//! (`driver::emit_sla_file`), so `mod` trees and `Cargo.toml` path
+//! dependencies resolve from the entry file.
 
 pub mod ast;
+pub mod driver;
 pub mod error;
 pub mod lexer;
 pub mod lower;
@@ -21,4 +25,10 @@ pub fn parse_file(src: &str) -> RsaResult<File> {
 /// rejection naming the construct that has no lowering yet.
 pub fn emit_sla(src: &str) -> RsaResult<String> {
     lower::emit_sla(&parse_source(src)?)
+}
+
+/// Lower an entry `.rsa` file (plus its module tree and `Cargo.toml`)
+/// to `.sla` source text.
+pub fn emit_sla_file(entry: &std::path::Path) -> RsaResult<String> {
+    driver::emit_sla_file(entry)
 }

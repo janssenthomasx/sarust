@@ -1,0 +1,29 @@
+fn halve(x: i32) -> Result<i32, i32> {
+    if x == 0 {
+        return Err(1);
+    } else {
+        return Ok(x / 2);
+    }
+}
+
+fn use_it(x: i32) -> Result<i32, i32> {
+    let y = halve(x)?;
+    return Ok(y + 1);
+}
+
+fn check(x: i32) -> Result<i32, i32> {
+    halve(x)?;
+    return Ok(0);
+}
+
+fn main() -> i32 {
+    let a = match use_it(10) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("a={}", a);
+    let b = match use_it(0) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("b={}", b);
+    let c = match check(4) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("c={}", c);
+    let d = match check(0) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("d={}", d);
+    return 0;
+}

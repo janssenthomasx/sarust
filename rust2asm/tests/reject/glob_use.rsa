@@ -1,0 +1,3 @@
+// expect: glob imports
+use helper::*;
+fn main() {}

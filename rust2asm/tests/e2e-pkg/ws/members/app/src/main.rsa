@@ -1,0 +1,7 @@
+use greet::hello::greet_answer;
+
+fn main() -> i32 {
+    let a = greet_answer();
+    println!("a={}", a);
+    return 0;
+}

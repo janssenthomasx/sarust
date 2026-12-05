@@ -10,8 +10,13 @@
 //! slice: struct named fields, enum unit/tuple variants, `match` arms
 //! (enum patterns + `_`; guards and literal patterns are loud
 //! rejections). Tuple/unit structs and `impl` bodies are still skipped.
+//! M2 second step: `?` postfix operator; `mod` file/inline modules,
+//! `use` with `as` / `pub use` / `crate::` / `self::` / `super::`
+//! (muse 32581); visibility `pub` / `pub(crate)` recorded on items.
 
-use crate::ast::{EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Pattern, Stmt};
+use crate::ast::{
+    EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Pattern, Stmt, Vis,
+};
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
 
@@ -122,14 +127,6 @@ impl Parser {
         }
     }
 
-    fn expect_ident_or_star(&mut self) -> RsaResult<String> {
-        if self.at_punct("*") {
-            self.next();
-            return Ok("*".to_string());
-        }
-        Ok(self.expect_ident()?.0)
-    }
-
     /// Skip a balanced pair, counting nesting on tokens (braces inside
     /// string literals are StrLit tokens, so they cannot confuse this).
     fn skip_balanced(&mut self, open: &str, close: &str) -> RsaResult<()> {
@@ -198,12 +195,32 @@ impl Parser {
         Ok(File { items })
     }
 
-    fn parse_item(&mut self) -> RsaResult<Option<Item>> {
-        if self.eat_ident("pub") {
-            if self.at_punct("(") {
-                self.skip_balanced("(", ")")?;
-            }
+    /// Visibility prefix: none (private), `pub`, or `pub(crate)`.
+    /// Any other `pub(...)` form is a loud rejection (out of v1 scope,
+    /// registered for a later step, not silently treated as `pub`).
+    fn parse_vis(&mut self) -> RsaResult<Vis> {
+        if !self.eat_ident("pub") {
+            return Ok(Vis::Private);
         }
+        if self.at_punct("(") {
+            self.next();
+            let (scope, _, _) = self.expect_ident()?;
+            self.expect_punct(")")?;
+            return match scope.as_str() {
+                "crate" => Ok(Vis::PubCrate),
+                other => Err(self.err(
+                    &self.peek().clone(),
+                    format!(
+                        "'pub({other})' is rejected in rust2asm v1: only 'pub' and 'pub(crate)' are supported"
+                    ),
+                )),
+            };
+        }
+        Ok(Vis::Pub)
+    }
+
+    fn parse_item(&mut self) -> RsaResult<Option<Item>> {
+        let vis = self.parse_vis()?;
         let t = self.peek().clone();
         if self.at_punct("#") {
             return Err(self.err(
@@ -230,13 +247,32 @@ impl Parser {
             Tok::Ident(s) => match s.as_str() {
                 "fn" => {
                     self.next();
-                    Ok(Some(Item::Fn(self.parse_fn()?)))
+                    Ok(Some(Item::Fn(self.parse_fn(vis)?)))
                 }
                 "use" => {
                     self.next();
+                    // `use` paths are only checked syntactically here:
+                    // segments, `::`, optional `as` alias. Which roots
+                    // exist (rsa_std, in-crate modules, Cargo.toml path
+                    // dependencies) is resolved by the driver/lowering,
+                    // so a bare parse must not reject non-rsa_std paths.
+                    // Glob (`*`) and brace groups (`{a, b}`) are loud
+                    // rejections in the M2 second step (registered).
                     let mut path = String::new();
                     loop {
-                        let seg = self.expect_ident_or_star()?;
+                        if self.at_punct("*") {
+                            return Err(self.err(
+                                &self.peek().clone(),
+                                "glob imports ('use ...::*') are rejected in the M2 second step: name each import",
+                            ));
+                        }
+                        if self.at_punct("{") {
+                            return Err(self.err(
+                                &self.peek().clone(),
+                                "brace-group imports ('use a::{b, c}') are rejected in the M2 second step: write one 'use' per import",
+                            ));
+                        }
+                        let seg = self.expect_ident()?.0;
                         path.push_str(&seg);
                         if self.eat_punct("::") {
                             path.push_str("::");
@@ -244,15 +280,33 @@ impl Parser {
                         }
                         break;
                     }
-                    self.expect_punct(";")?;
-                    let first = path.split("::").next().unwrap_or("");
-                    if first != "rsa_std" {
-                        return Err(self.err(
-                            &t,
-                            format!("use of '{path}' is rejected: only 'rsa_std' may be imported in rust2asm v1"),
-                        ));
+                    let mut alias = None;
+                    if self.eat_ident("as") {
+                        alias = Some(self.expect_ident()?.0);
                     }
-                    Ok(Some(Item::Use { path }))
+                    self.expect_punct(";")?;
+                    Ok(Some(Item::Use { path, alias, vis }))
+                }
+                "mod" => {
+                    self.next();
+                    let (name, _, _) = self.expect_ident()?;
+                    if self.eat_punct(";") {
+                        // File module: the driver loads `name.rsa` or
+                        // `name/mod.rsa` next to the declaring file.
+                        Ok(Some(Item::Mod {
+                            name,
+                            vis,
+                            inline: None,
+                        }))
+                    } else {
+                        self.expect_punct("{")?;
+                        let items = self.parse_items_until_brace()?;
+                        Ok(Some(Item::Mod {
+                            name,
+                            vis,
+                            inline: Some(items),
+                        }))
+                    }
                 }
                 "struct" => {
                     self.next();
@@ -284,7 +338,7 @@ impl Parser {
                     } else {
                         self.expect_punct(";")?;
                     }
-                    Ok(Some(Item::Struct { name, fields }))
+                    Ok(Some(Item::Struct { name, fields, vis }))
                 }
                 "enum" => {
                     self.next();
@@ -342,13 +396,13 @@ impl Parser {
                             ),
                         ));
                     }
-                    Ok(Some(Item::Enum { name, variants }))
+                    Ok(Some(Item::Enum { name, variants, vis }))
                 }
                 "const" => {
                     self.next();
                     let (name, _, _) = self.expect_ident()?;
                     self.skip_to_semicolon()?;
-                    Ok(Some(Item::Const { name }))
+                    Ok(Some(Item::Const { name, vis }))
                 }
                 "static" => {
                     self.next();
@@ -363,6 +417,7 @@ impl Parser {
                     Ok(Some(Item::Static {
                         name,
                         mutable: false,
+                        vis,
                     }))
                 }
                 "impl" => {
@@ -392,15 +447,11 @@ impl Parser {
                     if self.at_punct("{") {
                         self.skip_balanced("{", "}")?;
                     }
-                    Ok(Some(Item::Impl { ty }))
+                    Ok(Some(Item::Impl { ty, vis }))
                 }
                 "trait" => Err(self.err(
                     &t,
                     "trait definitions are rejected in rust2asm v1: only bounded-trait name parsing on fn generics is supported",
-                )),
-                "mod" => Err(self.err(
-                    &t,
-                    "modules are rejected in rust2asm v1: single-file .rsa only",
                 )),
                 "async" => Err(self.err(
                     &t,
@@ -423,7 +474,7 @@ impl Parser {
         }
     }
 
-    fn parse_fn(&mut self) -> RsaResult<FnItem> {
+    fn parse_fn(&mut self, vis: Vis) -> RsaResult<FnItem> {
         let (name, _, _) = self.expect_ident()?;
         let mut generics = Vec::new();
         if self.eat_punct("<") {
@@ -513,11 +564,30 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(FnItem {
             name,
+            vis,
             generics,
             params,
             ret,
             body,
         })
+    }
+
+    /// Items inside an inline `mod name { ... }`, up to the closing `}`.
+    fn parse_items_until_brace(&mut self) -> RsaResult<Vec<Item>> {
+        let mut items = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            let t = self.peek().clone();
+            if let Tok::Eof = t.tok {
+                return Err(self.err(&t, "unexpected end of file: unclosed mod".to_string()));
+            }
+            if let Some(item) = self.parse_item()? {
+                items.push(item);
+            }
+        }
+        Ok(items)
     }
 
     /// Types are kept as strings in M0 (a real type AST lands in M2).
@@ -759,6 +829,13 @@ impl Parser {
                     e = self.parse_struct_lit(name)?;
                     continue;
                 }
+            }
+            // `?` — postfix, binds tighter than binary operators and
+            // `as` (same as Rust). Lowering expands it (PLAN.md §2).
+            if self.at_punct("?") {
+                self.next();
+                e = Expr::Try(Box::new(e));
+                continue;
             }
             if self.at_punct(".") {
                 self.next();
@@ -1260,9 +1337,99 @@ mod tests {
     }
 
     #[test]
-    fn rejects_external_crate_use() {
-        let e = parse_source("use std::collections::HashMap; fn main() {}").unwrap_err();
-        assert!(e.to_string().contains("only 'rsa_std'"), "{e}");
+    fn parses_try_operator() {
+        let f = parse_source(
+            "fn f() -> Result<i32, i32> { let x = g()?; return Ok(x); } fn main() {}",
+        )
+        .unwrap();
+        match &f.items[0] {
+            Item::Fn(fun) => match &fun.body[0] {
+                Stmt::Let { init: Some(Expr::Try(inner)), .. } => {
+                    assert!(matches!(inner.as_ref(), Expr::Call { .. }));
+                }
+                other => panic!("unexpected stmt: {other:?}"),
+            },
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_file_and_inline_mod() {
+        let f = parse_source("mod helper; mod inner { pub fn x() -> i32 { return 1; } } fn main() {}")
+            .unwrap();
+        assert_eq!(f.items.len(), 3);
+        match &f.items[0] {
+            Item::Mod {
+                name,
+                inline: None,
+                ..
+            } => assert_eq!(name, "helper"),
+            other => panic!("unexpected item: {other:?}"),
+        }
+        match &f.items[1] {
+            Item::Mod {
+                name,
+                inline: Some(items),
+                ..
+            } => {
+                assert_eq!(name, "inner");
+                assert_eq!(items.len(), 1);
+                match &items[0] {
+                    Item::Fn(fun) => {
+                        assert_eq!(fun.name, "x");
+                        assert_eq!(fun.vis, Vis::Pub);
+                    }
+                    other => panic!("unexpected inline item: {other:?}"),
+                }
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_use_as_and_pub_use_and_crate_path() {
+        let f = parse_source(
+            "pub use helper::double as dbl; use crate::inner::x; use self::y; use super::z; fn main() {}",
+        )
+        .unwrap();
+        assert_eq!(f.items.len(), 5);
+        match &f.items[0] {
+            Item::Use {
+                path,
+                alias,
+                vis,
+            } => {
+                assert_eq!(path, "helper::double");
+                assert_eq!(alias.as_deref(), Some("dbl"));
+                assert_eq!(*vis, Vis::Pub);
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+        match &f.items[1] {
+            Item::Use { path, alias, .. } => {
+                assert_eq!(path, "crate::inner::x");
+                assert!(alias.is_none());
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_glob_use() {
+        let e = parse_source("use helper::*; fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("glob imports"), "{e}");
+    }
+
+    #[test]
+    fn rejects_brace_group_use() {
+        let e = parse_source("use helper::{a, b}; fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("brace-group imports"), "{e}");
+    }
+
+    #[test]
+    fn rejects_pub_super() {
+        let e = parse_source("pub(super) fn f() {} fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("'pub(super)'"), "{e}");
     }
 
     #[test]
@@ -1281,7 +1448,7 @@ mod tests {
     fn parses_struct_with_named_fields() {
         let f = parse_source("struct Point { x: i32, y: i32 } fn main() {}").unwrap();
         match &f.items[0] {
-            Item::Struct { name, fields } => {
+            Item::Struct { name, fields, .. } => {
                 assert_eq!(name, "Point");
                 assert_eq!(fields.len(), 2);
                 assert_eq!(fields[0], ("x".to_string(), "i32".to_string()));
@@ -1296,7 +1463,7 @@ mod tests {
         let f =
             parse_source("enum Shape { Circle(i32), Square(i32), Dot } fn main() {}").unwrap();
         match &f.items[0] {
-            Item::Enum { name, variants } => {
+            Item::Enum { name, variants, .. } => {
                 assert_eq!(name, "Shape");
                 assert_eq!(variants.len(), 3);
                 assert_eq!(variants[0].payload, vec!["i32".to_string()]);

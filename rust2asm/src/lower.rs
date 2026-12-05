@@ -1,4 +1,4 @@
-//! `.rsa` AST -> `.sla` source lowering (M1 preview slice).
+//! `.rsa` AST -> `.sla` source lowering (M1 preview slice + M2).
 //!
 //! Scope: `fn` items, `let` / `return` / expression statements, scalar
 //! expressions, plain calls, `if`/`else` and `while` as statements, the
@@ -6,8 +6,15 @@
 //! `std::process::exit()` as hand-lowered builtins; M2 first slice:
 //! struct named fields + literals, enum unit/tuple variants, `Option` /
 //! `Result` (builtin, from `sa_std/core/option.sa` / `result.sa`) and
-//! `match` with enum-pattern arms. Everything else is a loud error
-//! naming the construct — later M2/M3/M4 work, never a silent skip.
+//! `match` with enum-pattern arms. M2 second step: `?` (expanded to a
+//! match with an early `return Err(e)`, same-error-type only) and
+//! multi-file module trees — items lower under mangled flat names
+//! (`helper::double` -> `helper__double`), `use` aliases resolve
+//! per module, `pub` / `pub(crate)` visibility is enforced across
+//! modules, and `use <pkg>::<module>` lowers to a workspace-internal
+//! `@import "<pkg>/<module>.sla"` (muse 32603). Everything else is a
+//! loud error naming the construct — later M2/M3/M4 work, never a
+//! silent skip.
 //!
 //! Provenance (all verified on 25027 before this module was written):
 //! - `println("...", ints)` and `format("...", ints) -> String`: SLA
@@ -28,10 +35,18 @@
 //! - Do NOT use the `(*sa_env_buffer_data(buf)) as u64` deref route:
 //!   it segfaults (rc=139, probe_args2 first attempt). The safe route is
 //!   the `&[u8]` slice view + `Vec<u8>` copy + `str_from_bytes_v`.
+//! - `?` expansion shape (`match f() { Ok(v) => { v }, Err(e) => {
+//!   return Err(e); }, }`) was probed as raw .sla first
+//!   (m2-step-two/probe_try.sla): `use_it(10)` -> 6, `use_it(0)` ->
+//!   Err(1) -> -1, rc=0. A match with value arms as a statement is
+//!   accepted by SLA too (probe_stmt.sla, rc=0), so `f()?;` needs no
+//!   special statement form.
 
-use crate::ast::{EnumVariant, Expr, File, FnItem, Item, Pattern, Stmt};
-use std::collections::{HashMap, HashSet};
+use crate::ast::{EnumVariant, Expr, File, FnItem, Item, Pattern, Stmt, Vis};
+use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
 const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
@@ -49,63 +64,90 @@ const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
 }
 "#;
 
-/// Lower a parsed `.rsa` file to `.sla` source text.
+/// Lower a parsed single `.rsa` file to `.sla` source text (no module
+/// tree, no packages — the driver entry point below is the one the CLI
+/// uses; this stays for tests and for single-file inputs).
 pub fn emit_sla(file: &File) -> RsaResult<String> {
-    let mut cx = Cx::default();
-    // First pass: register declared struct/enum types (map_ty and the
-    // struct-literal check need them) and scan for import flags.
-    for item in &file.items {
-        match item {
-            Item::Struct { name, fields } => {
-                cx.register_struct(name, fields)?;
-            }
-            Item::Enum { name, variants } => {
-                cx.register_enum(name, variants)?;
-            }
-            Item::Fn(f) => {
+    let krate = Crate {
+        modules: vec![LoadedModule {
+            path: Vec::new(),
+            items: file.items.clone(),
+            file_path: PathBuf::new(),
+            dir: PathBuf::new(),
+        }],
+        packages: Vec::new(),
+        pkg_symbols: HashMap::new(),
+    };
+    emit_sla_crate(&krate)
+}
+
+/// Lower a whole loaded crate to `.sla` source text.
+pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
+    let mut cx = Cx::build(krate)?;
+    // Scan pass: import flags (scan_ty/scan_expr need no module info).
+    for m in &krate.modules {
+        for item in &m.items {
+            if let Item::Fn(f) = item {
                 cx.scan_fn(f);
             }
-            _ => {}
         }
     }
     // Lower items into the body. All import flags are already set by
-    // the scan pass above (scan_ty covers every type position, scan_expr
-    // covers Some/None/Ok/Err constructors).
+    // the scan pass above.
+    // Two passes: type declarations (struct/enum) first, then fns.
+    // SLA needs an enum type declared before its variant constructors
+    // are used (probed: m2_mod failed with `Undefined call: Circle`
+    // when the enum came after main; types-first builds and runs).
+    // Struct field types still follow module order among types — a
+    // field naming a type declared in a later module is a registered
+    // gap (see the step REPORT), not silently worked around.
     let mut body = String::new();
-    for item in &file.items {
-        match item {
-            Item::Fn(f) => {
-                body.push_str(&lower_fn(f, f.name == "main", &cx)?);
-                body.push('\n');
+    for m in &krate.modules {
+        for item in &m.items {
+            match item {
+                Item::Struct { name, fields, .. } => {
+                    body.push_str(&lower_struct(&mangle(&m.path, name), fields, &m.path, &cx)?);
+                    body.push('\n');
+                }
+                Item::Enum { name, variants, .. } => {
+                    body.push_str(&lower_enum(&mangle(&m.path, name), variants, &m.path, &cx)?);
+                    body.push('\n');
+                }
+                _ => {}
             }
-            Item::Use { .. } => { /* declarations only; no .sla code */ }
-            Item::Struct { name, fields } => {
-                body.push_str(&lower_struct(name, fields, &cx)?);
-                body.push('\n');
-            }
-            Item::Enum { name, variants } => {
-                body.push_str(&lower_enum(name, variants, &cx)?);
-                body.push('\n');
-            }
-            Item::Static { name, .. } => {
-                return Err(RsaError::lower(format!(
-                    "static '{name}' lowering is not in the M1 preview slice"
-                )));
-            }
-            Item::Const { name } => {
-                return Err(RsaError::lower(format!(
-                    "const '{name}' lowering lands in M2"
-                )));
-            }
-            Item::Impl { ty } => {
-                return Err(RsaError::lower(format!(
-                    "impl '{ty}' lowering lands in M2"
-                )));
+        }
+    }
+    for m in &krate.modules {
+        for item in &m.items {
+            match item {
+                Item::Fn(f) => {
+                    let mangled = mangle(&m.path, &f.name);
+                    body.push_str(&lower_fn(f, &mangled, &m.path, &cx)?);
+                    body.push('\n');
+                }
+                Item::Use { .. } | Item::Mod { .. } | Item::Struct { .. } | Item::Enum { .. } => {
+                    /* declarations only, or already emitted above */
+                }
+                Item::Static { name, .. } => {
+                    return Err(RsaError::lower(format!(
+                        "static '{name}' lowering is not in the M1 preview slice"
+                    )));
+                }
+                Item::Const { name, .. } => {
+                    return Err(RsaError::lower(format!(
+                        "const '{name}' lowering lands in M2"
+                    )));
+                }
+                Item::Impl { ty, .. } => {
+                    return Err(RsaError::lower(format!(
+                        "impl '{ty}' lowering lands in M2"
+                    )));
+                }
             }
         }
     }
     let mut out = String::new();
-    out.push_str("// GENERATED by rust2asm --emit-sla (M2 first slice) -- do not edit by hand.\n");
+    out.push_str("// GENERATED by rust2asm --emit-sla (M2 second step) -- do not edit by hand.\n");
     out.push_str("// Chain: .rsa -> .sla -> SLA -> SA -> asm (stable only, no rustc/LLVM).\n\n");
     if cx.uses_print {
         out.push_str("@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n");
@@ -124,7 +166,15 @@ pub fn emit_sla(file: &File) -> RsaResult<String> {
     if cx.uses_result {
         out.push_str("@import \"sa_std/core/result.sa\"\n");
     }
-    if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result {
+    let mut pkg_imports = cx.pkg_imports.clone();
+    pkg_imports.sort();
+    pkg_imports.dedup();
+    for imp in &pkg_imports {
+        out.push_str(&format!("@import \"{imp}\"\n"));
+    }
+    if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
+        || !pkg_imports.is_empty()
+    {
         out.push('\n');
     }
     if cx.uses_args {
@@ -135,31 +185,705 @@ pub fn emit_sla(file: &File) -> RsaResult<String> {
     Ok(out)
 }
 
-fn lower_struct(name: &str, fields: &[(String, String)], cx: &Cx) -> RsaResult<String> {
+/// Flat SLA name for an item: root items keep their name, module
+/// items get `mod__sub__name`. SLA has one flat namespace, so this
+/// mangling is what keeps modules from colliding.
+fn mangle(module: &[String], name: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}__{name}", module.join("__"))
+    }
+}
+
+/// What a resolved name refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Resolved {
+    /// An in-crate item, by mangled flat name.
+    Local(String),
+    /// A symbol from an SLA package: used bare (SLA imports are flat).
+    External(String),
+}
+
+/// What a `use` alias points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AliasTarget {
+    /// An in-crate item: (module path, item name).
+    Item(Vec<String>, String),
+    /// An in-crate module path.
+    Module(Vec<String>),
+    /// A bare SLA symbol from a package.
+    External(String),
+    /// A package module: (package, module segments). Its items are
+    /// resolved through `Crate::pkg_symbols`.
+    PkgModule(String, Vec<String>),
+}
+
+/// Segment-resolution result, before it is flattened to `Resolved`.
+#[derive(Debug, Clone)]
+enum SegTarget {
+    Module(Vec<String>),
+    Item(Vec<String>, String),
+    External(String),
+    PkgModule(String, Vec<String>),
+}
+
+impl AliasTarget {
+    fn into_seg(self) -> SegTarget {
+        match self {
+            AliasTarget::Item(m, n) => SegTarget::Item(m, n),
+            AliasTarget::Module(m) => SegTarget::Module(m),
+            AliasTarget::External(b) => SegTarget::External(b),
+            AliasTarget::PkgModule(p, s) => SegTarget::PkgModule(p, s),
+        }
+    }
+}
+
+/// One registered in-crate item.
+#[derive(Debug, Clone)]
+struct ItemInfo {
+    kind: Kind,
+    mangled: String,
+    vis: Vis,
+    /// Declared return type (fns only; None means unit).
+    ret: Option<String>,
+    /// Field names (structs only).
+    fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Fn,
+    Struct,
+    Enum,
+}
+
+/// Lowering context: the crate's symbol tables plus the feature
+/// scan flags. Built once by `Cx::build`, then read-only.
+struct Cx {
+    uses_print: bool,
+    uses_format: bool,
+    uses_args: bool,
+    uses_option: bool,
+    uses_result: bool,
+    /// (module path, item name) -> info. Fns, structs and enums share
+    /// one table: SLA has a single flat namespace, so a fn and a
+    /// struct with the same mangled name would collide there.
+    items: HashMap<(Vec<String>, String), ItemInfo>,
+    /// Module path -> visibility of the `mod` declaration (`[]` is
+    /// the crate root and is always visible).
+    mod_vis: HashMap<Vec<String>, Vis>,
+    /// Module path -> alias -> target (built by fixpoint over uses).
+    aliases: HashMap<Vec<String>, HashMap<String, AliasTarget>>,
+    /// (module path, re-exported name) -> target. `pub use` in a
+    /// module makes the alias visible as `module::name` elsewhere.
+    reexports: HashMap<(Vec<String>, String), AliasTarget>,
+    /// Workspace-internal @imports to emit (`<pkg>/<mod>.sla`).
+    pkg_imports: Vec<String>,
+    /// Package name -> package (from the driver).
+    packages: HashMap<String, crate::driver::Package>,
+    /// (package, module segments) -> scanned fn names (from driver).
+    pkg_symbols: HashMap<(String, Vec<String>), Vec<String>>,
+}
+
+/// Segment-resolution failure: `Retry` means an alias that may appear
+/// in a later fixpoint round was missing; `Hard` is a loud error.
+enum SegFail {
+    Retry,
+    Hard(RsaError),
+}
+
+impl SegFail {
+    fn hard(msg: String) -> SegFail {
+        SegFail::Hard(RsaError::lower(msg))
+    }
+}
+
+/// Alias resolution outcome while building `Cx`.
+enum UseResolve {
+    Done(AliasTarget),
+    /// `use rsa_std::...` — validated, no alias needed.
+    Ignored,
+    Retry,
+}
+
+impl Cx {
+    fn build(krate: &Crate) -> RsaResult<Cx> {
+        let mut cx = Cx {
+            uses_print: false,
+            uses_format: false,
+            uses_args: false,
+            uses_option: false,
+            uses_result: false,
+            items: HashMap::new(),
+            mod_vis: HashMap::new(),
+            aliases: HashMap::new(),
+            reexports: HashMap::new(),
+            pkg_imports: Vec::new(),
+            packages: krate
+                .packages
+                .iter()
+                .map(|p| (p.name.clone(), p.clone()))
+                .collect(),
+            pkg_symbols: krate.pkg_symbols.clone(),
+        };
+        cx.mod_vis.insert(Vec::new(), Vis::Pub);
+        // Pass 1: register modules and items.
+        for m in &krate.modules {
+            for item in &m.items {
+                match item {
+                    Item::Mod { name, vis, .. } => {
+                        let mut p = m.path.clone();
+                        p.push(name.clone());
+                        if cx.mod_vis.insert(p.clone(), *vis).is_some() {
+                            return Err(RsaError::lower(format!(
+                                "duplicate module '{}'",
+                                p.join("::")
+                            )));
+                        }
+                    }
+                    Item::Fn(f) => {
+                        cx.register_item(&m.path, &f.name, f.vis, Kind::Fn, f.ret.clone(), Vec::new())?;
+                    }
+                    Item::Struct { name, fields, vis } => {
+                        cx.register_item(
+                            &m.path,
+                            name,
+                            *vis,
+                            Kind::Struct,
+                            None,
+                            fields.iter().map(|(f, _)| f.clone()).collect(),
+                        )?;
+                    }
+                    Item::Enum { name, vis, .. } => {
+                        cx.register_item(&m.path, name, *vis, Kind::Enum, None, Vec::new())?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `main` must live in the crate root: the exit-code contract
+        // is `main() -> i32`.
+        for ((module, name), info) in &cx.items {
+            if info.kind == Kind::Fn && name == "main" && !module.is_empty() {
+                return Err(RsaError::lower(format!(
+                    "fn 'main' must be in the crate root, not in module '{}'",
+                    module.join("::")
+                )));
+            }
+        }
+        // Pass 2: fixpoint over `use` items. Each round registers the
+        // aliases whose targets resolve; aliases may chain through
+        // other aliases (`use a::b; use b::c;`), so repeat until no
+        // round registers anything.
+        let mut pending: Vec<(Vec<String>, String, Option<String>, Vis)> = Vec::new();
+        for m in &krate.modules {
+            for item in &m.items {
+                if let Item::Use { path, alias, vis } = item {
+                    pending.push((m.path.clone(), path.clone(), alias.clone(), *vis));
+                }
+            }
+        }
+        loop {
+            let mut progress = false;
+            let mut rest: Vec<(Vec<String>, String, Option<String>, Vis)> = Vec::new();
+            for (module, path, alias, vis) in pending {
+                match cx.resolve_use(&module, &path)? {
+                    UseResolve::Done(target) => {
+                        progress = true;
+                        cx.register_alias(&module, &path, alias.as_deref(), target, vis)?;
+                    }
+                    UseResolve::Ignored => {
+                        progress = true; // consumed, no alias
+                    }
+                    UseResolve::Retry => rest.push((module, path, alias, vis)),
+                }
+            }
+            pending = rest;
+            if pending.is_empty() {
+                break;
+            }
+            if !progress {
+                let (module, path, _, _) = &pending[0];
+                return Err(RsaError::lower(format!(
+                    "unresolved import '{path}' in module '{}': no such module, item, or package (imports must start with 'rsa_std', 'crate', 'self', 'super', an in-crate module, or a Cargo.toml path dependency)",
+                    module.join("::")
+                )));
+            }
+        }
+        Ok(cx)
+    }
+
+    fn register_item(
+        &mut self,
+        module: &[String],
+        name: &str,
+        vis: Vis,
+        kind: Kind,
+        ret: Option<String>,
+        fields: Vec<String>,
+    ) -> RsaResult<()> {
+        if matches!(name, "Some" | "None" | "Ok" | "Err") {
+            return Err(RsaError::lower(format!(
+                "name '{name}' is reserved in rust2asm v1 (Option/Result constructor)"
+            )));
+        }
+        let mangled = mangle(module, name);
+        if self.items.values().any(|info| info.mangled == mangled) {
+            return Err(RsaError::lower(format!(
+                "duplicate definition of '{mangled}' (module '{}' item '{name}' collides in the flat SLA namespace)",
+                module.join("::")
+            )));
+        }
+        self.items.insert(
+            (module.to_vec(), name.to_string()),
+            ItemInfo {
+                kind,
+                mangled,
+                vis,
+                ret,
+                fields,
+            },
+        );
+        Ok(())
+    }
+
+    /// Register one resolved alias in its module. A `pub` / `pub(crate)`
+    /// re-export also lands in `reexports` so other modules can name
+    /// it as `module::alias`; re-exporting a private item is loud.
+    /// An alias colliding with an item of the same module is loud
+    /// (Rust rejects that too).
+    fn register_alias(
+        &mut self,
+        module: &[String],
+        path: &str,
+        alias: Option<&str>,
+        target: AliasTarget,
+        vis: Vis,
+    ) -> RsaResult<()> {
+        if vis != Vis::Private {
+            if let AliasTarget::Item(tmodule, tname) = &target {
+                if let Some(info) = self.items.get(&(tmodule.clone(), tname.clone())) {
+                    if info.vis == Vis::Private {
+                        return Err(RsaError::lower(format!(
+                            "cannot re-export private item '{path}' as 'pub use' in module '{}'",
+                            module.join("::")
+                        )));
+                    }
+                }
+            }
+        }
+        let alias_name = alias
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| path.rsplit("::").next().unwrap_or(path).to_string());
+        if self.items.contains_key(&(module.to_vec(), alias_name.clone())) {
+            return Err(RsaError::lower(format!(
+                "import '{alias_name}' in module '{}' conflicts with an item of the same name",
+                module.join("::")
+            )));
+        }
+        if self
+            .aliases
+            .entry(module.to_vec())
+            .or_default()
+            .insert(alias_name.clone(), target.clone())
+            .is_some()
+        {
+            return Err(RsaError::lower(format!(
+                "duplicate import '{alias_name}' in module '{}'",
+                module.join("::")
+            )));
+        }
+        if vis != Vis::Private {
+            self.reexports
+                .insert((module.to_vec(), alias_name), target);
+        }
+        Ok(())
+    }
+
+    /// Resolve a `use` path to its target (or Ignored for rsa_std, or
+    /// Retry when only a not-yet-registered alias is missing).
+    fn resolve_use(&mut self, module: &[String], path: &str) -> RsaResult<UseResolve> {
+        let segs: Vec<&str> = path.split("::").collect();
+        if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+            return Err(RsaError::lower(format!(
+                "malformed import path '{path}'"
+            )));
+        }
+        match segs[0] {
+            "rsa_std" => return Ok(UseResolve::Ignored),
+            "std" => {
+                return Err(RsaError::lower(format!(
+                    "use of '{path}' is rejected: only 'rsa_std' may be imported from outside the crate in rust2asm v1 (in-crate modules and Cargo.toml path dependencies are the other roots)"
+                )));
+            }
+            _ => {}
+        }
+        if self.packages.contains_key(segs[0]) {
+            return self.resolve_package_use(segs);
+        }
+        // Otherwise: a plain in-crate path, resolved from this module.
+        match self.resolve_segments(module, &segs) {
+            Ok(SegTarget::Module(m)) => Ok(UseResolve::Done(AliasTarget::Module(m))),
+            Ok(SegTarget::Item(m, n)) => Ok(UseResolve::Done(AliasTarget::Item(m, n))),
+            Ok(SegTarget::External(bare)) => Ok(UseResolve::Done(AliasTarget::External(bare))),
+            Ok(SegTarget::PkgModule(pkg, msegs)) => {
+                Ok(UseResolve::Done(AliasTarget::PkgModule(pkg, msegs)))
+            }
+            Err(SegFail::Retry) => Ok(UseResolve::Retry),
+            Err(SegFail::Hard(e)) => Err(e),
+        }
+    }
+
+    /// `use <pkg>::<mod>` / `use <pkg>::<mod>::<item>`: record the
+    /// workspace-internal @import and resolve to the module or item.
+    fn resolve_package_use(&mut self, segs: Vec<&str>) -> RsaResult<UseResolve> {
+        let pkg = segs[0].to_string();
+        if segs.len() < 2 {
+            return Err(RsaError::lower(format!(
+                "use of package '{pkg}' needs a module: 'use {pkg}::<module>'"
+            )));
+        }
+        let rest: Vec<String> = segs[1..].iter().map(|s| s.to_string()).collect();
+        // Longest module reading first.
+        if self.pkg_symbols.contains_key(&(pkg.clone(), rest.clone())) {
+            self.pkg_imports
+                .push(format!("{pkg}/{}.sla", rest.join("/")));
+            return Ok(UseResolve::Done(AliasTarget::PkgModule(pkg, rest)));
+        }
+        if rest.len() >= 2 {
+            let (mod_segs, item) = rest.split_at(rest.len() - 1);
+            if let Some(fns) = self.pkg_symbols.get(&(pkg.clone(), mod_segs.to_vec())) {
+                if fns.iter().any(|f| f == &item[0]) {
+                    self.pkg_imports
+                        .push(format!("{pkg}/{}.sla", mod_segs.join("/")));
+                    return Ok(UseResolve::Done(AliasTarget::External(item[0].clone())));
+                }
+                return Err(RsaError::lower(format!(
+                    "package '{pkg}' module '{}' has no item '{}' (its .sla declares: {})",
+                    mod_segs.join("::"),
+                    item[0],
+                    if fns.is_empty() {
+                        "(no top-level fns)".to_string()
+                    } else {
+                        fns.join(", ")
+                    }
+                )));
+            }
+        }
+        Err(RsaError::lower(format!(
+            "package '{pkg}' has no module '{}' (no such .sla under the package root)",
+            rest.join("::")
+        )))
+    }
+
+    /// Resolve a plain in-crate path from `module`. The first segment
+    /// may be `crate` / `self` / `super`, an alias, a child module, or
+    /// (single segment only) an item of the current module. Later
+    /// segments walk down modules; the last one may be an item (or a
+    /// re-exported name). A missing alias is `Retry` (it may appear
+    /// in a later fixpoint round); anything else is `Hard`.
+    fn resolve_segments(
+        &self,
+        module: &[String],
+        segs: &[&str],
+    ) -> Result<SegTarget, SegFail> {
+        let (mut cur, mut i) = self.resolve_base(module, segs)?;
+        while i < segs.len() {
+            let last = i == segs.len() - 1;
+            let seg = segs[i];
+            // 1. An alias in `cur` (module alias, item alias, or a
+            // re-export recorded as an alias of `cur`).
+            if let Some(t) = self.lookup_alias(&cur, seg) {
+                match t {
+                    AliasTarget::Module(m) => {
+                        if last {
+                            return Ok(SegTarget::Module(m));
+                        }
+                        cur = m;
+                        i += 1;
+                        continue;
+                    }
+                    AliasTarget::PkgModule(pkg, msegs) => {
+                        if last {
+                            return Ok(SegTarget::PkgModule(pkg, msegs));
+                        }
+                        return self
+                            .resolve_pkg_tail(&pkg, &msegs, &segs[i + 1..])
+                            .map_err(SegFail::Hard);
+                    }
+                    AliasTarget::Item(..) | AliasTarget::External(..) => {
+                        if last {
+                            return Ok(t.into_seg());
+                        }
+                        return Err(SegFail::hard(format!(
+                            "'{seg}' names an item, not a module, in path '{}'",
+                            segs.join("::")
+                        )));
+                    }
+                }
+            }
+            // 2. A child module of `cur`.
+            let mut child = cur.clone();
+            child.push(seg.to_string());
+            if self.mod_vis.contains_key(&child) {
+                self.check_module_visible(&child, module)?;
+                if last {
+                    return Ok(SegTarget::Module(child));
+                }
+                cur = child;
+                i += 1;
+                continue;
+            }
+            // 3. An item (or re-exported name) of `cur` — last
+            // segment only.
+            if last {
+                if let Some(info) = self.items.get(&(cur.clone(), seg.to_string())) {
+                    self.check_item_visible(&cur, module, &info.mangled)?;
+                    return Ok(SegTarget::Item(cur, seg.to_string()));
+                }
+                if let Some(t) = self.reexports.get(&(cur.clone(), seg.to_string())) {
+                    return Ok(t.clone().into_seg());
+                }
+                // No alias, module or item by this name. During the
+                // fixpoint an alias may still appear; after it, the
+                // caller turns Retry into a hard unresolved-name error.
+                return Err(SegFail::Retry);
+            }
+            // Non-last segment that is neither alias nor child module.
+            // Same Retry reasoning as the last segment: a chained
+            // `use` may still register the missing alias.
+            return Err(SegFail::Retry);
+        }
+        Err(SegFail::hard("empty import path".to_string()))
+    }
+
+    /// Resolve a `pkg::mod::...` tail after a `PkgModule` alias: the
+    /// remaining segments must be a single scanned fn name.
+    fn resolve_pkg_tail(
+        &self,
+        pkg: &str,
+        msegs: &[String],
+        tail: &[&str],
+    ) -> Result<SegTarget, RsaError> {
+        if tail.len() != 1 {
+            return Err(RsaError::lower(format!(
+                "package '{pkg}' module '{}' has no nested modules in v1 (found '{}')",
+                msegs.join("::"),
+                tail.join("::")
+            )));
+        }
+        let fns = self
+            .pkg_symbols
+            .get(&(pkg.to_string(), msegs.to_vec()))
+            .cloned()
+            .unwrap_or_default();
+        if fns.iter().any(|f| f == tail[0]) {
+            Ok(SegTarget::External(tail[0].to_string()))
+        } else {
+            Err(RsaError::lower(format!(
+                "package '{pkg}' module '{}' has no item '{}'",
+                msegs.join("::"),
+                tail[0]
+            )))
+        }
+    }
+
+    /// Handle a leading `crate` / `self` / `super` chain; returns the
+    /// base module and the index of the first remaining segment.
+    fn resolve_base(
+        &self,
+        module: &[String],
+        segs: &[&str],
+    ) -> Result<(Vec<String>, usize), SegFail> {
+        let mut cur = module.to_vec();
+        let mut i = 0usize;
+        match segs.first().copied() {
+            Some("crate") => {
+                cur = Vec::new();
+                i = 1;
+            }
+            Some("self") => {
+                i = 1;
+            }
+            _ => {}
+        }
+        while segs.get(i).copied() == Some("super") {
+            if cur.pop().is_none() {
+                return Err(SegFail::hard(
+                    "'super' above the crate root is rejected".to_string(),
+                ));
+            }
+            i += 1;
+        }
+        if i >= segs.len() {
+            return Err(SegFail::hard(
+                "a path of only 'crate' / 'self' / 'super' names a module, not an item"
+                    .to_string(),
+            ));
+        }
+        Ok((cur, i))
+    }
+
+    fn lookup_alias(&self, module: &[String], name: &str) -> Option<AliasTarget> {
+        self.aliases
+            .get(module)
+            .and_then(|m| m.get(name))
+            .cloned()
+    }
+
+    /// Visibility: an item in another module must not be private.
+    fn check_item_visible(
+        &self,
+        item_module: &[String],
+        from_module: &[String],
+        mangled: &str,
+    ) -> Result<(), SegFail> {
+        if item_module == from_module {
+            return Ok(());
+        }
+        let info = self
+            .items
+            .values()
+            .find(|info| info.mangled == mangled)
+            .expect("item looked up just before this check");
+        if info.vis == Vis::Private {
+            return Err(SegFail::hard(format!(
+                "item '{mangled}' is private to module '{}'",
+                item_module.join("::")
+            )));
+        }
+        Ok(())
+    }
+
+    /// Visibility: naming a submodule from outside its parent module
+    /// requires the `mod` declaration to be `pub` / `pub(crate)`.
+    fn check_module_visible(
+        &self,
+        module: &[String],
+        from_module: &[String],
+    ) -> Result<(), SegFail> {
+        let parent: Vec<String> = module[..module.len() - 1].to_vec();
+        if parent == *from_module {
+            return Ok(());
+        }
+        let vis = self.mod_vis.get(module).copied().unwrap_or(Vis::Private);
+        if vis == Vis::Private {
+            let parent_name = if parent.is_empty() {
+                "the crate root".to_string()
+            } else {
+                format!("module '{}'", parent.join("::"))
+            };
+            return Err(SegFail::hard(format!(
+                "module '{}' is private to {parent_name}",
+                module.join("::")
+            )));
+        }
+        Ok(())
+    }
+
+    /// `Type::Variant` lowering for enum variant constructors:
+    /// if the path minus its last segment resolves to an enum type,
+    /// return the mangled `Type::Variant` spelling. None means the
+    /// path is not a variant construction (a module path, a plain
+    /// call, ...); callers fall through to item resolution.
+    fn resolve_variant(&self, module: &[String], path: &str) -> Option<String> {
+        let mut parts: Vec<&str> = path.split("::").collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let variant = parts.pop().unwrap();
+        let ty_path = parts.join("::");
+        match self.resolve_name(module, &ty_path) {
+            Ok(Resolved::Local(mangled)) => {
+                let is_enum = self
+                    .items
+                    .values()
+                    .any(|info| info.mangled == mangled && info.kind == Kind::Enum);
+                if is_enum {
+                    Some(format!("{mangled}::{variant}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a name used in code (call, path, type, struct literal,
+    /// pattern type) from `module`. Builtins (`Some`/`None`/`Ok`/
+    /// `Err`, `std::...`) are handled by the callers before this.
+    fn resolve_name(&self, module: &[String], path: &str) -> RsaResult<Resolved> {
+        let segs: Vec<&str> = path.split("::").collect();
+        match self.resolve_segments(module, &segs) {
+            Ok(SegTarget::Item(m, n)) => Ok(Resolved::Local(
+                self.items
+                    .get(&(m, n))
+                    .expect("item resolved just before")
+                    .mangled
+                    .clone(),
+            )),
+            Ok(SegTarget::External(bare)) => Ok(Resolved::External(bare)),
+            Ok(SegTarget::Module(m)) => Err(RsaError::lower(format!(
+                "module '{}' used as a value",
+                m.join("::")
+            ))),
+            Ok(SegTarget::PkgModule(pkg, msegs)) => Err(RsaError::lower(format!(
+                "package '{pkg}' module '{}' used as a value (name one of its items)",
+                msegs.join("::")
+            ))),
+            Err(SegFail::Retry) => Err(RsaError::lower(format!(
+                "unresolved name '{path}' in module '{}'",
+                module.join("::")
+            ))),
+            Err(SegFail::Hard(e)) => Err(e),
+        }
+    }
+
+    /// Declared return type of a mangled fn name, if it is a known fn.
+    fn fn_ret(&self, mangled: &str) -> Option<Option<String>> {
+        self.items
+            .values()
+            .find(|info| info.mangled == mangled && info.kind == Kind::Fn)
+            .map(|info| info.ret.clone())
+    }
+}
+
+fn lower_struct(
+    mangled: &str,
+    fields: &[(String, String)],
+    cur: &[String],
+    cx: &Cx,
+) -> RsaResult<String> {
     if fields.is_empty() {
         return Err(RsaError::lower(format!(
-            "struct '{name}' has no named fields in the M2 first slice (tuple/unit structs land later)"
+            "struct '{mangled}' has no named fields in the M2 first slice (tuple/unit structs land later)"
         )));
     }
-    let ctx = format!("struct '{name}'");
-    let mut s = format!("struct {name} {{\n");
+    let ctx = format!("struct '{mangled}'");
+    let mut s = format!("struct {mangled} {{\n");
     for (fname, fty) in fields {
-        s.push_str(&format!("    {fname}: {},\n", map_ty(fty, &ctx, cx)?));
+        s.push_str(&format!("    {fname}: {},\n", map_ty(fty, &ctx, cur, cx)?));
     }
     s.push_str("}\n");
     Ok(s)
 }
 
-fn lower_enum(name: &str, variants: &[EnumVariant], cx: &Cx) -> RsaResult<String> {
-    let ctx = format!("enum '{name}'");
-    let mut s = format!("enum {name} {{\n");
+fn lower_enum(
+    mangled: &str,
+    variants: &[EnumVariant],
+    cur: &[String],
+    cx: &Cx,
+) -> RsaResult<String> {
+    let ctx = format!("enum '{mangled}'");
+    let mut s = format!("enum {mangled} {{\n");
     for v in variants {
         if v.payload.is_empty() {
             s.push_str(&format!("    {},\n", v.name));
         } else {
             let mut parts = Vec::new();
             for pty in &v.payload {
-                parts.push(map_ty(pty, &ctx, cx)?);
+                parts.push(map_ty(pty, &ctx, cur, cx)?);
             }
             s.push_str(&format!("    {}({}),\n", v.name, parts.join(", ")));
         }
@@ -168,65 +892,7 @@ fn lower_enum(name: &str, variants: &[EnumVariant], cx: &Cx) -> RsaResult<String
     Ok(s)
 }
 
-/// Feature scan: which imports / helpers the output needs, plus the
-/// declared struct/enum types (map_ty and struct-literal checks read
-/// them; lowering only reads Cx, never mutates it).
-#[derive(Default)]
-struct Cx {
-    uses_print: bool,
-    uses_format: bool,
-    uses_args: bool,
-    uses_option: bool,
-    uses_result: bool,
-    /// Declared struct name -> field names (for struct-literal checks).
-    structs: HashMap<String, Vec<String>>,
-    /// Declared enum names.
-    enums: HashSet<String>,
-}
-
 impl Cx {
-    /// Register a struct declaration (duplicate names are loud).
-    /// Also scans field types for Option/Result import flags.
-    fn register_struct(
-        &mut self,
-        name: &str,
-        fields: &[(String, String)],
-    ) -> RsaResult<()> {
-        if self.structs.contains_key(name) || self.enums.contains(name) {
-            return Err(RsaError::lower(format!(
-                "duplicate definition of type '{name}'"
-            )));
-        }
-        self.structs.insert(
-            name.to_string(),
-            fields.iter().map(|(f, _)| f.clone()).collect(),
-        );
-        for (_, fty) in fields {
-            self.scan_ty(fty);
-        }
-        Ok(())
-    }
-
-    /// Register an enum declaration (duplicate names are loud).
-    fn register_enum(&mut self, name: &str, variants: &[EnumVariant]) -> RsaResult<()> {
-        if self.structs.contains_key(name) || self.enums.contains(name) {
-            return Err(RsaError::lower(format!(
-                "duplicate definition of type '{name}'"
-            )));
-        }
-        self.enums.insert(name.to_string());
-        for v in variants {
-            for pty in &v.payload {
-                self.scan_ty(pty);
-            }
-        }
-        Ok(())
-    }
-
-    fn is_declared(&self, name: &str) -> bool {
-        self.structs.contains_key(name) || self.enums.contains(name)
-    }
-
     /// Scan a type string for Option/Result import flags. Never errors;
     /// lowering reports unknown types loudly.
     fn scan_ty(&mut self, ty: &str) {
@@ -320,6 +986,7 @@ impl Cx {
                 self.scan_expr(r);
             }
             Expr::Unary(_, x) | Expr::Deref(x) => self.scan_expr(x),
+            Expr::Try(x) => self.scan_expr(x),
             Expr::Cast(x, ty) => {
                 self.scan_expr(x);
                 self.scan_ty(ty);
@@ -430,7 +1097,7 @@ fn split_generic(norm: &str) -> Option<(String, Vec<String>)> {
     Some((base, args))
 }
 
-fn map_ty(ty: &str, ctx: &str, cx: &Cx) -> RsaResult<String> {
+fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let norm = norm_ty(ty);
     if let Some((base, args)) = split_generic(&norm) {
         return match base.as_str() {
@@ -440,7 +1107,7 @@ fn map_ty(ty: &str, ctx: &str, cx: &Cx) -> RsaResult<String> {
                         "in {ctx}: type '{ty}' is not a valid Option<T>"
                     )));
                 }
-                Ok(format!("Option<{}>", map_ty(&args[0], ctx, cx)?))
+                Ok(format!("Option<{}>", map_ty(&args[0], ctx, cur, cx)?))
             }
             "Result" => {
                 if args.len() != 2 {
@@ -450,8 +1117,8 @@ fn map_ty(ty: &str, ctx: &str, cx: &Cx) -> RsaResult<String> {
                 }
                 Ok(format!(
                     "Result<{}, {}>",
-                    map_ty(&args[0], ctx, cx)?,
-                    map_ty(&args[1], ctx, cx)?
+                    map_ty(&args[0], ctx, cur, cx)?,
+                    map_ty(&args[1], ctx, cur, cx)?
                 ))
             }
             "Vec" => Err(RsaError::lower(format!(
@@ -470,10 +1137,27 @@ fn map_ty(ty: &str, ctx: &str, cx: &Cx) -> RsaResult<String> {
         _ if norm.starts_with('&') => Err(RsaError::lower(format!(
             "in {ctx}: borrow type '{ty}' lowering lands in M4"
         ))),
-        _ if cx.is_declared(&norm) => Ok(norm),
-        other => Err(RsaError::lower(format!(
-            "in {ctx}: type '{other}' has no SLA mapping in the M2 first slice"
-        ))),
+        _ => match cx.resolve_name(cur, &norm) {
+            Ok(Resolved::Local(mangled)) => {
+                let is_type = cx
+                    .items
+                    .values()
+                    .any(|info| info.mangled == mangled && info.kind != Kind::Fn);
+                if is_type {
+                    Ok(mangled)
+                } else {
+                    Err(RsaError::lower(format!(
+                        "in {ctx}: '{ty}' names a function, not a type"
+                    )))
+                }
+            }
+            Ok(Resolved::External(bare)) => Err(RsaError::lower(format!(
+                "in {ctx}: package item '{bare}' is not a type (packages export fns only in v1)"
+            ))),
+            Err(_) => Err(RsaError::lower(format!(
+                "in {ctx}: type '{ty}' has no SLA mapping in the M2 second step"
+            ))),
+        },
     }
 }
 
@@ -481,17 +1165,119 @@ fn is_int_ty(ty: &str) -> bool {
     matches!(ty, "i32" | "i64" | "u32" | "u64")
 }
 
-fn lower_fn(f: &FnItem, in_main: bool, cx: &Cx) -> RsaResult<String> {
-    let ctx = format!("fn '{}'", f.name);
+/// All names bound inside a fn body (`let`, params, `for` vars,
+/// match-pattern bindings). Value-position bare paths in this set are
+/// locals and lower verbatim; other bare paths resolve as items.
+fn collect_locals(f: &FnItem) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for (name, _) in &f.params {
+        out.insert(name.clone());
+    }
+    collect_locals_stmts(&f.body, &mut out);
+    out
+}
+
+fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, init, .. } => {
+                out.insert(name.clone());
+                if let Some(e) = init {
+                    collect_locals_expr(e, out);
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    collect_locals_expr(e, out);
+                }
+            }
+            Stmt::Expr(e) => collect_locals_expr(e, out),
+        }
+    }
+}
+
+fn collect_locals_expr(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+            collect_locals_expr(func, out);
+            for a in args {
+                collect_locals_expr(a, out);
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } => {
+            collect_locals_expr(l, out);
+            collect_locals_expr(r, out);
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => collect_locals_expr(x, out),
+        Expr::Block(stmts) => collect_locals_stmts(stmts, out),
+        Expr::If { cond, then, els } => {
+            collect_locals_expr(cond, out);
+            collect_locals_stmts(then, out);
+            if let Some(e) = els {
+                collect_locals_expr(e, out);
+            }
+        }
+        Expr::While { cond, body } => {
+            collect_locals_expr(cond, out);
+            collect_locals_stmts(body, out);
+        }
+        Expr::For { var, iter, body } => {
+            out.insert(var.clone());
+            collect_locals_expr(iter, out);
+            collect_locals_stmts(body, out);
+        }
+        Expr::Loop(stmts) => collect_locals_stmts(stmts, out),
+        Expr::Match { scrutinee, arms } => {
+            collect_locals_expr(scrutinee, out);
+            for arm in arms {
+                if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                    for b in bindings {
+                        if b != "_" {
+                            out.insert(b.clone());
+                        }
+                    }
+                }
+                collect_locals_stmts(&arm.stmts, out);
+                if let Some(t) = &arm.tail {
+                    collect_locals_expr(t, out);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fexpr) in fields {
+                collect_locals_expr(fexpr, out);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                collect_locals_expr(a, out);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                collect_locals_expr(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
+    let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
         return Err(RsaError::lower(format!(
-            "in fn '{}': generics land in M2 (frontend monomorphization)",
-            f.name
+            "in fn '{mangled}': generics land in M2 (frontend monomorphization)"
         )));
     }
+    let locals = collect_locals(f);
     let mut s = String::new();
     s.push_str("fn ");
-    s.push_str(&f.name);
+    s.push_str(mangled);
     s.push('(');
     for (i, (pname, pty)) in f.params.iter().enumerate() {
         if i > 0 {
@@ -499,21 +1285,22 @@ fn lower_fn(f: &FnItem, in_main: bool, cx: &Cx) -> RsaResult<String> {
         }
         s.push_str(pname);
         s.push_str(": ");
-        s.push_str(&map_ty(pty, &ctx, cx)?);
+        s.push_str(&map_ty(pty, &ctx, cur, cx)?);
     }
     s.push(')');
     // No declared return type means unit; the preview slice maps it to
     // `-> i32` with an implicit `return 0` (main exits 0; other fns'
     // callers ignore the value). The SLA compiler verifies the result.
     let ret_ty = match &f.ret {
-        Some(r) => map_ty(r, &ctx, cx)?,
+        Some(r) => map_ty(r, &ctx, cur, cx)?,
         None => "i32".to_string(),
     };
     s.push_str(" -> ");
     s.push_str(&ret_ty);
     s.push_str(" {\n");
+    let in_main = mangled == "main";
     for stmt in &f.body {
-        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, &f.name, cx)?);
+        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, cx)?);
     }
     let ends_returning = match f.body.last() {
         Some(Stmt::Return(_)) => true,
@@ -527,8 +1314,7 @@ fn lower_fn(f: &FnItem, in_main: bool, cx: &Cx) -> RsaResult<String> {
             s.push_str("    return 0;\n");
         } else {
             return Err(RsaError::lower(format!(
-                "in fn '{}': must end with `return` in the M1 preview slice",
-                f.name
+                "in fn '{mangled}': must end with `return` in the M1 preview slice"
             )));
         }
     }
@@ -536,12 +1322,15 @@ fn lower_fn(f: &FnItem, in_main: bool, cx: &Cx) -> RsaResult<String> {
     Ok(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_stmt(
     stmt: &Stmt,
     ind: usize,
     in_main: bool,
     ret_ty: &str,
     fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
@@ -555,10 +1344,10 @@ fn lower_stmt(
             let mut s = format!("{pad}let {name}");
             if let Some(t) = ty {
                 s.push_str(": ");
-                s.push_str(&map_ty(t, &format!("fn '{fname}'"), cx)?);
+                s.push_str(&map_ty(t, &format!("fn '{fname}'"), cur, cx)?);
             }
             s.push_str(" = ");
-            s.push_str(&lower_expr(init, in_main, fname, ret_ty, cx)?);
+            s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, cx)?);
             s.push_str(";\n");
             Ok(s)
         }
@@ -567,7 +1356,7 @@ fn lower_stmt(
             match e {
                 Some(x) => {
                     s.push(' ');
-                    s.push_str(&lower_expr(x, in_main, fname, ret_ty, cx)?);
+                    s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?);
                 }
                 None => {
                     if is_int_ty(ret_ty) {
@@ -578,16 +1367,19 @@ fn lower_stmt(
             s.push_str(";\n");
             Ok(s)
         }
-        Stmt::Expr(e) => lower_expr_stmt(e, ind, in_main, ret_ty, fname, cx),
+        Stmt::Expr(e) => lower_expr_stmt(e, ind, in_main, ret_ty, fname, cur, locals, cx),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_expr_stmt(
     e: &Expr,
     ind: usize,
     in_main: bool,
     ret_ty: &str,
     fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
@@ -609,20 +1401,32 @@ fn lower_expr_stmt(
                     }
                     return Ok(format!(
                         "{pad}return {};\n",
-                        lower_expr(&args[0], in_main, fname, ret_ty, cx)?
+                        lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, cx)?
                     ));
                 }
             }
-            Ok(format!("{pad}{};\n", lower_expr(e, in_main, fname, ret_ty, cx)?))
+            Ok(format!(
+                "{pad}{};\n",
+                lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+            ))
         }
+        // `f()?;` lowers through the same match expansion as value
+        // `?` (SLA accepts a match with value arms as a statement —
+        // probed in probe_stmt.sla). It must not go through the
+        // `match`-as-statement check below, whose value-arm rejection
+        // is about written `match`, not the `?` expansion.
+        Expr::Try(_) => Ok(format!(
+            "{pad}{};\n",
+            lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+        )),
         Expr::If { cond, then, els } => Ok(format!(
             "{pad}{};\n",
-            lower_if(cond, then, els, ind, in_main, ret_ty, fname, cx)?
+            lower_if(cond, then, els, ind, in_main, ret_ty, fname, cur, locals, cx)?
         )),
         Expr::While { cond, body } => {
-            let mut s = format!("{pad}while {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cx)?);
+            let mut s = format!("{pad}while {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, cx)?);
             for st in body {
-                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cx)?);
+                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
             }
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
@@ -648,15 +1452,19 @@ fn lower_expr_stmt(
             Ok(format!(
                 "{}{};\n",
                 pad,
-                lower_expr(e, in_main, fname, ret_ty, cx)?
+                lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
             ))
         }
-        _ => Ok(format!("{pad}{};\n", lower_expr(e, in_main, fname, ret_ty, cx)?)),
+        _ => Ok(format!(
+            "{pad}{};\n",
+            lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+        )),
     }
 }
 
 /// Lower `if`/`else if`/`else` as a value-less chain: no leading pad, no
 /// trailing `;` (the statement caller adds both).
+#[allow(clippy::too_many_arguments)]
 fn lower_if(
     cond: &Expr,
     then: &[Stmt],
@@ -665,12 +1473,14 @@ fn lower_if(
     in_main: bool,
     ret_ty: &str,
     fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
-    let mut s = format!("if {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cx)?);
+    let mut s = format!("if {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, cx)?);
     for st in then {
-        s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cx)?);
+        s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
     }
     s.push_str(&format!("{pad}}}"));
     if let Some(el) = els {
@@ -678,7 +1488,7 @@ fn lower_if(
             Expr::Block(stmts) => {
                 s.push_str(" else {\n");
                 for st in stmts {
-                    s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cx)?);
+                    s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
                 }
                 s.push_str(&format!("{pad}}}"));
             }
@@ -688,7 +1498,7 @@ fn lower_if(
                 els: e2,
             } => {
                 s.push_str(" else ");
-                s.push_str(&lower_if(c2, t2, e2, ind, in_main, ret_ty, fname, cx)?);
+                s.push_str(&lower_if(c2, t2, e2, ind, in_main, ret_ty, fname, cur, locals, cx)?);
             }
             _ => {
                 return Err(RsaError::lower(format!(
@@ -700,11 +1510,14 @@ fn lower_if(
     Ok(s)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_expr(
     e: &Expr,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
     match e {
@@ -718,12 +1531,31 @@ fn lower_expr(
                     "in fn '{fname}': use '{p}(...)' as a call, not a bare path"
                 )));
             }
+            if p == "None" {
+                return Ok("None".to_string());
+            }
             if p.contains("::") {
-                Err(RsaError::lower(format!(
-                    "in fn '{fname}': path '{p}' has no lowering in v1 (only std::env::args().count() and std::process::exit() are hand-lowered)"
-                )))
-            } else {
-                Ok(p.clone())
+                // Enum variant used as a value (`Shape::Dot`).
+                if let Some(v) = cx.resolve_variant(cur, p) {
+                    return Ok(v);
+                }
+                return match cx.resolve_name(cur, p) {
+                    Ok(Resolved::Local(mangled)) => Ok(mangled),
+                    Ok(Resolved::External(bare)) => Ok(bare),
+                    Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
+                };
+            }
+            // Bare name: a local bound in this fn wins (verbatim);
+            // otherwise it must be an in-crate item (or an alias).
+            if locals.contains(p) {
+                return Ok(p.clone());
+            }
+            match cx.resolve_name(cur, p) {
+                Ok(Resolved::Local(mangled)) => Ok(mangled),
+                Ok(Resolved::External(bare)) => Ok(bare),
+                Err(_) => Err(RsaError::lower(format!(
+                    "in fn '{fname}': unresolved name '{p}' (not a local, item, or import in scope)"
+                ))),
             }
         }
         Expr::Call { func, args } => match func.as_ref() {
@@ -751,22 +1583,51 @@ fn lower_expr(
                 Ok(format!(
                     "{}({})",
                     p,
-                    lower_expr(&args[0], in_main, fname, ret_ty, cx)?
+                    lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, cx)?
                 ))
             }
-            Expr::Path(p) if p.contains("::") => Err(RsaError::lower(format!(
-                "in fn '{fname}': path '{p}' has no lowering in v1"
-            ))),
-            Expr::Path(p) => {
-                let mut s = format!("{p}(");
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push_str(&lower_expr(a, in_main, fname, ret_ty, cx)?);
+            Expr::Path(p) if p.contains("::") => {
+                // Enum variant construction (`Shape::Circle(5)`).
+                if let Some(v) = cx.resolve_variant(cur, p) {
+                    return Ok(format!(
+                        "{}({})",
+                        v,
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                    ));
                 }
-                s.push(')');
-                Ok(s)
+                match cx.resolve_name(cur, p) {
+                    Ok(Resolved::Local(mangled)) => Ok(format!(
+                        "{}({})",
+                        mangled,
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                    )),
+                    Ok(Resolved::External(bare)) => Ok(format!(
+                        "{}({})",
+                        bare,
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                    )),
+                    Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
+                }
+            }
+            Expr::Path(p) => {
+                // Call position: a local can never be called (no fn
+                // pointers / closures in the subset), so a bare call
+                // name must resolve to a fn item — or be loud.
+                match cx.resolve_name(cur, p) {
+                    Ok(Resolved::Local(mangled)) => Ok(format!(
+                        "{}({})",
+                        mangled,
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                    )),
+                    Ok(Resolved::External(bare)) => Ok(format!(
+                        "{}({})",
+                        bare,
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                    )),
+                    Err(_) => Err(RsaError::lower(format!(
+                        "in fn '{fname}': unresolved function '{p}' (not an item or import in scope)"
+                    ))),
+                }
             }
             _ => Err(RsaError::lower(format!(
                 "in fn '{fname}': call target must be a plain function name in v1"
@@ -788,7 +1649,7 @@ fn lower_expr(
         }
         Expr::Field { recv, name } => Ok(format!(
             "{}.{}",
-            lower_expr(recv, in_main, fname, ret_ty, cx)?,
+            lower_expr(recv, in_main, fname, ret_ty, cur, locals, cx)?,
             name
         )),
         Expr::Index { .. } => Err(RsaError::lower(format!(
@@ -799,18 +1660,19 @@ fn lower_expr(
         ))),
         Expr::Unary(op, x) => Ok(format!(
             "({op}{})",
-            lower_expr(x, in_main, fname, ret_ty, cx)?
+            lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?
         )),
         Expr::Binary(op, l, r) => Ok(format!(
             "({} {op} {})",
-            lower_expr(l, in_main, fname, ret_ty, cx)?,
-            lower_expr(r, in_main, fname, ret_ty, cx)?
+            lower_expr(l, in_main, fname, ret_ty, cur, locals, cx)?,
+            lower_expr(r, in_main, fname, ret_ty, cur, locals, cx)?
         )),
         Expr::Cast(x, ty) => Ok(format!(
             "({} as {})",
-            lower_expr(x, in_main, fname, ret_ty, cx)?,
-            map_ty(ty, &format!("fn '{fname}'"), cx)?
+            lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?,
+            map_ty(ty, &format!("fn '{fname}'"), cur, cx)?
         )),
+        Expr::Try(inner) => lower_try(inner, in_main, fname, ret_ty, cur, locals, cx),
         Expr::Block(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': block as a value is not in the M1 preview slice"
         ))),
@@ -823,17 +1685,17 @@ fn lower_expr(
         Expr::Match { scrutinee, arms } => {
             let mut s = format!(
                 "match {} {{\n",
-                lower_expr(scrutinee, in_main, fname, ret_ty, cx)?
+                lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, cx)?
             );
             for arm in arms {
                 s.push_str("    ");
-                s.push_str(&lower_pattern(&arm.pattern));
+                s.push_str(&lower_pattern(&arm.pattern, cur, cx, fname)?);
                 s.push_str(" => { ");
                 for st in &arm.stmts {
-                    s.push_str(&lower_stmt(st, 0, in_main, ret_ty, fname, cx)?);
+                    s.push_str(&lower_stmt(st, 0, in_main, ret_ty, fname, cur, locals, cx)?);
                 }
                 if let Some(tail) = &arm.tail {
-                    s.push_str(&lower_expr(tail, in_main, fname, ret_ty, cx)?);
+                    s.push_str(&lower_expr(tail, in_main, fname, ret_ty, cur, locals, cx)?);
                     s.push(' ');
                 }
                 s.push_str("},\n");
@@ -842,10 +1704,10 @@ fn lower_expr(
             Ok(s)
         }
         Expr::StructLit { name, fields } => {
-            lower_struct_lit(name, fields, in_main, fname, ret_ty, cx)
+            lower_struct_lit(name, fields, in_main, fname, ret_ty, cur, locals, cx)
         }
         Expr::BuiltinPrint { name, args } => {
-            lower_builtin_print(name, args, in_main, fname, ret_ty, cx)
+            lower_builtin_print(name, args, in_main, fname, ret_ty, cur, locals, cx)
         }
         Expr::Tuple(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': tuple lowering lands in M2"
@@ -856,23 +1718,118 @@ fn lower_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lower_args(
+    args: &[Expr],
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let mut parts = Vec::new();
+    for a in args {
+        parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, cx)?);
+    }
+    Ok(parts.join(", "))
+}
+
+/// `expr?` (PLAN.md §2): expand to a match with an early
+/// `return Err(e)`. Only same-error-type passthrough: the enclosing
+/// fn must return `Result<T, E>`; when the `?` operand is a direct
+/// call to a known fn returning `Result<T2, E2>`, `E2` must equal
+/// `E` (no `From` conversion in the subset). `?` on `Option` and
+/// `?` in `main` (whose return is the i32 exit code) are loud
+/// rejections in v1, registered for later steps.
+#[allow(clippy::too_many_arguments)]
+fn lower_try(
+    inner: &Expr,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if in_main {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': `?` in main is rejected in v1: main must return i32 (the exit code); use `?` in a helper returning Result and match on it in main"
+        )));
+    }
+    let err_ty = match split_generic(&norm_ty(ret_ty)) {
+        Some((base, args)) if base == "Result" && args.len() == 2 => args[1].clone(),
+        _ => {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': `?` requires the enclosing function to return Result<T, E> in v1 (the enclosing function returns '{ret_ty}'; `?` on Option lands later)"
+            )));
+        }
+    };
+    // Cross-type check, where the operand's error type is known: a
+    // direct call to a same-crate fn with a declared Result return.
+    // Anything else has no inferable error type at this stage (no
+    // type inference in the frontend); the SLA compiler verifies the
+    // match arms, and that limit is registered in the step REPORT.
+    if let Expr::Call { func, .. } = inner {
+        if let Expr::Path(p) = func.as_ref() {
+            if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                if let Some(Some(callee_ret)) = cx.fn_ret(&mangled) {
+                    if let Some((base, args)) = split_generic(&norm_ty(&callee_ret)) {
+                        if base == "Result" && args.len() == 2 && args[1] != err_ty {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': cross-error-type `?` is rejected: '{p}' returns Result<_, {}> but the enclosing function returns Result<_, {err_ty}> (From conversions are out of the subset)",
+                                args[1]
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let inner_s = lower_expr(inner, in_main, fname, ret_ty, cur, locals, cx)?;
+    Ok(format!(
+        "match {inner_s} {{\n    Ok(v) => {{ v }},\n    Err(e) => {{ return Err(e); }},\n}}"
+    ))
+}
+
 /// Lower a struct literal, checking field names against the declaration
 /// (unknown / repeated / missing fields are all loud errors).
+#[allow(clippy::too_many_arguments)]
 fn lower_struct_lit(
     name: &str,
     fields: &[(String, Expr)],
     in_main: bool,
     fname: &str,
     ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
-    let declared = cx.structs.get(name).ok_or_else(|| {
-        RsaError::lower(format!(
-            "in fn '{fname}': struct literal '{name}' has no struct declaration in this file (M2 first slice is single-file)"
-        ))
-    })?;
+    let mangled = match cx.resolve_name(cur, name) {
+        Ok(Resolved::Local(m)) => m,
+        Ok(Resolved::External(bare)) => {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': struct literal '{bare}' names a package item, not a struct"
+            )));
+        }
+        Err(_) => {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': struct literal '{name}' has no struct declaration in scope (M2 second step is multi-file within the crate; cross-crate structs land later)"
+            )));
+        }
+    };
+    let declared = cx
+        .items
+        .values()
+        .find(|info| info.mangled == mangled && info.kind == Kind::Struct)
+        .map(|info| info.fields.clone())
+        .ok_or_else(|| {
+            RsaError::lower(format!(
+                "in fn '{fname}': struct literal '{name}' has no struct declaration in scope"
+            ))
+        })?;
     let mut seen: Vec<String> = Vec::new();
-    let mut s = format!("{name} {{ ");
+    let mut s = format!("{mangled} {{ ");
     for (i, (fname2, fexpr)) in fields.iter().enumerate() {
         if !declared.contains(fname2) {
             return Err(RsaError::lower(format!(
@@ -890,7 +1847,7 @@ fn lower_struct_lit(
         }
         s.push_str(&format!(
             "{fname2}: {}",
-            lower_expr(fexpr, in_main, fname, ret_ty, cx)?
+            lower_expr(fexpr, in_main, fname, ret_ty, cur, locals, cx)?
         ));
     }
     if declared.len() != fields.len() {
@@ -911,25 +1868,63 @@ fn lower_struct_lit(
     Ok(s)
 }
 
-fn lower_pattern(p: &Pattern) -> String {
+fn lower_pattern(p: &Pattern, cur: &[String], cx: &Cx, fname: &str) -> RsaResult<String> {
     match p {
-        Pattern::Wildcard => "_".to_string(),
+        Pattern::Wildcard => Ok("_".to_string()),
         Pattern::Variant { path, bindings } => {
-            if bindings.is_empty() {
-                path.clone()
+            // `Type::Variant`: resolve the type part so cross-module
+            // enums mangle (`helper::Shape::Circle` ->
+            // `helper__Shape::Circle`). Single-segment paths (Some /
+            // None / bare variants) pass through unchanged.
+            let lowered_path = if path.contains("::") {
+                let mut parts: Vec<&str> = path.split("::").collect();
+                let variant = parts.pop().unwrap();
+                let ty_path = parts.join("::");
+                match cx.resolve_name(cur, &ty_path) {
+                    Ok(Resolved::Local(mangled)) => {
+                        let is_enum = cx
+                            .items
+                            .values()
+                            .any(|info| info.mangled == mangled && info.kind == Kind::Enum);
+                        if !is_enum {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': match pattern '{path}' names '{ty_path}', which is not an enum"
+                            )));
+                        }
+                        format!("{mangled}::{variant}")
+                    }
+                    Ok(Resolved::External(_)) => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': match pattern '{path}' names a package item, not an enum"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': match pattern '{path}' has an unresolved enum type '{ty_path}'"
+                        )));
+                    }
+                }
             } else {
-                format!("{}({})", path, bindings.join(", "))
+                path.clone()
+            };
+            if bindings.is_empty() {
+                Ok(lowered_path)
+            } else {
+                Ok(format!("{}({})", lowered_path, bindings.join(", ")))
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_builtin_print(
     name: &str,
     args: &[Expr],
     in_main: bool,
     fname: &str,
     ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
     cx: &Cx,
 ) -> RsaResult<String> {
     match name {
@@ -938,7 +1933,7 @@ fn lower_builtin_print(
             let mut s = format!("{name}(\"{fmt}\"");
             for a in rest {
                 s.push_str(", ");
-                s.push_str(&lower_expr(a, in_main, fname, ret_ty, cx)?);
+                s.push_str(&lower_expr(a, in_main, fname, ret_ty, cur, locals, cx)?);
             }
             s.push(')');
             Ok(s)
@@ -998,10 +1993,33 @@ fn char_code(s: &str, fname: &str) -> RsaResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::{Crate, LoadedModule, Package};
     use crate::parser::parse_source;
 
     fn emit(src: &str) -> String {
         emit_sla(&parse_source(src).unwrap()).unwrap()
+    }
+
+    /// Build a crate from (module path, source) pairs, no packages.
+    fn krate(modules: &[(&[&str], &str)]) -> Crate {
+        let mut ms = Vec::new();
+        for (path, src) in modules {
+            ms.push(LoadedModule {
+                path: path.iter().map(|s| s.to_string()).collect(),
+                items: parse_source(src).unwrap().items,
+                file_path: PathBuf::new(),
+                dir: PathBuf::new(),
+            });
+        }
+        Crate {
+            modules: ms,
+            packages: Vec::new(),
+            pkg_symbols: HashMap::new(),
+        }
+    }
+
+    fn emit_krate(modules: &[(&[&str], &str)]) -> String {
+        emit_sla_crate(&krate(modules)).unwrap()
     }
 
     #[test]
@@ -1127,5 +2145,204 @@ mod tests {
         let f = parse_source("fn main() { print!(\"x\"); }").unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("`print!`"), "{e}");
+    }
+
+    #[test]
+    fn rejects_external_crate_use() {
+        let f = parse_source("use std::collections::HashMap; fn main() {}").unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("only 'rsa_std'"), "{e}");
+    }
+
+    #[test]
+    fn rejects_unresolved_name() {
+        let f = parse_source("fn main() -> i32 { let y = nosuch; return 0; }").unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("unresolved name 'nosuch'"), "{e}");
+    }
+
+    // --- M2 second step: `?` ---
+
+    #[test]
+    fn emits_try_operator() {
+        let sla = emit(
+            "fn halve(x: i32) -> Result<i32, i32> { if x == 0 { return Err(1); } else { return Ok(x / 2); } }\nfn use_it(x: i32) -> Result<i32, i32> { let y = halve(x)?; return Ok(y + 1); }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("match halve(x) {"), "{sla}");
+        assert!(sla.contains("Ok(v) => { v },"), "{sla}");
+        assert!(sla.contains("Err(e) => { return Err(e); },"), "{sla}");
+        assert!(sla.contains("let y = match halve(x)"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_try_in_non_result_fn() {
+        let f = parse_source(
+            "fn halve(x: i32) -> Result<i32, i32> { return Ok(x); }\nfn use_it(x: i32) -> i32 { let y = halve(x)?; return y; }\nfn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("`?` requires the enclosing function to return Result"), "{e}");
+    }
+
+    #[test]
+    fn rejects_try_cross_error_type() {
+        let f = parse_source(
+            "fn a(x: i32) -> Result<i32, i32> { return Ok(x); }\nfn b(x: i32) -> Result<i32, bool> { let y = a(x)?; return Ok(y); }\nfn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("cross-error-type `?`"), "{e}");
+    }
+
+    #[test]
+    fn rejects_try_in_main() {
+        let f = parse_source(
+            "fn halve(x: i32) -> Result<i32, i32> { return Ok(x); }\nfn main() -> i32 { let y = halve(4)?; return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("`?` in main"), "{e}");
+    }
+
+    // --- M2 second step: modules ---
+
+    #[test]
+    fn emits_cross_module_call_mangled() {
+        let sla = emit_krate(&[
+            (
+                &[],
+                "mod helper;\nfn main() -> i32 { let y = helper::double(21); println!(\"y={}\", y); return 0; }",
+            ),
+            (&["helper"], "pub fn double(n: i32) -> i32 { return n * 2; }"),
+        ]);
+        assert!(sla.contains("fn helper__double(n: i32) -> i32"), "{sla}");
+        assert!(sla.contains("let y = helper__double(21);"), "{sla}");
+    }
+
+    #[test]
+    fn emits_use_alias_and_crate_path() {
+        let sla = emit_krate(&[
+            (
+                &[],
+                "mod helper;\nuse helper::double as dbl;\nuse crate::helper::triple;\nfn main() -> i32 { let a = dbl(2); let b = triple(3); return a + b; }",
+            ),
+            (
+                &["helper"],
+                "pub fn double(n: i32) -> i32 { return n * 2; }\npub fn triple(n: i32) -> i32 { return n * 3; }",
+            ),
+        ]);
+        assert!(sla.contains("let a = helper__double(2);"), "{sla}");
+        assert!(sla.contains("let b = helper__triple(3);"), "{sla}");
+    }
+
+    #[test]
+    fn emits_cross_module_struct_and_enum_match() {
+        let sla = emit_krate(&[
+            (
+                &[],
+                "mod shapes;\nfn main() -> i32 { let p = shapes::Point { x: 3, y: 4 }; let s = shapes::Shape::Circle(5); let a = match s { shapes::Shape::Circle(r) => r, shapes::Shape::Dot => 0, }; println!(\"a={} x={}\", a, p.x); return 0; }",
+            ),
+            (
+                &["shapes"],
+                "pub struct Point { x: i32, y: i32 }\npub enum Shape { Circle(i32), Dot }",
+            ),
+        ]);
+        assert!(sla.contains("struct shapes__Point {"), "{sla}");
+        assert!(sla.contains("enum shapes__Shape {"), "{sla}");
+        assert!(sla.contains("shapes__Point { x: 3, y: 4 }"), "{sla}");
+        assert!(sla.contains("shapes__Shape::Circle(5)"), "{sla}");
+        assert!(sla.contains("shapes__Shape::Circle(r) => { r },"), "{sla}");
+        // Types must be emitted before the fns that use them: SLA
+        // needs an enum declared before its variant constructors.
+        assert!(
+            sla.find("struct shapes__Point").unwrap() < sla.find("fn main").unwrap(),
+            "{sla}"
+        );
+        assert!(
+            sla.find("enum shapes__Shape").unwrap() < sla.find("fn main").unwrap(),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn rejects_private_cross_module_call() {
+        let k = krate(&[
+            (
+                &[],
+                "mod helper;\nfn main() -> i32 { return helper::secret(1); }",
+            ),
+            (&["helper"], "fn secret(n: i32) -> i32 { return n; }"),
+        ]);
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("is private to module"), "{e}");
+    }
+
+    #[test]
+    fn rejects_private_module_access() {
+        // `inner` is a private module of the root; module `outer`
+        // names it via `crate::inner::x` — the `mod` declaration is
+        // private to the root, so the access is loud.
+        let k = krate(&[
+            (
+                &[],
+                "mod inner;\nmod outer;\nfn main() -> i32 { return outer::f(); }",
+            ),
+            (&["inner"], "pub fn x() -> i32 { return 1; }"),
+            (
+                &["outer"],
+                "use crate::inner::x;\npub fn f() -> i32 { return x(); }",
+            ),
+        ]);
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("is private to the crate root"), "{e}");
+    }
+
+    #[test]
+    fn rejects_main_outside_root() {
+        let k = krate(&[
+            (&[], "mod helper;\nfn main() -> i32 { return 0; }"),
+            (&["helper"], "pub fn main() -> i32 { return 0; }"),
+        ]);
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("must be in the crate root"), "{e}");
+    }
+
+    // --- M2 second step: package import root ---
+
+    #[test]
+    fn emits_package_import() {
+        let mut k = krate(&[(
+            &[],
+            "use greet::hello::greet_answer;\nfn main() -> i32 { let a = greet_answer(); println!(\"a={}\", a); return 0; }",
+        )]);
+        k.packages.push(Package {
+            name: "greet".to_string(),
+            root: PathBuf::from("/nonexistent"),
+        });
+        k.pkg_symbols.insert(
+            ("greet".to_string(), vec!["hello".to_string()]),
+            vec!["greet_answer".to_string()],
+        );
+        let sla = emit_sla_crate(&k).unwrap();
+        assert!(sla.contains("@import \"greet/hello.sla\""), "{sla}");
+        assert!(sla.contains("let a = greet_answer();"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_unknown_package_item() {
+        let mut k = krate(&[(
+            &[],
+            "use greet::hello::nope;\nfn main() -> i32 { return 0; }",
+        )]);
+        k.packages.push(Package {
+            name: "greet".to_string(),
+            root: PathBuf::from("/nonexistent"),
+        });
+        k.pkg_symbols.insert(
+            ("greet".to_string(), vec!["hello".to_string()]),
+            vec!["greet_answer".to_string()],
+        );
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("has no item 'nope'"), "{e}");
     }
 }

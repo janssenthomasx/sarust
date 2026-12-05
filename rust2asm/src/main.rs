@@ -10,14 +10,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "--emit-sla" {
         let (inp, outp) = (&args[2], &args[3]);
-        let src = match std::fs::read_to_string(inp) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("rust2asm: cannot read {inp}: {e}");
-                return ExitCode::from(2);
-            }
-        };
-        match rust2asm::emit_sla(&src) {
+        match rust2asm::emit_sla_file(std::path::Path::new(inp)) {
             Ok(sla) => match std::fs::write(outp, &sla) {
                 Ok(()) => {
                     println!("wrote {outp} ({} bytes)", sla.len());

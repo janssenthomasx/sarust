@@ -1,0 +1,5 @@
+pub struct Point { x: i32, y: i32 }
+
+pub enum Shape { Circle(i32), Dot }
+
+pub fn double(n: i32) -> i32 { return n * 2; }

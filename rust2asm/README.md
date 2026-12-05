@@ -13,7 +13,7 @@
 
 ## 里程碑
 
-M0 骨架（已完成）→ M1 第一端到端切片（已完成，双通道一致性 7/7，bundle /media/vdb/rust2asm-work/preview/ 与 m1-dual/）→ M2 类型面（首切片已完成：struct 具名字段 + enum/Option/Result + match，bundle /media/vdb/rust2asm-work/m2-struct-enum/；`?` 与多文件模块树待后续 M2 步）→ M3 容器面 → M4 控制流/借用面 → M5 与自家参照系同语料对照 → M6 接 Kit 缓存契约。
+M0 骨架（已完成）→ M1 第一端到端切片（已完成，双通道一致性 7/7，bundle /media/vdb/rust2asm-work/preview/ 与 m1-dual/）→ M2 类型面（首切片已完成：struct 具名字段 + enum/Option/Result + match，bundle /media/vdb/rust2asm-work/m2-struct-enum/；`?` 与多文件模块树已落地（bundle /media/vdb/rust2asm-work/m2-step-two/）→ M3 容器面 → M4 控制流/借用面 → M5 与自家参照系同语料对照 → M6 接 Kit 缓存契约。
 
 ## 纪律
 

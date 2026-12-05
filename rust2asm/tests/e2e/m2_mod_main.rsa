@@ -1,0 +1,20 @@
+mod helper;
+mod inner {
+    pub fn triple(n: i32) -> i32 { return n * 3; }
+}
+
+use helper::double as dbl;
+use crate::inner::triple;
+
+fn main() -> i32 {
+    let a = dbl(21);
+    println!("a={}", a);
+    let b = triple(14);
+    println!("b={}", b);
+    let p = helper::Point { x: 3, y: 4 };
+    println!("p={} {}", p.x, p.y);
+    let s = helper::Shape::Circle(5);
+    let c = match s { helper::Shape::Circle(r) => r, helper::Shape::Dot => 0, };
+    println!("c={}", c);
+    return 0;
+}

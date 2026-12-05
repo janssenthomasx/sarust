@@ -1,0 +1,581 @@
+//! Multi-file crate driver for rust2asm (M2 second step, muse 32581 /
+//! 32603).
+//!
+//! A crate is one entry `.rsa` file plus the files its `mod foo;`
+//! declarations point at (`foo.rsa` / `foo/mod.rsa` next to the
+//! declaring file, or `foo/bar.rsa` / `foo/bar/mod.rsa` when the
+//! declaring file is itself `foo.rsa` — the same layout rule as Rust).
+//! Inline `mod foo { ... }` needs no file. The driver also reads the
+//! entry crate's `Cargo.toml` (searched upward from the entry file)
+//! for path dependencies: each `name = { path = "..." }` entry must
+//! point at a directory holding an `sa.mod` whose `package "..."`
+//! declaration registers that name as an import root, so
+//! `use <pkg>::<module>` lowers to a workspace-internal
+//! `@import "<pkg>/<module>.sla"` (SLA workspace-package resolution,
+//! `sla-parser/src/imports.rs`: `<package>/<rel>` against the
+//! workspace member whose `sa.mod` declares that package).
+//!
+//! Registry dependencies (`name = "1.2.3"`) are loudly rejected (muse
+//! 32581: `[dependencies]` naming anything beyond the house standard
+//! surface is out of the subset). Only `.sla` module files are
+//! imported from packages in v1 (`.sai` / `.sa` land later); the
+//! driver scans each referenced `.sla` file for top-level `fn` names
+//! so `pkg::mod::item` paths resolve to bare SLA names — the SLA side
+//! has no module namespacing or visibility, so every scanned `fn` is
+//! usable and the SLA compiler is the backstop for a missing symbol.
+
+use crate::ast::Item;
+use crate::error::{RsaError, RsaResult};
+use crate::parser::parse_source;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// One loaded module: its path in the crate (`[]` is the crate root)
+/// plus the parsed items and the file it came from.
+#[derive(Debug, Clone)]
+pub struct LoadedModule {
+    pub path: Vec<String>,
+    pub items: Vec<Item>,
+    pub file_path: PathBuf,
+    /// Directory of the declaring file: nested `mod bar;` resolves
+    /// against it (see `module_file_candidates`).
+    pub dir: PathBuf,
+}
+
+/// An SLA package registered as an import root: the `sa.mod` package
+/// name and the directory that holds the package.
+#[derive(Debug, Clone)]
+pub struct Package {
+    pub name: String,
+    pub root: PathBuf,
+}
+
+/// A whole crate: every loaded module plus the registered packages
+/// and the `.sla` symbols scanned for package-module references.
+#[derive(Debug, Clone, Default)]
+pub struct Crate {
+    pub modules: Vec<LoadedModule>,
+    pub packages: Vec<Package>,
+    /// (package, module path segments) -> `fn` names declared at the
+    /// top of that package's `<mod>.sla` file.
+    pub pkg_symbols: HashMap<(String, Vec<String>), Vec<String>>,
+}
+
+/// Lower an entry `.rsa` file (plus its module tree and Cargo.toml)
+/// to `.sla` source text.
+pub fn emit_sla_file(entry: &Path) -> RsaResult<String> {
+    let krate = load_crate(entry)?;
+    crate::lower::emit_sla_crate(&krate)
+}
+
+/// Load a crate: parse the entry file, recursively load `mod foo;`
+/// files, then resolve the Cargo.toml path dependencies and scan the
+/// `.sla` files referenced by package `use` items.
+pub fn load_crate(entry: &Path) -> RsaResult<Crate> {
+    let entry = normalize(entry)?;
+    let src = std::fs::read_to_string(&entry).map_err(|e| {
+        RsaError::lower(format!(
+            "cannot read entry file {}: {e}",
+            entry.display()
+        ))
+    })?;
+    let file = parse_source(&src)?;
+    let mut krate = Crate::default();
+    let mut loaded: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    loaded.insert(entry.clone(), Vec::new());
+    load_module(
+        &mut krate,
+        &mut loaded,
+        Vec::new(),
+        file.items,
+        entry.clone(),
+        entry.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    )?;
+    krate.packages = load_packages(&entry)?;
+    scan_package_uses(&mut krate)?;
+    Ok(krate)
+}
+
+/// Recursively register a module's items; `mod foo;` loads a file,
+/// inline `mod foo { ... }` recurses in place (same file, so the
+/// file guard below does not apply to it).
+fn load_module(
+    krate: &mut Crate,
+    loaded: &mut HashMap<PathBuf, Vec<String>>,
+    path: Vec<String>,
+    items: Vec<Item>,
+    file_path: PathBuf,
+    dir: PathBuf,
+) -> RsaResult<()> {
+    krate.modules.push(LoadedModule {
+        path: path.clone(),
+        items: items.clone(),
+        file_path: file_path.clone(),
+        dir: dir.clone(),
+    });
+    for item in &items {
+        match item {
+            Item::Mod {
+                name,
+                inline: None,
+                ..
+            } => {
+                let child_file = resolve_module_file(name, &path, &dir)?;
+                load_file_module(krate, loaded, {
+                    let mut p = path.clone();
+                    p.push(name.clone());
+                    p
+                }, child_file)?;
+            }
+            Item::Mod {
+                name,
+                inline: Some(inner),
+                ..
+            } => {
+                let mut child_path = path.clone();
+                child_path.push(name.clone());
+                load_module(
+                    krate,
+                    loaded,
+                    child_path,
+                    inner.clone(),
+                    file_path.clone(),
+                    dir.clone(),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Load a whole file as a module, guarded so one file is never loaded
+/// as two different modules.
+fn load_file_module(
+    krate: &mut Crate,
+    loaded: &mut HashMap<PathBuf, Vec<String>>,
+    path: Vec<String>,
+    file: PathBuf,
+) -> RsaResult<()> {
+    if let Some(prev) = loaded.get(&file) {
+        if *prev != path {
+            return Err(RsaError::lower(format!(
+                "file {} is loaded as both module '{}' and module '{}'",
+                file.display(),
+                prev.join("::"),
+                path.join("::")
+            )));
+        }
+        return Ok(());
+    }
+    loaded.insert(file.clone(), path.clone());
+    let src = std::fs::read_to_string(&file).map_err(|e| {
+        RsaError::lower(format!(
+            "cannot read module file {} for 'mod {};': {e}",
+            file.display(),
+            path.join("::")
+        ))
+    })?;
+    let parsed = parse_source(&src)?;
+    let dir = module_base_dir(&file);
+    load_module(krate, loaded, path, parsed.items, file, dir)
+}
+
+/// Directory that nested `mod` declarations resolve against: for a
+/// root file (`main.rsa`, `lib.rsa`, `mod.rsa`) it is the file's own
+/// directory; otherwise it is `<dir>/<stem>/` (Rust's `foo.rs` ->
+/// `foo/bar.rs` rule).
+fn module_base_dir(file: &Path) -> PathBuf {
+    let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if stem == "main" || stem == "lib" || stem == "mod" {
+        dir
+    } else {
+        dir.join(stem)
+    }
+}
+
+/// Candidate files for `mod name;` declared in a file under `dir`
+/// whose module path is `parent`: `<dir>/name.rsa`,
+/// `<dir>/name/mod.rsa`.
+fn module_file_candidates(name: &str, dir: &Path) -> Vec<PathBuf> {
+    vec![dir.join(format!("{name}.rsa")), dir.join(name).join("mod.rsa")]
+}
+
+fn resolve_module_file(name: &str, parent: &[String], dir: &Path) -> RsaResult<PathBuf> {
+    let mut path = parent.to_vec();
+    path.push(name.to_string());
+    for cand in module_file_candidates(name, dir) {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    Err(RsaError::lower(format!(
+        "module '{}' not found: 'mod {name};' looked for {} (and {}), none exists",
+        path.join("::"),
+        module_file_candidates(name, dir)[0].display(),
+        module_file_candidates(name, dir)[1].display(),
+    )))
+}
+
+fn normalize(p: &Path) -> RsaResult<PathBuf> {
+    std::fs::canonicalize(p).map_err(|e| {
+        RsaError::lower(format!("cannot resolve path {}: {e}", p.display()))
+    })
+}
+
+/// Find the entry crate's `Cargo.toml` by walking up from the entry
+/// file's directory (at most 5 levels), then read its path
+/// dependencies into package roots. No `Cargo.toml` found means no
+/// package imports (single-file samples take this path).
+fn load_packages(entry: &Path) -> RsaResult<Vec<Package>> {
+    let mut dir = entry
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut manifest: Option<PathBuf> = None;
+    for _ in 0..5 {
+        let cand = dir.join("Cargo.toml");
+        if cand.is_file() {
+            manifest = Some(cand);
+            break;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    let Some(manifest) = manifest else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(&manifest).map_err(|e| {
+        RsaError::lower(format!("cannot read {}: {e}", manifest.display()))
+    })?;
+    let manifest_dir = manifest.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let mut packages = Vec::new();
+    for (dep_name, dep_path) in parse_path_deps(&text, &manifest)? {
+        let dep_dir = normalize(&manifest_dir.join(&dep_path))?;
+        let package_name = read_sa_mod_package(&dep_dir)?;
+        if package_name != dep_name {
+            // The Cargo dependency name and the sa.mod package name
+            // need not match (Cargo renames are legal); the import
+            // root is the sa.mod package name, which is what SLA
+            // resolves. Keep both visible in the error surface by
+            // recording the sa.mod name.
+            let _ = dep_name;
+        }
+        packages.push(Package {
+            name: package_name,
+            root: dep_dir,
+        });
+    }
+    Ok(packages)
+}
+
+/// Minimal `Cargo.toml` reader: only what the driver needs — the
+/// `[dependencies]` table's `path = "..."` entries. Any other
+/// dependency form (a version string, a git URL, ...) is a loud
+/// rejection: only workspace-local path dependencies exist in v1.
+fn parse_path_deps(text: &str, manifest: &Path) -> RsaResult<Vec<(String, String)>> {
+    let mut deps = Vec::new();
+    let mut section = String::new();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section != "dependencies" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_string();
+        let value = value.trim();
+        if let Some(rest) = value.strip_prefix('{') {
+            // Inline table: `{ path = "...", ... }`.
+            let inner = rest.trim_end_matches('}');
+            let mut path: Option<String> = None;
+            for part in inner.split(',') {
+                let Some((k, v)) = part.split_once('=') else {
+                    continue;
+                };
+                if k.trim() == "path" {
+                    path = Some(unquote(v.trim(), manifest, lineno + 1)?);
+                }
+            }
+            match path {
+                Some(p) => deps.push((key, p)),
+                None => {
+                    return Err(RsaError::lower(format!(
+                        "{}:{}: dependency '{key}' has no 'path': only path dependencies are supported in rust2asm v1 (registry/git dependencies are rejected)",
+                        manifest.display(),
+                        lineno + 1
+                    )));
+                }
+            }
+        } else if value.starts_with('"') {
+            return Err(RsaError::lower(format!(
+                "{}:{}: dependency '{key}' is a registry version ('{value}'): only path dependencies are supported in rust2asm v1",
+                manifest.display(),
+                lineno + 1
+            )));
+        } else {
+            return Err(RsaError::lower(format!(
+                "{}:{}: dependency '{key}' has an unsupported form ('{value}'): only 'name = {{ path = \"...\" }}' is supported in rust2asm v1",
+                manifest.display(),
+                lineno + 1
+            )));
+        }
+    }
+    Ok(deps)
+}
+
+fn unquote(s: &str, manifest: &Path, lineno: usize) -> RsaResult<String> {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        Ok(s[1..s.len() - 1].to_string())
+    } else {
+        Err(RsaError::lower(format!(
+            "{}:{lineno}: expected a quoted string, found '{s}'",
+            manifest.display()
+        )))
+    }
+}
+
+/// Read the `package "..."` declaration from a package's `sa.mod`.
+/// The file must exist and declare exactly one package name.
+fn read_sa_mod_package(dir: &Path) -> RsaResult<String> {
+    let sa_mod = dir.join("sa.mod");
+    let text = std::fs::read_to_string(&sa_mod).map_err(|e| {
+        RsaError::lower(format!(
+            "path dependency at {} has no readable sa.mod: {e} (an SLA package needs 'package \"...\"' in sa.mod)",
+            dir.display()
+        ))
+    })?;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("package") {
+            let rest = rest.trim();
+            if let Some(name) = rest
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+            {
+                if !name.is_empty() {
+                    return Ok(name.to_string());
+                }
+            }
+            return Err(RsaError::lower(format!(
+                "sa.mod at {} has a malformed package declaration: '{line}'",
+                sa_mod.display()
+            )));
+        }
+    }
+    Err(RsaError::lower(format!(
+        "sa.mod at {} declares no package name (expected 'package \"...\"')",
+        sa_mod.display()
+    )))
+}
+
+/// For every package `use` across the crate, resolve the referenced
+/// `.sla` module file under the package root and scan its top-level
+/// `fn` names into `pkg_symbols`. A missing module file or an
+/// unknown package is loud here, at load time — not a silent skip
+/// that only surfaces as an SLA build error.
+fn scan_package_uses(krate: &mut Crate) -> RsaResult<()> {
+    let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+    for m in &krate.modules {
+        for item in &m.items {
+            if let Item::Use { path, .. } = item {
+                let segs: Vec<&str> = path.split("::").collect();
+                if segs.is_empty() {
+                    continue;
+                }
+                if !krate.packages.iter().any(|p| p.name == segs[0]) {
+                    continue;
+                }
+                // `use pkg::a::b;` may mean module `a::b` or module
+                // `a` + item `b`; both readings need the module file
+                // scanned, so collect the longest module reading
+                // (all segments after the package) and let lowering
+                // disambiguate item vs module.
+                if segs.len() > 1 {
+                    wanted.push((
+                        segs[0].to_string(),
+                        segs[1..].iter().map(|s| s.to_string()).collect(),
+                    ));
+                }
+            }
+        }
+    }
+    wanted.sort();
+    wanted.dedup();
+    for (pkg, segs) in wanted {
+        let root = krate
+            .packages
+            .iter()
+            .find(|p| p.name == pkg)
+            .expect("package checked above")
+            .root
+            .clone();
+        // Longest reading first: `pkg::a::b` as module a/b, else as
+        // module a + item b. The module file must exist either way.
+        let mut scanned: Option<(Vec<String>, Vec<String>)> = None;
+        for take in (1..=segs.len()).rev() {
+            let mod_segs = &segs[..take];
+            let mut rel = PathBuf::new();
+            for s in mod_segs {
+                rel.push(s);
+            }
+            rel.set_extension("sla");
+            let file = root.join(&rel);
+            if file.is_file() {
+                let text = std::fs::read_to_string(&file).map_err(|e| {
+                    RsaError::lower(format!("cannot read {}: {e}", file.display()))
+                })?;
+                scanned = Some((mod_segs.to_vec(), scan_sla_fns(&text)));
+                break;
+            }
+        }
+        let Some((mod_segs, fns)) = scanned else {
+            return Err(RsaError::lower(format!(
+                "package '{pkg}' has no module '{}': looked for '{}.sla' under {}",
+                segs.join("::"),
+                segs.join("/"),
+                root.display()
+            )));
+        };
+        krate.pkg_symbols.insert((pkg, mod_segs), fns);
+    }
+    Ok(())
+}
+
+/// Top-level `fn name(` declarations in an `.sla` file. Only the
+/// declaration line shape is matched (`fn` at line start, allowing
+/// leading whitespace); bodies are not parsed.
+fn scan_sla_fns(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(rest) = line.strip_prefix("fn ") else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && rest[name.len()..].trim_start().starts_with('(') {
+            names.push(name);
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_file(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    fn tmp_crate(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rust2asm_driver_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn loads_file_module_tree() {
+        let dir = tmp_crate("tree");
+        write_file(
+            &dir.join("main.rsa"),
+            "mod helper;\nmod inner { pub fn x() -> i32 { return 1; } }\nfn main() -> i32 { return helper::double(21); }\n",
+        );
+        write_file(
+            &dir.join("helper.rsa"),
+            "pub fn double(n: i32) -> i32 { return n * 2; }\n",
+        );
+        let krate = load_crate(&dir.join("main.rsa")).unwrap();
+        assert_eq!(krate.modules.len(), 3);
+        assert_eq!(krate.modules[0].path, Vec::<String>::new());
+        assert_eq!(krate.modules[1].path, vec!["helper".to_string()]);
+        assert_eq!(krate.modules[2].path, vec!["inner".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_missing_module_file() {
+        let dir = tmp_crate("missing");
+        write_file(&dir.join("main.rsa"), "mod nope;\nfn main() {}\n");
+        let e = load_crate(&dir.join("main.rsa")).unwrap_err();
+        assert!(e.to_string().contains("module 'nope' not found"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_package_roots_from_cargo_toml() {
+        let dir = tmp_crate("pkg");
+        write_file(
+            &dir.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\ngreet = { path = \"../greet\" }\n",
+        );
+        write_file(&dir.join("greet/sa.mod"), "package \"greet\"\n");
+        write_file(
+            &dir.join("greet/hello.sla"),
+            "fn greet_answer() -> i32 {\n    return 42;\n}\n",
+        );
+        write_file(
+            &dir.join("app/src/main.rsa"),
+            "use greet::hello::greet_answer;\nfn main() -> i32 { return greet_answer(); }\n",
+        );
+        let krate = load_crate(&dir.join("app/src/main.rsa")).unwrap();
+        assert_eq!(krate.packages.len(), 1);
+        assert_eq!(krate.packages[0].name, "greet");
+        assert_eq!(
+            krate
+                .pkg_symbols
+                .get(&("greet".to_string(), vec!["hello".to_string()]))
+                .unwrap(),
+            &vec!["greet_answer".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_registry_dependency() {
+        let dir = tmp_crate("reg");
+        write_file(
+            &dir.join("Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\nserde = \"1.0\"\n",
+        );
+        write_file(&dir.join("main.rsa"), "fn main() {}\n");
+        let e = load_crate(&dir.join("main.rsa")).unwrap_err();
+        assert!(e.to_string().contains("registry version"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_package_without_sa_mod() {
+        let dir = tmp_crate("nosamod");
+        write_file(
+            &dir.join("Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\nnope = { path = \"./nope\" }\n",
+        );
+        write_file(&dir.join("main.rsa"), "fn main() {}\n");
+        std::fs::create_dir_all(dir.join("nope")).unwrap();
+        let e = load_crate(&dir.join("main.rsa")).unwrap_err();
+        assert!(e.to_string().contains("no readable sa.mod"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

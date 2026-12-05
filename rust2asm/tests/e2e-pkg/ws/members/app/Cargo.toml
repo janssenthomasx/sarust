@@ -1,0 +1,5 @@
+[package]
+name = "m2pkg_app"
+
+[dependencies]
+greet = { path = "../greet" }

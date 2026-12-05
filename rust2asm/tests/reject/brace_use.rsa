@@ -1,0 +1,3 @@
+// expect: brace-group imports
+use helper::{a, b};
+fn main() {}

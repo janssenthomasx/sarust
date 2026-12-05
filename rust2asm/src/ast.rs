@@ -5,6 +5,22 @@
 //! M2 first slice: struct named fields, enum unit/tuple variants,
 //! struct literals, `match` with enum-pattern arms (parsed for real;
 //! guards and literal patterns are loud rejections, later M2 work).
+//! M2 second step: `?` operator, multi-file module trees (`mod` /
+//! `use` / `pub` / `pub(crate)`, muse 32581) and the package-name
+//! import root (muse 32603).
+
+/// Item visibility (muse 32581: `pub` / `pub(crate)` are native Rust
+/// forms). Default is private. `pub(crate)` and `pub` are both
+/// visible inside the crate; only `pub` is meant to cross a package
+/// boundary (the SLA side has no visibility, so that half is
+/// documented in driver.rs, not enforced here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Vis {
+    #[default]
+    Private,
+    PubCrate,
+    Pub,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
@@ -16,28 +32,43 @@ pub enum Item {
     Fn(FnItem),
     Use {
         path: String,
+        /// `use a::b as c;` — None means the alias is the last segment.
+        alias: Option<String>,
+        vis: Vis,
+    },
+    /// `mod foo;` (file module, `inline` is None; the driver loads
+    /// `foo.rsa` / `foo/mod.rsa`) or `mod foo { ... }` (inline).
+    Mod {
+        name: String,
+        vis: Vis,
+        inline: Option<Vec<Item>>,
     },
     Struct {
         name: String,
         /// (field name, type string). Empty for tuple/unit structs, whose
         /// bodies the parser still skips; lowering rejects those loudly.
         fields: Vec<(String, String)>,
+        vis: Vis,
     },
     Enum {
         name: String,
         variants: Vec<EnumVariant>,
+        vis: Vis,
     },
     Static {
         name: String,
         mutable: bool,
+        vis: Vis,
     },
     Const {
         name: String,
+        vis: Vis,
     },
     /// Inherent `impl Type { ... }` (body skipped in M0). Trait impls
     /// (`impl X for Y`) are rejected by the parser, not represented here.
     Impl {
         ty: String,
+        vis: Vis,
     },
 }
 
@@ -51,6 +82,7 @@ pub struct EnumVariant {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnItem {
     pub name: String,
+    pub vis: Vis,
     pub generics: Vec<GenericParam>,
     pub params: Vec<(String, String)>,
     pub ret: Option<String>,
@@ -163,6 +195,10 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    /// `expr?` — M2 second step. Lowering expands it to a match with
+    /// an early `return Err(e)` (PLAN.md §2); only same-error-type
+    /// passthrough, cross-type conversion is loudly rejected.
+    Try(Box<Expr>),
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
 }
