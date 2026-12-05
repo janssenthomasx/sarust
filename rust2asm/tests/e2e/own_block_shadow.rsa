@@ -1,0 +1,11 @@
+// P05b positive (supplement, muse 34076): shadowing inside a nested if-block.
+// Previous round's probe had a syntax error (missing ';' after the if-block).
+fn main() -> i32 {
+    let x: i32 = 1;
+    if true {
+        let x: i32 = 2;
+        println!("inner={}", x);
+    };
+    println!("outer={}", x);
+    return 0;
+}
