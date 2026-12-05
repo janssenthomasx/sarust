@@ -1,0 +1,13 @@
+struct Point { x: i32, y: i32 }
+
+fn bump(p: Point) -> Point {
+    return Point { x: p.x + 1, y: p.y };
+}
+
+fn main() -> i32 {
+    let p = Point { x: 7, y: 2 };
+    println!("a={} b={}", p.x, p.y);
+    let q = bump(p);
+    println!("a={} b={}", q.x, q.y);
+    return 0;
+}

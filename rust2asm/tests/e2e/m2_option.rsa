@@ -1,0 +1,30 @@
+fn pick(flag: i32) -> Option<i32> {
+    if flag == 0 {
+        return None;
+    } else {
+        return Some(flag * 2);
+    }
+}
+
+fn describe(m: Option<i32>) -> i32 {
+    return match m {
+        Some(v) => v,
+        None => 0,
+    };
+}
+
+fn main() -> i32 {
+    let a = describe(pick(21));
+    println!("a={}", a);
+    let b = describe(pick(0));
+    println!("b={}", b);
+    match pick(5) {
+        Some(v) => {
+            println!("got {}", v);
+        },
+        None => {
+            println!("got none");
+        },
+    }
+    return 0;
+}

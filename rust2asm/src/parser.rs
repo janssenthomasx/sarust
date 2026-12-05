@@ -6,10 +6,12 @@
 //! `impl`), fn bodies (`let`/`return`/expression statements), expressions
 //! (literals, paths, calls, method calls, field/index, `&`/`&mut`/`*`,
 //! binary ops with precedence, `as` casts, blocks, `if`/`loop`/`while`/
-//! `for`/`match`, builtin `print!` forms). `match` arms and struct/enum
-//! bodies are skipped raw in M0 and parsed for real in M2.
+//! `for`/`match`, builtin `print!` forms, struct literals). M2 first
+//! slice: struct named fields, enum unit/tuple variants, `match` arms
+//! (enum patterns + `_`; guards and literal patterns are loud
+//! rejections). Tuple/unit structs and `impl` bodies are still skipped.
 
-use crate::ast::{Expr, File, FnItem, GenericParam, Item, Stmt};
+use crate::ast::{EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Pattern, Stmt};
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
 
@@ -255,23 +257,92 @@ impl Parser {
                 "struct" => {
                     self.next();
                     let (name, _, _) = self.expect_ident()?;
+                    let mut fields = Vec::new();
                     if self.at_punct("{") {
-                        self.skip_balanced("{", "}")?;
+                        // Named fields in the M2 first slice; an empty
+                        // `{}` keeps fields empty (lowering rejects it).
+                        self.next();
+                        loop {
+                            if self.eat_punct("}") {
+                                break;
+                            }
+                            let (fname, _, _) = self.expect_ident()?;
+                            self.expect_punct(":")?;
+                            let fty = self.parse_type()?;
+                            fields.push((fname, fty));
+                            if self.eat_punct(",") {
+                                continue;
+                            }
+                            self.expect_punct("}")?;
+                            break;
+                        }
                     } else if self.at_punct("(") {
+                        // Tuple struct: skipped, fields stay empty;
+                        // lowering rejects it loudly.
                         self.skip_balanced("(", ")")?;
                         self.expect_punct(";")?;
                     } else {
                         self.expect_punct(";")?;
                     }
-                    Ok(Some(Item::Struct { name }))
+                    Ok(Some(Item::Struct { name, fields }))
                 }
                 "enum" => {
                     self.next();
                     let (name, _, _) = self.expect_ident()?;
-                    if self.at_punct("{") {
-                        self.skip_balanced("{", "}")?;
+                    if name == "Option" || name == "Result" {
+                        return Err(self.err(
+                            &t,
+                            format!(
+                                "enum '{name}' is builtin in rust2asm v1 (Option/Result come from the prelude); do not redeclare it"
+                            ),
+                        ));
                     }
-                    Ok(Some(Item::Enum { name }))
+                    let mut variants = Vec::new();
+                    if self.at_punct("{") {
+                        self.next();
+                        loop {
+                            if self.eat_punct("}") {
+                                break;
+                            }
+                            let (vname, _, _) = self.expect_ident()?;
+                            let mut payload = Vec::new();
+                            if self.at_punct("(") {
+                                self.next();
+                                while !self.at_punct(")") {
+                                    payload.push(self.parse_type()?);
+                                    if !self.eat_punct(",") {
+                                        break;
+                                    }
+                                }
+                                self.expect_punct(")")?;
+                            } else if self.at_punct("{") {
+                                return Err(self.err(
+                                    &t,
+                                    format!(
+                                        "struct variant '{vname}' is rejected in the M2 first slice: only unit and tuple variants are supported"
+                                    ),
+                                ));
+                            }
+                            variants.push(EnumVariant {
+                                name: vname,
+                                payload,
+                            });
+                            if self.eat_punct(",") {
+                                continue;
+                            }
+                            self.expect_punct("}")?;
+                            break;
+                        }
+                    }
+                    if variants.is_empty() {
+                        return Err(self.err(
+                            &t,
+                            format!(
+                                "enum '{name}' needs at least one variant in the M2 first slice"
+                            ),
+                        ));
+                    }
+                    Ok(Some(Item::Enum { name, variants }))
                 }
                 "const" => {
                     self.next();
@@ -466,6 +537,7 @@ impl Parser {
                             || p == ";"
                             || p == "="
                             || p == "{"
+                            || p == "}"
                             || p == "=>") =>
                 {
                     break
@@ -604,7 +676,8 @@ impl Parser {
             | Expr::If { .. }
             | Expr::Loop(_)
             | Expr::While { .. }
-            | Expr::For { .. } => Ok(Stmt::Expr(e)),
+            | Expr::For { .. }
+            | Expr::Match { .. } => Ok(Stmt::Expr(e)),
             _ => Err(self.err(
                 &self.peek().clone(),
                 "expected ';' after expression statement".to_string(),
@@ -673,6 +746,20 @@ impl Parser {
     fn parse_postfix(&mut self) -> RsaResult<Expr> {
         let mut e = self.parse_primary()?;
         loop {
+            // Struct literal `Point { x: 1, y: 2 }` directly after a
+            // type path. Disambiguated by lookahead: `{` + Ident +
+            // (`:` | `,` | `}`), or an empty `{}`. The one shape this
+            // misreads is a block whose first statement is a bare single
+            // identifier with no `;` (`if p { x }`) — a tail-expression
+            // block, invalid in this subset outside `match` arms, so it
+            // errors either way.
+            if let Expr::Path(name) = &e {
+                if self.at_punct("{") && self.looks_like_struct_lit() {
+                    let name = name.clone();
+                    e = self.parse_struct_lit(name)?;
+                    continue;
+                }
+            }
             if self.at_punct(".") {
                 self.next();
                 let (name, _, _) = self.expect_ident()?;
@@ -739,6 +826,49 @@ impl Parser {
             e = Expr::Cast(Box::new(e), ty);
         }
         Ok(e)
+    }
+
+    /// Lookahead for a struct literal after a path: `{` then Ident +
+    /// (`:` | `,` | `}`), or an empty `{}`.
+    fn looks_like_struct_lit(&self) -> bool {
+        let t1 = self.toks.get(self.pos + 1);
+        let t2 = self.toks.get(self.pos + 2);
+        match (t1, t2) {
+            (
+                Some(Token {
+                    tok: Tok::Ident(_),
+                    ..
+                }),
+                Some(Token {
+                    tok: Tok::Punct(p),
+                    ..
+                }),
+            ) if p == ":" || p == "," || p == "}" => true,
+            _ => matches!(t1, Some(Token { tok: Tok::Punct(p), .. }) if p == "}"),
+        }
+    }
+
+    fn parse_struct_lit(&mut self, name: String) -> RsaResult<Expr> {
+        self.expect_punct("{")?;
+        let mut fields = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            let (fname, _, _) = self.expect_ident()?;
+            let value = if self.eat_punct(":") {
+                self.parse_expr()?
+            } else {
+                Expr::Path(fname.clone())
+            };
+            fields.push((fname, value));
+            if self.eat_punct(",") {
+                continue;
+            }
+            self.expect_punct("}")?;
+            break;
+        }
+        Ok(Expr::StructLit { name, fields })
     }
 
     fn parse_primary(&mut self) -> RsaResult<Expr> {
@@ -934,13 +1064,161 @@ impl Parser {
     }
 
     fn parse_match(&mut self) -> RsaResult<Expr> {
+        let mtok = self.peek().clone();
         self.next(); // 'match'
         let scrut = self.parse_expr()?;
-        // M0: arms are skipped raw; M2 parses them.
-        self.skip_balanced("{", "}")?;
+        self.expect_punct("{")?;
+        let mut arms = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            let t = self.peek().clone();
+            if let Tok::Eof = t.tok {
+                return Err(self.err(&t, "unexpected end of file: unclosed match".to_string()));
+            }
+            if self.at_punct(",") {
+                // Trailing comma after the last arm.
+                self.next();
+                continue;
+            }
+            let pattern = self.parse_pattern()?;
+            if self.eat_ident("if") {
+                return Err(self.err(
+                    &t,
+                    "match guards are rejected in the M2 first slice: use an if inside the arm body",
+                ));
+            }
+            self.expect_punct("=>")?;
+            let is_block_arm = self.at_punct("{");
+            let (stmts, tail) = if is_block_arm {
+                self.parse_block_tail()?
+            } else {
+                (Vec::new(), Some(self.parse_expr()?))
+            };
+            arms.push(MatchArm {
+                pattern,
+                stmts,
+                tail,
+            });
+            if self.eat_punct(",") {
+                continue;
+            }
+            // A comma is required after a single-expression arm; after
+            // a `{ ... }` arm it is optional (same rule as Rust).
+            if is_block_arm && self.at_punct("}") {
+                continue;
+            }
+            return Err(self.err(
+                &self.peek().clone(),
+                "expected ',' after match arm".to_string(),
+            ));
+        }
+        if arms.is_empty() {
+            return Err(self.err(&mtok, "match needs at least one arm".to_string()));
+        }
         Ok(Expr::Match {
             scrutinee: Box::new(scrut),
+            arms,
         })
+    }
+
+    /// M2 first slice patterns: `_`, or a variant `None`, `Some(v)`,
+    /// `Shape::Circle(r)` (bindings are idents or `_`). Guards and
+    /// literal patterns are loud rejections.
+    fn parse_pattern(&mut self) -> RsaResult<Pattern> {
+        let t = self.peek().clone();
+        match &t.tok {
+            Tok::Ident(s) if s == "_" => {
+                self.next();
+                Ok(Pattern::Wildcard)
+            }
+            Tok::Ident(_) => {
+                let mut path = String::new();
+                loop {
+                    let (seg, _, _) = self.expect_ident()?;
+                    path.push_str(&seg);
+                    if self.eat_punct("::") {
+                        path.push_str("::");
+                        continue;
+                    }
+                    break;
+                }
+                let mut bindings = Vec::new();
+                if self.at_punct("(") {
+                    self.next();
+                    while !self.at_punct(")") {
+                        let (b, _, _) = self.expect_ident()?;
+                        bindings.push(b);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                }
+                Ok(Pattern::Variant { path, bindings })
+            }
+            _ => Err(self.err(
+                &t,
+                format!(
+                    "pattern {} is rejected in the M2 first slice: only enum-variant patterns and '_' are supported",
+                    t.describe()
+                ),
+            )),
+        }
+    }
+
+    /// Parse `{ stmts; tail-expr? }`: like parse_block, but a final
+    /// expression with no `;` before `}` is the block's tail value.
+    /// Used for `match` arm bodies only; plain blocks keep M0 rules.
+    fn parse_block_tail(&mut self) -> RsaResult<(Vec<Stmt>, Option<Expr>)> {
+        self.expect_punct("{")?;
+        let mut stmts = Vec::new();
+        loop {
+            if self.eat_punct("}") {
+                break;
+            }
+            let t = self.peek().clone();
+            if let Tok::Eof = t.tok {
+                return Err(self.err(&t, "unexpected end of file: unclosed block".to_string()));
+            }
+            if self.at_punct(";") {
+                self.next();
+                continue;
+            }
+            // `let` / `return` can never be a tail value.
+            if self.at_ident("let") || self.at_ident("return") {
+                stmts.push(self.parse_stmt()?);
+                continue;
+            }
+            let e = self.parse_expr()?;
+            if self.eat_punct(";") {
+                stmts.push(Stmt::Expr(e));
+                continue;
+            }
+            if self.at_punct("}") {
+                // Tail expression: the block's value.
+                self.next();
+                return Ok((stmts, Some(e)));
+            }
+            match &e {
+                Expr::Block(_)
+                | Expr::If { .. }
+                | Expr::Loop(_)
+                | Expr::While { .. }
+                | Expr::For { .. }
+                | Expr::Match { .. } => {
+                    stmts.push(Stmt::Expr(e));
+                }
+                _ => {
+                    return Err(self.err(
+                        &self.peek().clone(),
+                        "expected ';' after expression statement".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok((stmts, None))
     }
 }
 
@@ -997,5 +1275,54 @@ mod tests {
     fn accepts_rsa_std_use() {
         let f = parse_source("use rsa_std::io::println; fn main() {}").unwrap();
         assert_eq!(f.items.len(), 2);
+    }
+
+    #[test]
+    fn parses_struct_with_named_fields() {
+        let f = parse_source("struct Point { x: i32, y: i32 } fn main() {}").unwrap();
+        match &f.items[0] {
+            Item::Struct { name, fields } => {
+                assert_eq!(name, "Point");
+                assert_eq!(fields.len(), 2);
+                assert_eq!(fields[0], ("x".to_string(), "i32".to_string()));
+                assert_eq!(fields[1], ("y".to_string(), "i32".to_string()));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_enum_variants() {
+        let f =
+            parse_source("enum Shape { Circle(i32), Square(i32), Dot } fn main() {}").unwrap();
+        match &f.items[0] {
+            Item::Enum { name, variants } => {
+                assert_eq!(name, "Shape");
+                assert_eq!(variants.len(), 3);
+                assert_eq!(variants[0].payload, vec!["i32".to_string()]);
+                assert!(variants[2].payload.is_empty());
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_struct_literal_and_match() {
+        let src = "struct Point { x: i32, y: i32 }\nfn main() { let p = Point { x: 7, y: 2 }; let q = match p { Point => 1, _ => 0, }; return; }";
+        let f = parse_source(src).unwrap();
+        assert_eq!(f.items.len(), 2);
+    }
+
+    #[test]
+    fn rejects_match_guard() {
+        let e = parse_source("fn main() { let q = match m { Some(v) if v > 0 => v, _ => 0, }; }")
+            .unwrap_err();
+        assert!(e.to_string().contains("match guards"), "{e}");
+    }
+
+    #[test]
+    fn rejects_option_redeclaration() {
+        let e = parse_source("enum Option { Some(i32), None } fn main() {}").unwrap_err();
+        assert!(e.to_string().contains("builtin"), "{e}");
     }
 }

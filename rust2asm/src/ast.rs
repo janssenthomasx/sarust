@@ -1,8 +1,10 @@
 //! Minimal AST for the .rsa subset.
 //!
 //! M0: items, fn bodies, expressions. Types are kept as strings for now;
-//! M2 replaces them with a real type AST. `match` arms are skipped raw in
-//! M0 and parsed for real in M2.
+//! M2 replaces them with a real type AST.
+//! M2 first slice: struct named fields, enum unit/tuple variants,
+//! struct literals, `match` with enum-pattern arms (parsed for real;
+//! guards and literal patterns are loud rejections, later M2 work).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
@@ -17,9 +19,13 @@ pub enum Item {
     },
     Struct {
         name: String,
+        /// (field name, type string). Empty for tuple/unit structs, whose
+        /// bodies the parser still skips; lowering rejects those loudly.
+        fields: Vec<(String, String)>,
     },
     Enum {
         name: String,
+        variants: Vec<EnumVariant>,
     },
     Static {
         name: String,
@@ -33,6 +39,13 @@ pub enum Item {
     Impl {
         ty: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariant {
+    pub name: String,
+    /// Payload type strings; empty means a unit variant.
+    pub payload: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +73,29 @@ pub enum Stmt {
     },
     Return(Option<Expr>),
     Expr(Expr),
+}
+
+/// A `match` arm pattern in the M2 first slice: an enum variant
+/// (bare `Some(v)` / `None`, or qualified `Shape::Circle(r)`) or `_`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard,
+    Variant {
+        /// `Some`, `None`, `Shape::Circle`, ...
+        path: String,
+        /// Bindings, each a name or `_`. Empty means no payload.
+        bindings: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    /// Statements of a `{ ... }` arm body (empty for a single-expr arm).
+    pub stmts: Vec<Stmt>,
+    /// Optional tail expression of a `{ ... }` arm body, or the whole
+    /// single-expression arm body (`Some(v) => v,`).
+    pub tail: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,9 +146,16 @@ pub enum Expr {
         iter: Box<Expr>,
         body: Vec<Stmt>,
     },
-    /// match scrutinee; arms are skipped raw in M0, parsed for real in M2.
     Match {
         scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    /// Struct literal: `Point { x: 1, y: 2 }` (shorthand `Point { x }`
+    /// means `x: x`). Field names are checked against the declaration
+    /// at lowering time.
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
     },
     /// print!/println!/eprintln!/format! — builtin syntax forms per muse
     /// 32350(a), lowered by hand to rsa_std calls. Not macro support.
