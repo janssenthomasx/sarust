@@ -1,0 +1,10 @@
+// rust2asm M3 first slice: Vec<i64> elements.
+fn main() -> i32 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(10000000000);
+    v.push(0 - 5);
+    println!("v0={}", v[0]);
+    println!("v1={}", v[1]);
+    println!("len={}", v.len());
+    return 0;
+}

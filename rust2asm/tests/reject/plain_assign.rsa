@@ -1,0 +1,7 @@
+// expect: assignment statements are rejected
+fn main() -> i32 {
+    let x = 1;
+    x = 2;
+    println!("{}", x);
+    return 0;
+}

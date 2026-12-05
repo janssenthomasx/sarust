@@ -1,0 +1,7 @@
+// expect: inclusive range '..=' is rejected
+fn main() -> i32 {
+    for i in 0..=3 {
+        println!("{}", i);
+    }
+    return 0;
+}

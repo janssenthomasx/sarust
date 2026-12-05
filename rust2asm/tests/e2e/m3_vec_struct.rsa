@@ -1,0 +1,18 @@
+// rust2asm M3 first slice: Vec of a struct (M2 struct + M3 Vec).
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() -> i32 {
+    let mut v: Vec<Point> = Vec::new();
+    v.push(Point { x: 1, y: 2 });
+    v.push(Point { x: 3, y: 4 });
+    println!("len={}", v.len());
+    println!("ax={}", v[0].x);
+    println!("by={}", v[1].y);
+    let p = v.remove(0);
+    println!("px={}", p.x);
+    println!("len2={}", v.len());
+    return 0;
+}

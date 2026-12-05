@@ -13,6 +13,9 @@
 //! M2 second step: `?` postfix operator; `mod` file/inline modules,
 //! `use` with `as` / `pub use` / `crate::` / `self::` / `super::`
 //! (muse 32581); visibility `pub` / `pub(crate)` recorded on items.
+//! M3 first slice: `a..b` ranges (lowest precedence, like Rust;
+//! `..=` loudly rejected), `for x in v` / `for i in a..b` parsing,
+//! index assignment named as an M4-landing rejection.
 
 use crate::ast::{
     EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Pattern, Stmt, Vis,
@@ -36,6 +39,9 @@ pub struct Parser {
 }
 
 const BIN_PREC: &[(&str, u8)] = &[
+    // `..` (M3): lowest precedence, like Rust — `a + 1..b` is
+    // `(a + 1)..b` and `0..len(v) + 1` is `0..(len(v) + 1)`.
+    ("..", 0),
     ("||", 1),
     ("&&", 2),
     ("==", 3),
@@ -777,6 +783,23 @@ impl Parser {
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
+        // Assignment statements land in M4 (PLAN.md §3); name the
+        // shape instead of reporting a stray `=`.
+        if self.at_punct("=") {
+            let t = self.peek().clone();
+            return Err(self.err(
+                &t,
+                match &e {
+                    Expr::Index { .. } => {
+                        "index assignment 'v[i] = ...' is rejected in the M3 slice: assignment statements land in M4 (index read 'v[i]' only)"
+                    }
+                    _ => {
+                        "assignment statements are rejected in the M3 slice: assignment lands in M4"
+                    }
+                }
+                .to_string(),
+            ));
+        }
         match &e {
             Expr::Block(_)
             | Expr::If { .. }
@@ -798,6 +821,16 @@ impl Parser {
     fn parse_binary(&mut self, min_prec: u8) -> RsaResult<Expr> {
         let mut lhs = self.parse_unary()?;
         loop {
+            // Inclusive range is not in the M3 slice (SLA has no
+            // `..=` surface); reject it by name instead of letting
+            // it fall out as a stray `=` error.
+            if self.at_punct("..=") {
+                let t = self.peek().clone();
+                return Err(self.err(
+                    &t,
+                    "inclusive range '..=' is rejected in the M3 slice: use half-open 'a..b'",
+                ));
+            }
             let (op, prec) = match &self.peek().tok {
                 Tok::Punct(p) => match BIN_PREC.iter().find(|(o, _)| o == p) {
                     Some((o, pr)) => (o.to_string(), *pr),
@@ -810,7 +843,11 @@ impl Parser {
             }
             self.next();
             let rhs = self.parse_binary(prec + 1)?;
-            lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
+            lhs = if op == ".." {
+                Expr::Range(Box::new(lhs), Box::new(rhs))
+            } else {
+                Expr::Binary(op, Box::new(lhs), Box::new(rhs))
+            };
         }
         Ok(lhs)
     }

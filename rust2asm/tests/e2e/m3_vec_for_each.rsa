@@ -1,0 +1,11 @@
+// rust2asm M3 first slice: for x in v (desugared to an index loop).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    for x in v {
+        println!("x={}", x);
+    }
+    return 0;
+}

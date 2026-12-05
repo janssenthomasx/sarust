@@ -1,0 +1,7 @@
+// expect: index assignment 'v[i] = ...' is rejected
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    v[0] = 9;
+    return 0;
+}

@@ -1,0 +1,21 @@
+// rust2asm M3 first slice: Vec::new / push / len / index read.
+fn sum_from(v: Vec<i32>, i: i32) -> i32 {
+    if i >= v.len() as i32 {
+        return 0;
+    } else {
+        let x = v[i];
+        return x + sum_from(v, i + 1);
+    }
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    println!("len={}", v.len());
+    println!("v0={}", v[0]);
+    println!("v2={}", v[2]);
+    println!("sum={}", sum_from(v, 0));
+    return 0;
+}

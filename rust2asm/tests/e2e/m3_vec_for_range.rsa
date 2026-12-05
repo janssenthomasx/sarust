@@ -1,0 +1,11 @@
+// rust2asm M3 first slice: for i in a..b (range passthrough).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    for i in 0..v.len() {
+        println!("{}", v[i]);
+    }
+    return 0;
+}

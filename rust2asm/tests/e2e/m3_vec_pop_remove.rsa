@@ -1,0 +1,37 @@
+// rust2asm M3 first slice: pop (Option) + remove.
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    match v.pop() {
+        Some(x) => {
+            println!("pop={}", x);
+        },
+        None => {
+            println!("pop=none");
+        },
+    }
+    let r = v.remove(0);
+    println!("r={}", r);
+    println!("len={}", v.len());
+    println!("v0={}", v[0]);
+    match v.pop() {
+        Some(x) => {
+            println!("pop2={}", x);
+        },
+        None => {
+            println!("pop2=none");
+        },
+    }
+    match v.pop() {
+        Some(x) => {
+            println!("pop3={}", x);
+        },
+        None => {
+            println!("pop3=none");
+        },
+    }
+    println!("len2={}", v.len());
+    return 0;
+}

@@ -8,6 +8,9 @@
 //! M2 second step: `?` operator, multi-file module trees (`mod` /
 //! `use` / `pub` / `pub(crate)`, muse 32581) and the package-name
 //! import root (muse 32603).
+//! M3 first slice: `Vec<T>`, `Vec::new()`, whitelisted Vec methods
+//! (push/pop/remove/len), read-only `v[i]`, `a..b` ranges as `for`
+//! iterables, `for x in v` (desugared to an index loop).
 
 /// Item visibility (muse 32581: `pub` / `pub(crate)` are native Rust
 /// forms). Default is private. `pub(crate)` and `pub` are both
@@ -161,6 +164,10 @@ pub enum Expr {
     Deref(Box<Expr>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
+    /// `a..b` half-open range (M3 first slice): only lowers as a
+    /// `for`-loop iterable (`for i in 0..n`); any other position is a
+    /// loud rejection. Inclusive `..=` is rejected at parse time.
+    Range(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, String),
     Block(Vec<Stmt>),
     If {
