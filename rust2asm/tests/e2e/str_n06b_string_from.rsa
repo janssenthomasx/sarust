@@ -1,0 +1,7 @@
+// N06b negative: String::from("hi") construction. Expect .rsa: LOWER-REJECTED
+// (String::from unresolved -- no such item in scope).
+fn main() -> i32 {
+    let s = String::from("hi");
+    println!("{}", s);
+    return 0;
+}

@@ -1,0 +1,9 @@
+// S08 positive (SLA side): chars() traversal. Expect .rsa: LOWER-REJECTED
+// (chars not on the M3 Vec whitelist).
+fn main() -> i32 {
+    let s = format!("héllo");
+    for c in s.chars() {
+        println!("{}", c);
+    }
+    return 0;
+}

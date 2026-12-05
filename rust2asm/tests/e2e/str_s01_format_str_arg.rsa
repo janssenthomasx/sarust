@@ -1,0 +1,7 @@
+// S01 positive: format! with a &str literal arg + int arg (32391 range:
+// literal + {} on &str/String and integer scalars). Expect: run, "ab 5".
+fn main() -> i32 {
+    let m = format!("{} {}", "ab", 5);
+    println!("{}", m);
+    return 0;
+}

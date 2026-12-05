@@ -1,0 +1,7 @@
+// S04 positive (SLA side): int to_string. Expect .rsa: LOWER-REJECTED
+// (to_string not on the M3 Vec whitelist).
+fn main() -> i32 {
+    let s = 42.to_string();
+    println!("{}", s);
+    return 0;
+}

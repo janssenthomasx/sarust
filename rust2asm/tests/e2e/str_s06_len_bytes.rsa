@@ -1,0 +1,7 @@
+// S06 positive (SLA side): String len is BYTE length ("héllo" -> 6).
+// Expect .rsa: .len() lowers verbatim; SLA build/run outcome measured.
+fn main() -> i32 {
+    let s = format!("héllo");
+    println!("{}", s.len());
+    return 0;
+}

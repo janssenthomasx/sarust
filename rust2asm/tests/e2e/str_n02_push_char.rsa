@@ -1,0 +1,8 @@
+// N02 negative: push of a single char. `push` IS on the M3 Vec whitelist
+// (name-based), so the frontend lowers it; SLA outcome measured.
+fn main() -> i32 {
+    let mut s = format!("hi");
+    s.push('!');
+    println!("{}", s);
+    return 0;
+}

@@ -1,0 +1,8 @@
+// N04b negative: split has no SLA Str-level export (and returns an iterator).
+// Expect .rsa: LOWER-REJECTED (not on the M3 Vec whitelist).
+fn main() -> i32 {
+    let s = format!("a,b");
+    let parts = s.split(",");
+    println!("{}", parts);
+    return 0;
+}

@@ -1,0 +1,11 @@
+// S07 positive: &str literal == comparison. Expect: run, "eq".
+fn main() -> i32 {
+    let a = "abc";
+    let b = "abc";
+    if a == b {
+        println!("eq");
+    } else {
+        println!("ne");
+    }
+    return 0;
+}

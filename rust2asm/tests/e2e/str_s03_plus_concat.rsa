@@ -1,0 +1,9 @@
+// S03 positive (SLA side): String + String. Expect .rsa: lowers verbatim
+// (a + b); SLA build/run outcome measured.
+fn main() -> i32 {
+    let a = format!("foo");
+    let b = format!("bar");
+    let c = a + b;
+    println!("{}", c);
+    return 0;
+}

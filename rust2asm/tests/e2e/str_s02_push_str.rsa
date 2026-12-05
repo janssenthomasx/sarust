@@ -1,0 +1,8 @@
+// S02 positive (SLA side): push_str on a String. Expect .rsa: LOWER-REJECTED
+// (push_str not on the M3 Vec whitelist).
+fn main() -> i32 {
+    let mut s = format!("hi");
+    s.push_str("!");
+    println!("{}", s);
+    return 0;
+}

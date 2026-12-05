@@ -1,0 +1,9 @@
+// N05 negative: use-after-move of a String must be caught.
+// Expect: measured at both layers (SLA struct let-binding move/copy?).
+fn main() -> i32 {
+    let s = format!("hi");
+    let t = s;
+    println!("{}", s);
+    println!("{}", t);
+    return 0;
+}

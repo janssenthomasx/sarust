@@ -1,0 +1,7 @@
+// N01 negative: String indexing s[i] is a compile error in Rust.
+// Expect .rsa: Index lowers verbatim; SLA build/run outcome measured.
+fn main() -> i32 {
+    let s = format!("hello");
+    println!("{}", s[0]);
+    return 0;
+}

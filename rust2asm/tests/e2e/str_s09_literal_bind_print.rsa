@@ -1,0 +1,8 @@
+// S09 positive: string literal bound to a let, printed; literal printed directly.
+// Expect: run, "hi" then "yo".
+fn main() -> i32 {
+    let s = "hi";
+    println!("{}", s);
+    println!("{}", "yo");
+    return 0;
+}
