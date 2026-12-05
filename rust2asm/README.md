@@ -13,7 +13,7 @@
 
 ## 里程碑
 
-M0 骨架（已完成）→ M1 第一端到端切片（已完成，双通道一致性 7/7，bundle /media/vdb/rust2asm-work/preview/ 与 m1-dual/）→ M2 类型面（首切片已完成：struct 具名字段 + enum/Option/Result + match，bundle /media/vdb/rust2asm-work/m2-struct-enum/；`?` 与多文件模块树已落地（bundle /media/vdb/rust2asm-work/m2-step-two/）（M2 差分批已做，muse 33735：corpus f_match 部分/f_struct 改写/f_parse 问号骨架/f_cast 整数核 4 项全绿，bundle /media/vdb/rust2asm-work/m2-diff-batch/；as 转换吞运算符缺陷 D1 已登记）→ M3 容器面 → M4 控制流/借用面 → M5 与自家参照系同语料对照 → M6 接 Kit 缓存契约。
+M0 骨架（已完成）→ M1 第一端到端切片（已完成，双通道一致性 7/7，bundle /media/vdb/rust2asm-work/preview/ 与 m1-dual/）→ M2 类型面（首切片已完成：struct 具名字段 + enum/Option/Result + match，bundle /media/vdb/rust2asm-work/m2-struct-enum/；`?` 与多文件模块树已落地（bundle /media/vdb/rust2asm-work/m2-step-two/）（M2 差分批已做，muse 33735：corpus f_match 部分/f_struct 改写/f_parse 问号骨架/f_cast 整数核 4 项全绿，bundle /media/vdb/rust2asm-work/m2-diff-batch/；as 转换吞运算符缺陷 D1 已修复（muse 33770，bundle /media/vdb/rust2asm-work/d1-cast-fix/））→ M3 容器面 → M4 控制流/借用面 → M5 与自家参照系同语料对照 → M6 接 Kit 缓存契约。
 
 ## 纪律
 

@@ -1,0 +1,35 @@
+// rust2asm D1 fix (muse 33770): `as` cast type must stop at operators
+// that cannot form a type. Three shapes, each a former minim:
+//   x as i32 as i64   (chained cast)
+//   x as i64 + 1      (cast then binary op)
+//   b as u64 >> 1     (cast then shift)
+fn chain(x: i64) -> i64 {
+    return x as i32 as i64;
+}
+
+fn plus_one(x: i64) -> i64 {
+    return x as i64 + 1;
+}
+
+fn half(b: i64) -> i64 {
+    return b as u64 >> 1;
+}
+
+// corpus f_cast integer core, written as in the corpus (no parens around
+// the casts, no split lets): (a ^ b) & 0xff | (a << 2) | ((b as u64 >> 1) as i64)
+fn f_cast_int(x: i64, b: i64) -> i64 {
+    let a = x as i32 as i64;
+    return (a ^ b) & 0xff | (a << 2) | ((b as u64 >> 1) as i64);
+}
+
+fn main() -> i32 {
+    let a = chain(0 - 3);
+    println!("a={}", a);
+    let p = plus_one(41);
+    println!("p={}", p);
+    let h = half(5);
+    println!("h={}", h);
+    let c = f_cast_int(0 - 3, 2);
+    println!("c={}", c);
+    return 0;
+}

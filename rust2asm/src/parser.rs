@@ -599,6 +599,10 @@ impl Parser {
             let t = self.peek().clone();
             match &t.tok {
                 Tok::Eof => break,
+                // D1 (muse 33770): a type ends at any operator that cannot
+                // form part of a type (`x as i64 + 1`, `b as u64 >> 1`).
+                // `&`/`*` only continue a type in prefix position (`&T`,
+                // `*const T`, after `->`, `mut`/`const`, `(`, `,`, `<`, `[`).
                 Tok::Punct(p)
                     if depth == 0
                         && (p == ","
@@ -608,7 +612,35 @@ impl Parser {
                             || p == "="
                             || p == "{"
                             || p == "}"
-                            || p == "=>") =>
+                            || p == "=>"
+                            || p == "+"
+                            || p == "-"
+                            || p == "/"
+                            || p == "%"
+                            || p == "^"
+                            || p == "|"
+                            || p == "&&"
+                            || p == "||"
+                            || p == "=="
+                            || p == "!="
+                            || p == "<="
+                            || p == ">="
+                            || p == "<<"
+                            || p == ">>"
+                            || ((p == "&" || p == "*")
+                                && !matches!(
+                                    parts.last().map(|s| s.as_str()),
+                                    None
+                                        | Some("&")
+                                        | Some("*")
+                                        | Some("->")
+                                        | Some("mut")
+                                        | Some("const")
+                                        | Some("(")
+                                        | Some(",")
+                                        | Some("<")
+                                        | Some("[")
+                                ))) =>
                 {
                     break
                 }
@@ -643,6 +675,10 @@ impl Parser {
                         "'impl Trait' return types are rejected in rust2asm v1",
                     ));
                 }
+                // D1 (muse 33770): `as` can never be part of a type; a
+                // chained cast (`x as i32 as i64`) ends the type here so
+                // the next `as` is handled by the cast loop.
+                Tok::Ident(s) if s == "as" && depth == 0 => break,
                 Tok::Ident(s) => {
                     parts.push(s.clone());
                     self.next();
@@ -897,7 +933,9 @@ impl Parser {
             }
             break;
         }
-        if self.at_ident("as") {
+        // `as` chains left-associatively (`x as i32 as i64`); D1
+        // (muse 33770): parse_type stops at the next `as`, so loop here.
+        while self.at_ident("as") {
             self.next();
             let ty = self.parse_type()?;
             e = Expr::Cast(Box::new(e), ty);
@@ -1350,6 +1388,58 @@ mod tests {
                 other => panic!("unexpected stmt: {other:?}"),
             },
             other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_cast_ops_d1() {
+        // D1 (muse 33770): the cast type stops at `as` (chained cast),
+        // at `+` (cast then binary op) and at `>>` (cast then shift).
+        let f = parse_source(
+            "fn c(x: i64) -> i64 { return x as i32 as i64; } \
+             fn p(x: i64) -> i64 { return x as i64 + 1; } \
+             fn h(b: i64) -> i64 { return b as u64 >> 1; } fn main() {}",
+        )
+        .unwrap();
+        assert_eq!(f.items.len(), 4);
+        let body0 = |idx: usize| match &f.items[idx] {
+            Item::Fn(fun) => match &fun.body[0] {
+                Stmt::Return(Some(e)) => e,
+                other => panic!("unexpected stmt: {other:?}"),
+            },
+            other => panic!("unexpected item: {other:?}"),
+        };
+        // `x as i32 as i64` chains left-associatively.
+        match body0(0) {
+            Expr::Cast(inner, ty) => {
+                assert_eq!(ty.as_str(), "i64");
+                match inner.as_ref() {
+                    Expr::Cast(x, ty) => {
+                        assert_eq!(ty.as_str(), "i32");
+                        assert!(matches!(x.as_ref(), Expr::Path(_)));
+                    }
+                    other => panic!("unexpected inner cast: {other:?}"),
+                }
+            }
+            other => panic!("unexpected expr: {other:?}"),
+        }
+        // `x as i64 + 1` is (x as i64) + 1, not a cast to type `i64 + 1`.
+        match body0(1) {
+            Expr::Binary(op, l, r) => {
+                assert_eq!(op.as_str(), "+");
+                assert!(matches!(l.as_ref(), Expr::Cast(_, _)));
+                assert!(matches!(r.as_ref(), Expr::Int(_)));
+            }
+            other => panic!("unexpected expr: {other:?}"),
+        }
+        // `b as u64 >> 1` is (b as u64) >> 1.
+        match body0(2) {
+            Expr::Binary(op, l, r) => {
+                assert_eq!(op.as_str(), ">>");
+                assert!(matches!(l.as_ref(), Expr::Cast(_, _)));
+                assert!(matches!(r.as_ref(), Expr::Int(_)));
+            }
+            other => panic!("unexpected expr: {other:?}"),
         }
     }
 
