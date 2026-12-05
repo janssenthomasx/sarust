@@ -1,0 +1,6 @@
+// expect: attribute
+#[macro_use]
+mod inner {
+    pub fn get() -> i32 { return 1; }
+}
+fn main() { println!("g={}", inner::get()); return; }

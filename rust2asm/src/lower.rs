@@ -87,6 +87,12 @@ pub fn emit_sla(file: &File) -> RsaResult<String> {
 
 /// Lower a whole loaded crate to `.sla` source text.
 pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
+    // Annotation backstop (muse 35453): the parser already erased every
+    // attribute, so any residue here means a code path skipped the erase
+    // pass; refuse to lower rather than silently ignore it.
+    for m in &krate.modules {
+        crate::attr::assert_no_attrs_items(&m.items)?;
+    }
     let mut cx = Cx::build(krate)?;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &krate.modules {
@@ -425,7 +431,12 @@ impl Cx {
                             Vec::new(),
                         )?;
                     }
-                    Item::Struct { name, fields, vis } => {
+                    Item::Struct {
+                        name,
+                        fields,
+                        vis,
+                        ..
+                    } => {
                         cx.register_item(
                             &m.path,
                             name,
@@ -442,6 +453,7 @@ impl Cx {
                         name,
                         variants,
                         vis,
+                        ..
                     } => {
                         cx.register_item(
                             &m.path,
@@ -479,7 +491,12 @@ impl Cx {
         let mut pending: Vec<(Vec<String>, String, Option<String>, Vis)> = Vec::new();
         for m in &krate.modules {
             for item in &m.items {
-                if let Item::Use { path, alias, vis } = item {
+                if let Item::Use {
+                    path,
+                    alias,
+                    vis,
+                    ..
+                } = item {
                     pending.push((m.path.clone(), path.clone(), alias.clone(), *vis));
                 }
             }

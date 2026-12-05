@@ -1,0 +1,3 @@
+// expect: attribute
+#![no_implicit_prelude]
+fn main() { println!("m"); return; }

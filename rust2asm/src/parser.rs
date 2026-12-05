@@ -31,7 +31,12 @@ const BUILTIN_PRINTS: &[&str] = &["print", "println", "eprintln", "format"];
 pub fn parse_source(src: &str) -> RsaResult<File> {
     let toks = lex(src)?;
     let mut p = Parser::new(toks);
-    p.parse_file()
+    let mut file = p.parse_file()?;
+    // Annotation erasure (muse 35453): classify every collected
+    // attribute now; bookkeeping ones are dropped, load-bearing ones
+    // fail the parse loudly.
+    crate::attr::erase_annotations(&mut file)?;
+    Ok(file)
 }
 
 pub struct Parser {
@@ -202,6 +207,76 @@ impl Parser {
         Ok(File { items })
     }
 
+    /// Collect consecutive `#[...]` / `#![...]` attribute groups.
+    /// Item attributes ride in the AST to the erase pass (muse 35453);
+    /// field/variant/param/statement attributes are classified at their
+    /// call site instead, since they cannot affect scope or visibility.
+    fn parse_attrs(&mut self) -> RsaResult<Vec<crate::attr::Attr>> {
+        let mut attrs = Vec::new();
+        while self.at_punct("#") {
+            let hash = self.next();
+            let inner = self.eat_punct("!");
+            self.expect_punct("[")?;
+            let (first, _, _) = self.expect_ident()?;
+            let mut path = first;
+            while self.eat_punct("::") {
+                let (seg, _, _) = self.expect_ident()?;
+                path.push_str("::");
+                path.push_str(&seg);
+            }
+            let mut args = None;
+            let mut args_eq = false;
+            if self.eat_punct("(") {
+                args = Some(self.capture_balanced_parens()?);
+            } else if self.eat_punct("=") {
+                let t = self.next();
+                args = Some(crate::attr::render_token(&t.tok));
+                args_eq = true;
+            }
+            self.expect_punct("]")?;
+            attrs.push(crate::attr::Attr {
+                path,
+                args,
+                args_eq,
+                line: hash.line,
+                col: hash.col,
+                inner,
+            });
+        }
+        Ok(attrs)
+    }
+
+    /// Capture the inside of `(...)` after `(` was consumed; returns the
+    /// inner tokens rendered to text, space-joined.
+    fn capture_balanced_parens(&mut self) -> RsaResult<String> {
+        let mut depth = 1usize;
+        let mut parts: Vec<String> = Vec::new();
+        loop {
+            let t = self.next();
+            match &t.tok {
+                Tok::Eof => {
+                    return Err(self.err(
+                        &t,
+                        "unexpected end of file: unclosed '(' in attribute".to_string(),
+                    ));
+                }
+                Tok::Punct(p) if p == "(" => {
+                    depth += 1;
+                    parts.push(p.clone());
+                }
+                Tok::Punct(p) if p == ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    parts.push(p.clone());
+                }
+                _ => parts.push(crate::attr::render_token(&t.tok)),
+            }
+        }
+        Ok(parts.join(" "))
+    }
+
     /// Visibility prefix: none (private), `pub`, or `pub(crate)`.
     /// Any other `pub(...)` form is a loud rejection (out of v1 scope,
     /// registered for a later step, not silently treated as `pub`).
@@ -227,14 +302,12 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> RsaResult<Option<Item>> {
+        // Attributes come first (`#[attr] pub fn ...`); they ride in the
+        // AST to the erase pass (muse 35453). A `#` after `pub` is not
+        // valid Rust and falls through to the loud "unexpected item" arm.
+        let attrs = self.parse_attrs()?;
         let vis = self.parse_vis()?;
         let t = self.peek().clone();
-        if self.at_punct("#") {
-            return Err(self.err(
-                &t,
-                "attribute '#[...]' is rejected in rust2asm v1: procedural-macro attributes (including derive) are not supported",
-            ));
-        }
         // Macro invocation at item level: ident! ...
         if let Tok::Ident(name) = &t.tok {
             let next_is_bang = self
@@ -254,7 +327,7 @@ impl Parser {
             Tok::Ident(s) => match s.as_str() {
                 "fn" => {
                     self.next();
-                    Ok(Some(Item::Fn(self.parse_fn(vis)?)))
+                    Ok(Some(Item::Fn(self.parse_fn(vis, attrs)?)))
                 }
                 "use" => {
                     self.next();
@@ -292,7 +365,12 @@ impl Parser {
                         alias = Some(self.expect_ident()?.0);
                     }
                     self.expect_punct(";")?;
-                    Ok(Some(Item::Use { path, alias, vis }))
+                    Ok(Some(Item::Use {
+                        path,
+                        alias,
+                        vis,
+                        attrs,
+                    }))
                 }
                 "mod" => {
                     self.next();
@@ -304,6 +382,7 @@ impl Parser {
                             name,
                             vis,
                             inline: None,
+                            attrs,
                         }))
                     } else {
                         self.expect_punct("{")?;
@@ -312,6 +391,7 @@ impl Parser {
                             name,
                             vis,
                             inline: Some(items),
+                            attrs,
                         }))
                     }
                 }
@@ -326,6 +406,11 @@ impl Parser {
                         loop {
                             if self.eat_punct("}") {
                                 break;
+                            }
+                            // Attributes on a field cannot affect scope or
+                            // visibility; classify them here (muse 35453).
+                            for a in self.parse_attrs()? {
+                                crate::attr::classify(&a)?;
                             }
                             let (fname, _, _) = self.expect_ident()?;
                             self.expect_punct(":")?;
@@ -345,7 +430,12 @@ impl Parser {
                     } else {
                         self.expect_punct(";")?;
                     }
-                    Ok(Some(Item::Struct { name, fields, vis }))
+                    Ok(Some(Item::Struct {
+                        name,
+                        fields,
+                        vis,
+                        attrs,
+                    }))
                 }
                 "enum" => {
                     self.next();
@@ -364,6 +454,11 @@ impl Parser {
                         loop {
                             if self.eat_punct("}") {
                                 break;
+                            }
+                            // Attributes on a variant cannot affect scope
+                            // or visibility; classify them here (muse 35453).
+                            for a in self.parse_attrs()? {
+                                crate::attr::classify(&a)?;
                             }
                             let (vname, _, _) = self.expect_ident()?;
                             let mut payload = Vec::new();
@@ -403,13 +498,18 @@ impl Parser {
                             ),
                         ));
                     }
-                    Ok(Some(Item::Enum { name, variants, vis }))
+                    Ok(Some(Item::Enum {
+                        name,
+                        variants,
+                        vis,
+                        attrs,
+                    }))
                 }
                 "const" => {
                     self.next();
                     let (name, _, _) = self.expect_ident()?;
                     self.skip_to_semicolon()?;
-                    Ok(Some(Item::Const { name, vis }))
+                    Ok(Some(Item::Const { name, vis, attrs }))
                 }
                 "static" => {
                     self.next();
@@ -425,6 +525,7 @@ impl Parser {
                         name,
                         mutable: false,
                         vis,
+                        attrs,
                     }))
                 }
                 "impl" => {
@@ -454,7 +555,7 @@ impl Parser {
                     if self.at_punct("{") {
                         self.skip_balanced("{", "}")?;
                     }
-                    Ok(Some(Item::Impl { ty, vis }))
+                    Ok(Some(Item::Impl { ty, vis, attrs }))
                 }
                 "trait" => Err(self.err(
                     &t,
@@ -481,7 +582,7 @@ impl Parser {
         }
     }
 
-    fn parse_fn(&mut self, vis: Vis) -> RsaResult<FnItem> {
+    fn parse_fn(&mut self, vis: Vis, attrs: Vec<crate::attr::Attr>) -> RsaResult<FnItem> {
         let (name, _, _) = self.expect_ident()?;
         let mut generics = Vec::new();
         if self.eat_punct("<") {
@@ -529,6 +630,11 @@ impl Parser {
         loop {
             if self.eat_punct(")") {
                 break;
+            }
+            // Attributes on a parameter cannot affect scope or visibility;
+            // classify them here (muse 35453).
+            for a in self.parse_attrs()? {
+                crate::attr::classify(&a)?;
             }
             if self.at_punct("&") {
                 self.next();
@@ -585,6 +691,7 @@ impl Parser {
         Ok(FnItem {
             name,
             vis,
+            attrs,
             generics,
             params,
             ret,
@@ -746,6 +853,12 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> RsaResult<Stmt> {
+        // Attributes on a statement (e.g. `#[allow(unused_variables)] let
+        // x = 1;`) cannot affect scope or visibility; classify them here
+        // (muse 35453).
+        for a in self.parse_attrs()? {
+            crate::attr::classify(&a)?;
+        }
         let t = self.peek().clone();
         if let Tok::Ident(s) = &t.tok {
             match s.as_str() {
@@ -1399,6 +1512,11 @@ impl Parser {
                 stmts.push(self.parse_stmt()?);
                 continue;
             }
+            // Attributes on a tail expression cannot affect scope or
+            // visibility; classify them here (muse 35453).
+            for a in self.parse_attrs()? {
+                crate::attr::classify(&a)?;
+            }
             let e = self.parse_expr()?;
             if self.eat_punct(";") {
                 stmts.push(Stmt::Expr(e));
@@ -1581,6 +1699,7 @@ mod tests {
                 path,
                 alias,
                 vis,
+                ..
             } => {
                 assert_eq!(path, "helper::double");
                 assert_eq!(alias.as_deref(), Some("dbl"));

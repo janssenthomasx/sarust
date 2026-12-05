@@ -1,0 +1,4 @@
+// expect: attribute
+#[test]
+fn check_it() { }
+fn main() { println!("m"); return; }

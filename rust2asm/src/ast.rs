@@ -11,6 +11,13 @@
 //! M3 first slice: `Vec<T>`, `Vec::new()`, whitelisted Vec methods
 //! (push/pop/remove/len), read-only `v[i]`, `a..b` ranges as `for`
 //! iterables, `for x in v` (desugared to an index loop).
+//!
+//! Annotation erasure (muse 35453): items carry their collected `#[...]`
+//! attributes in `attrs`; the erase pass (`attr::erase_annotations`)
+//! classifies and drops them before lowering, and the lowering entry
+//! asserts none remain.
+
+use crate::attr::Attr;
 
 /// Item visibility (muse 32581: `pub` / `pub(crate)` are native Rust
 /// forms). Default is private. `pub(crate)` and `pub` are both
@@ -38,6 +45,8 @@ pub enum Item {
         /// `use a::b as c;` — None means the alias is the last segment.
         alias: Option<String>,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     /// `mod foo;` (file module, `inline` is None; the driver loads
     /// `foo.rsa` / `foo/mod.rsa`) or `mod foo { ... }` (inline).
@@ -45,6 +54,8 @@ pub enum Item {
         name: String,
         vis: Vis,
         inline: Option<Vec<Item>>,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     Struct {
         name: String,
@@ -52,26 +63,36 @@ pub enum Item {
         /// bodies the parser still skips; lowering rejects those loudly.
         fields: Vec<(String, String)>,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     Enum {
         name: String,
         variants: Vec<EnumVariant>,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     Static {
         name: String,
         mutable: bool,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     Const {
         name: String,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
     /// Inherent `impl Type { ... }` (body skipped in M0). Trait impls
     /// (`impl X for Y`) are rejected by the parser, not represented here.
     Impl {
         ty: String,
         vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
     },
 }
 
@@ -98,6 +119,8 @@ pub struct Param {
 pub struct FnItem {
     pub name: String,
     pub vis: Vis,
+    /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+    pub attrs: Vec<Attr>,
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<String>,

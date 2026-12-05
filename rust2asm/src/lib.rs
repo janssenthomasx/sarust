@@ -6,6 +6,7 @@
 //! dependencies resolve from the entry file.
 
 pub mod ast;
+pub mod attr;
 pub mod driver;
 pub mod error;
 pub mod lexer;

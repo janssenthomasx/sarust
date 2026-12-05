@@ -1,0 +1,4 @@
+// expect: attribute
+#[path = "other.rsa"]
+mod foo;
+fn main() { println!("m"); return; }

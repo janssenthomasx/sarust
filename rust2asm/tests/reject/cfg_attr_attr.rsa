@@ -1,0 +1,4 @@
+// expect: attribute
+#[cfg_attr(test, allow(dead_code))]
+fn helper() -> i32 { return 7; }
+fn main() { println!("h={}", helper()); return; }

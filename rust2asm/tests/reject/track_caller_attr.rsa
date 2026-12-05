@@ -1,0 +1,4 @@
+// expect: attribute
+#[track_caller]
+fn helper() -> i32 { return 7; }
+fn main() { println!("h={}", helper()); return; }
