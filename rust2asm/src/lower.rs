@@ -268,6 +268,13 @@ struct ItemInfo {
     params: Vec<String>,
     /// Field names (structs only).
     fields: Vec<String>,
+    /// Field types, parallel to `fields` (structs only; S06 fix,
+    /// muse 35183: struct-literal String->Str view coercion needs
+    /// the field types at lowering time).
+    field_tys: Vec<String>,
+    /// Enum variants: (variant name, payload types) (enums only;
+    /// S06 fix: variant-payload coercion needs the payload types).
+    variants: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +304,13 @@ struct Cx {
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
     items: HashMap<(Vec<String>, String), ItemInfo>,
+    /// External (package-imported) fn parameter types, by bare fn
+    /// name (S06 fix, muse 35183): scanned from the package `.sla`
+    /// declarations by the driver, translated to .rsa spellings.
+    /// SLA has a flat namespace, so a bare name identifies the fn;
+    /// two packages exporting the same name with different
+    /// signatures are a loud error at build time.
+    external_fn_params: HashMap<String, Vec<String>>,
     /// Module path -> visibility of the `mod` declaration (`[]` is
     /// the crate root and is always visible).
     mod_vis: HashMap<Vec<String>, Vis>,
@@ -309,8 +323,9 @@ struct Cx {
     pkg_imports: Vec<String>,
     /// Package name -> package (from the driver).
     packages: HashMap<String, crate::driver::Package>,
-    /// (package, module segments) -> scanned fn names (from driver).
-    pkg_symbols: HashMap<(String, Vec<String>), Vec<String>>,
+    /// (package, module segments) -> scanned fn declarations
+    /// (from driver).
+    pkg_symbols: HashMap<(String, Vec<String>), Vec<crate::driver::SlaFnSig>>,
 }
 
 /// Segment-resolution failure: `Retry` means an alias that may appear
@@ -356,7 +371,32 @@ impl Cx {
                 .map(|p| (p.name.clone(), p.clone()))
                 .collect(),
             pkg_symbols: krate.pkg_symbols.clone(),
+            external_fn_params: HashMap::new(),
         };
+        // S06 fix (muse 35183): index external fn parameter types
+        // by bare name, so call sites can coerce String->Str for
+        // imported fns the same way they do for in-crate fns.
+        for ((pkg, msegs), fns) in &krate.pkg_symbols {
+            for sig in fns {
+                if let Some(params) = &sig.params {
+                    match cx.external_fn_params.get(&sig.name) {
+                        Some(prev) if prev != params => {
+                            return Err(RsaError::lower(format!(
+                                "external fn '{}' is declared with conflicting parameter types in package '{pkg}' module '{}' ({} vs {})",
+                                sig.name,
+                                msegs.join("::"),
+                                prev.join(", "),
+                                params.join(", ")
+                            )));
+                        }
+                        _ => {
+                            cx.external_fn_params
+                                .insert(sig.name.clone(), params.clone());
+                        }
+                    }
+                }
+            }
+        }
         cx.mod_vis.insert(Vec::new(), Vis::Pub);
         // Pass 1: register modules and items.
         for m in &krate.modules {
@@ -381,6 +421,8 @@ impl Cx {
                             f.ret.clone(),
                             f.params.iter().map(|p| p.ty.clone()).collect(),
                             Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
                         )?;
                     }
                     Item::Struct { name, fields, vis } => {
@@ -392,10 +434,29 @@ impl Cx {
                             None,
                             Vec::new(),
                             fields.iter().map(|(f, _)| f.clone()).collect(),
+                            fields.iter().map(|(_, t)| t.clone()).collect(),
+                            Vec::new(),
                         )?;
                     }
-                    Item::Enum { name, vis, .. } => {
-                        cx.register_item(&m.path, name, *vis, Kind::Enum, None, Vec::new(), Vec::new())?;
+                    Item::Enum {
+                        name,
+                        variants,
+                        vis,
+                    } => {
+                        cx.register_item(
+                            &m.path,
+                            name,
+                            *vis,
+                            Kind::Enum,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            variants
+                                .iter()
+                                .map(|v| (v.name.clone(), v.payload.clone()))
+                                .collect(),
+                        )?;
                     }
                     _ => {}
                 }
@@ -462,6 +523,8 @@ impl Cx {
         ret: Option<String>,
         params: Vec<String>,
         fields: Vec<String>,
+        field_tys: Vec<String>,
+        variants: Vec<(String, Vec<String>)>,
     ) -> RsaResult<()> {
         if matches!(name, "Some" | "None" | "Ok" | "Err") {
             return Err(RsaError::lower(format!(
@@ -484,6 +547,8 @@ impl Cx {
                 ret,
                 params,
                 fields,
+                field_tys,
+                variants,
             },
         );
         Ok(())
@@ -595,7 +660,7 @@ impl Cx {
         if rest.len() >= 2 {
             let (mod_segs, item) = rest.split_at(rest.len() - 1);
             if let Some(fns) = self.pkg_symbols.get(&(pkg.clone(), mod_segs.to_vec())) {
-                if fns.iter().any(|f| f == &item[0]) {
+                if fns.iter().any(|f| f.name == item[0]) {
                     self.pkg_imports
                         .push(format!("{pkg}/{}.sla", mod_segs.join("/")));
                     return Ok(UseResolve::Done(AliasTarget::External(item[0].clone())));
@@ -607,7 +672,10 @@ impl Cx {
                     if fns.is_empty() {
                         "(no top-level fns)".to_string()
                     } else {
-                        fns.join(", ")
+                        fns.iter()
+                            .map(|f| f.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     }
                 )));
             }
@@ -719,7 +787,7 @@ impl Cx {
             .get(&(pkg.to_string(), msegs.to_vec()))
             .cloned()
             .unwrap_or_default();
-        if fns.iter().any(|f| f == tail[0]) {
+        if fns.iter().any(|f| f.name == tail[0]) {
             Ok(SegTarget::External(tail[0].to_string()))
         } else {
             Err(RsaError::lower(format!(
@@ -825,10 +893,17 @@ impl Cx {
 
     /// `Type::Variant` lowering for enum variant constructors:
     /// if the path minus its last segment resolves to an enum type,
-    /// return the mangled `Type::Variant` spelling. None means the
-    /// path is not a variant construction (a module path, a plain
-    /// call, ...); callers fall through to item resolution.
-    fn resolve_variant(&self, module: &[String], path: &str) -> Option<String> {
+    /// return the mangled `Type::Variant` spelling plus the variant's
+    /// payload types (S06 fix, muse 35183: payload coercion needs
+    /// them). None means the path is not a variant construction (a
+    /// module path, a plain call, ...); callers fall through to item
+    /// resolution. An unknown variant name yields empty payload
+    /// types: no coercion, and the SLA checker rejects it loudly.
+    fn resolve_variant(
+        &self,
+        module: &[String],
+        path: &str,
+    ) -> Option<(String, Vec<String>)> {
         let mut parts: Vec<&str> = path.split("::").collect();
         if parts.len() < 2 {
             return None;
@@ -842,7 +917,18 @@ impl Cx {
                     .values()
                     .any(|info| info.mangled == mangled && info.kind == Kind::Enum);
                 if is_enum {
-                    Some(format!("{mangled}::{variant}"))
+                    let payloads = self
+                        .items
+                        .values()
+                        .find(|info| info.mangled == mangled && info.kind == Kind::Enum)
+                        .and_then(|info| {
+                            info.variants
+                                .iter()
+                                .find(|(n, _)| n == variant)
+                                .map(|(_, p)| p.clone())
+                        })
+                        .unwrap_or_default();
+                    Some((format!("{mangled}::{variant}"), payloads))
                 } else {
                     None
                 }
@@ -890,14 +976,36 @@ impl Cx {
     }
 
     /// Declared parameter types of a mangled fn name, if it is a known
-    /// in-crate fn (S05 fix, muse 34483). External (imported) fns have
-    /// no recorded parameter types: their call sites are not coerced
-    /// and the SLA checker rejects a Raw/Str mismatch loudly, as before.
+    /// in-crate fn (S05 fix, muse 34483).
     fn fn_params(&self, mangled: &str) -> Option<Vec<String>> {
         self.items
             .values()
             .find(|info| info.mangled == mangled && info.kind == Kind::Fn)
             .map(|info| info.params.clone())
+    }
+
+    /// Declared parameter types of an external (package-imported) fn
+    /// by bare name, if the driver scanned its `.sla` declaration
+    /// (S06 fix, muse 35183). None means unknown (e.g. a multi-line
+    /// signature): the call site is not coerced and the SLA checker
+    /// rejects a Raw/Str mismatch loudly, as before.
+    fn external_fn_params(&self, bare: &str) -> Option<Vec<String>> {
+        self.external_fn_params.get(bare).cloned()
+    }
+
+    /// Field (name, type) pairs of a struct by mangled name (S06
+    /// fix, muse 35183).
+    fn struct_field_tys(&self, mangled: &str) -> Option<Vec<(String, String)>> {
+        self.items
+            .values()
+            .find(|info| info.mangled == mangled && info.kind == Kind::Struct)
+            .map(|info| {
+                info.fields
+                    .iter()
+                    .cloned()
+                    .zip(info.field_tys.iter().cloned())
+                    .collect()
+            })
     }
 }
 
@@ -1201,11 +1309,42 @@ impl Cx {
         match e {
             Expr::Call { func, args } => {
                 if let Expr::Path(p) = func.as_ref() {
-                    if let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, p) {
+                    // S06 fix (muse 35183): a Some/Ok/Err payload
+                    // that is a proven string may take a view or a
+                    // copy at an enclosing site (let / call arg /
+                    // return / struct field / variant payload) — the
+                    // enclosing site cannot be seen from here, so
+                    // flag conservatively; an unused import is inert.
+                    if matches!(p.as_str(), "Some" | "Ok" | "Err") && args.len() == 1 {
+                        if expr_str_kind(&args[0], kinds, cur, self).is_some() {
+                            self.uses_str_view = true;
+                        }
+                    } else if let Some((_, payloads)) = self.resolve_variant(cur, p) {
+                        // S06 (b): variant payloads.
+                        for (i, a) in args.iter().enumerate() {
+                            if payloads.get(i).map(|t| ty_is_str(t)).unwrap_or(false)
+                                && expr_str_kind(a, kinds, cur, self).is_some()
+                            {
+                                self.uses_str_view = true;
+                            }
+                        }
+                    } else if let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, p) {
                         if let Some(params) = self.fn_params(&mangled) {
                             for (i, a) in args.iter().enumerate() {
                                 if params.get(i).map(|t| ty_is_str(t)).unwrap_or(false)
                                     && expr_str_kind(a, kinds, cur, self) == Some(StrKind::Raw)
+                                {
+                                    self.uses_str_view = true;
+                                }
+                            }
+                        }
+                    } else if let Ok(Resolved::External(bare)) = self.resolve_name(cur, p) {
+                        // S06 (c): imported fns, from their scanned
+                        // parameter types.
+                        if let Some(params) = self.external_fn_params(&bare) {
+                            for (i, a) in args.iter().enumerate() {
+                                if params.get(i).map(|t| ty_is_str(t)).unwrap_or(false)
+                                    && expr_str_kind(a, kinds, cur, self).is_some()
                                 {
                                     self.uses_str_view = true;
                                 }
@@ -1287,7 +1426,22 @@ impl Cx {
                     }
                 }
             }
-            Expr::StructLit { fields, .. } => {
+            Expr::StructLit { name, fields } => {
+                // S06 (a): a proven-string value in a string-typed
+                // field takes a view (or a copy in return position).
+                if let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, name) {
+                    if let Some(tys) = self.struct_field_tys(&mangled) {
+                        for (fname2, fexpr) in fields {
+                            if let Some((_, fty)) = tys.iter().find(|(n, _)| n == fname2) {
+                                if ty_is_str(fty)
+                                    && expr_str_kind(fexpr, kinds, cur, self).is_some()
+                                {
+                                    self.uses_str_view = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 for (_, fexpr) in fields {
                     self.scan_str_view_expr(fexpr, kinds, cur, ret_is_str);
                 }
@@ -1741,6 +1895,53 @@ fn ty_is_str(ty: &str) -> bool {
     matches!(norm_ty(ty).as_str(), "String" | "&str" | "&String")
 }
 
+/// A type string names a Str value, in either spelling (S06 fix,
+/// muse 35183): `.rsa` spellings (`String` / `&str` / `&String`)
+/// and the already-mapped SLA spellings (`Str` / `&Str`). Return
+/// types and external signatures arrive mapped, so payload-slot
+/// detection must accept both.
+fn ty_is_str_like(ty: &str) -> bool {
+    ty_is_str(ty) || matches!(norm_ty(ty).as_str(), "Str" | "&Str")
+}
+
+/// Whether `ctor`'s payload sits in a string slot of `ty` (S06
+/// fix): `Some` for `Option<String>`, `Ok` for `Result<String, E>`,
+/// `Err` for `Result<T, String>`. Accepts both spellings.
+fn ctor_payload_is_str(ctor: &str, ty: &str) -> bool {
+    let Some((base, args)) = split_generic(&norm_ty(ty)) else {
+        return false;
+    };
+    match (base.as_str(), ctor) {
+        ("Option", "Some") => args.len() == 1 && ty_is_str_like(&args[0]),
+        ("Result", "Ok") => args.len() == 2 && ty_is_str_like(&args[0]),
+        ("Result", "Err") => args.len() == 2 && ty_is_str_like(&args[1]),
+        _ => false,
+    }
+}
+
+/// The payload type of `ctor` under the expected type `ty` (S06
+/// fix): `Option<T>` -> `T` for `Some`, `Result<T, E>` -> `T` for
+/// `Ok` and `E` for `Err`. None when `ty` is not that shape.
+fn result_payload_ty(ctor: &str, ty: &str) -> Option<String> {
+    let (base, args) = split_generic(&norm_ty(ty))?;
+    match (base.as_str(), ctor) {
+        ("Option", "Some") if args.len() == 1 => Some(args[0].clone()),
+        ("Result", "Ok") if args.len() == 2 => Some(args[0].clone()),
+        ("Result", "Err") if args.len() == 2 => Some(args[1].clone()),
+        _ => None,
+    }
+}
+
+/// View or copy site for a string value (S06 fix, muse 35183): a
+/// view is zero-copy and only valid while the source String lives
+/// in the current frame; a copy owns its bytes and is required for
+/// values that escape the frame (return position, S05 section 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrSite {
+    View,
+    Copy,
+}
+
 /// Prove the string kind of an expression, if the frontend can:
 /// string literals and `format!` results are raw Strings; a bare
 /// local takes its recorded kind; a call to a fn declared to return
@@ -1871,6 +2072,174 @@ fn lower_str_copy_arg(
         StrKind::Raw => format!("str_from_bytes(STR_PTR({lowered}) as u64, STR_LEN({lowered}))"),
         StrKind::Str => format!("str_from_bytes({lowered}.ptr, {lowered}.len)"),
     })
+}
+
+/// Lower `Ctor(payload)` where the constructor's payload sits in a
+/// string slot of the expected type `expected_ty` (S06 fix, muse
+/// 35183): the payload takes the view (`View`) or the owned copy
+/// (`Copy`, return position), exactly like the call-arg / return
+/// sites of S05. Anything that is not a proven string in a string
+/// slot lowers through `lower_expected` against the payload type,
+/// so nested constructors (`Ok(Msg { s: ... })`) take the same
+/// treatment recursively.
+#[allow(clippy::too_many_arguments)]
+fn lower_result_ctor(
+    ctor: &str,
+    payload: &Expr,
+    expected_ty: &str,
+    site: StrSite,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let lowered = match result_payload_ty(ctor, expected_ty) {
+        Some(pty) => lower_expected(
+            payload, &pty, site, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+        )?,
+        None => lower_expr(payload, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+    };
+    Ok(format!("{ctor}({lowered})"))
+}
+
+/// Lower `e` against a known expected type (S06 fix, muse 35183):
+/// the sites that know one — an annotated `let`, a call argument, a
+/// `return` — route through here. A `Some`/`Ok`/`Err` construction
+/// whose payload sits in a string slot of the expected type takes
+/// the view/copy at the payload; a proven-string value flowing into
+/// a string slot takes the view (`View`) or the owned copy (`Copy`,
+/// return position). Anything else lowers normally, except in
+/// `Copy` mode, where a `match` tail is the escaping value and is
+/// lowered by `lower_expr_ret` with the same expected type.
+#[allow(clippy::too_many_arguments)]
+fn lower_expected(
+    e: &Expr,
+    expected_ty: &str,
+    site: StrSite,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if let Expr::Call { func, args } = e {
+        if let Expr::Path(p) = func.as_ref() {
+            if matches!(p.as_str(), "Some" | "Ok" | "Err")
+                && args.len() == 1
+                && ctor_payload_is_str(p, expected_ty)
+            {
+                return lower_result_ctor(
+                    p, &args[0], expected_ty, site, in_main, fname, ret_ty, cur, locals,
+                    local_strs, cx,
+                );
+            }
+        }
+    }
+    if ty_is_str_like(expected_ty) {
+        if let Some(kind) = expr_str_kind(e, local_strs, cur, cx) {
+            return match (site, kind) {
+                (StrSite::View, StrKind::Raw) => lower_str_view_arg(
+                    e, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                ),
+                (StrSite::Copy, _) => lower_str_copy_arg(
+                    e, kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                ),
+                _ => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
+            };
+        }
+    }
+    match site {
+        StrSite::Copy => lower_expr_ret(
+            e, expected_ty, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+        ),
+        StrSite::View => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
+    }
+}
+
+/// Lower `e` in return position (S06 fix, muse 35183): constructor
+/// values that escape the frame take the owned copy for their string
+/// slots. A proven-string value in a string slot is copied outright;
+/// a struct literal / variant construction / `Some`/`Ok`/`Err`
+/// takes the copy at its slots; a `match` tail is the return value,
+/// so tails inherit the expected type; anything else lowers
+/// normally (a call argument, a plain value, ...).
+#[allow(clippy::too_many_arguments)]
+fn lower_expr_ret(
+    e: &Expr,
+    expected_ty: &str,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if ty_is_str_like(expected_ty) {
+        if let Some(kind) = expr_str_kind(e, local_strs, cur, cx) {
+            return lower_str_copy_arg(
+                e, kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+            );
+        }
+    }
+    match e {
+        Expr::StructLit { name, fields } => {
+            lower_struct_lit(name, fields, StrSite::Copy, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+        }
+        Expr::Call { func, args } => match func.as_ref() {
+            Expr::Path(p) if p == "Some" || p == "Ok" || p == "Err" => {
+                if args.len() == 1 && ctor_payload_is_str(p, expected_ty) {
+                    lower_result_ctor(
+                        p, &args[0], expected_ty, StrSite::Copy, in_main, fname, ret_ty, cur,
+                        locals, local_strs, cx,
+                    )
+                } else {
+                    lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+                }
+            }
+            Expr::Path(p) if p.contains("::") => {
+                if let Some((v, payloads)) = cx.resolve_variant(cur, p) {
+                    Ok(format!(
+                        "{}({})",
+                        v,
+                        lower_args(args, Some(&payloads), StrSite::Copy, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                    ))
+                } else {
+                    lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+                }
+            }
+            _ => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
+        },
+        Expr::Match { scrutinee, arms } => {
+            let mut s = format!(
+                "match {} {{\n",
+                lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+            );
+            for arm in arms {
+                s.push_str("    ");
+                s.push_str(&lower_pattern(&arm.pattern, cur, cx, fname)?);
+                s.push_str(" => { ");
+                for st in &arm.stmts {
+                    s.push_str(&lower_stmt(st, 0, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
+                }
+                if let Some(tail) = &arm.tail {
+                    s.push_str(&lower_expr_ret(
+                        tail, expected_ty, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    )?);
+                    s.push(' ');
+                }
+                s.push_str("},\n");
+            }
+            s.push('}');
+            Ok(s)
+        }
+        _ => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
+    }
 }
 
 /// Per-fn map of locals the frontend can prove are strings (S07 fix):
@@ -2058,6 +2427,16 @@ fn is_format_call(e: &Expr) -> bool {
     matches!(e, Expr::BuiltinPrint { name, .. } if name == "format")
 }
 
+/// A string value that must be bound to a temp before a view/copy is
+/// taken of it (S06 fix, muse 35183): anything but a literal or a
+/// bare local whose string kind is proven (a direct `format!` call, a
+/// call to a String-returning fn, a cast, a borrow of a raw String,
+/// ...). The view/copy helpers reject such values loudly (duplicating
+/// them would evaluate them twice), so the hoist binds them first.
+fn needs_str_temp(e: &Expr, kinds: &HashMap<String, StrKind>, cur: &[String], cx: &Cx) -> bool {
+    !matches!(e, Expr::Str(_) | Expr::Path(_)) && expr_str_kind(e, kinds, cur, cx).is_some()
+}
+
 fn hoist_str_views(f: &mut FnItem, cur: &[String], cx: &Cx) {
     let ret_is_str = f.ret.as_deref().map(ty_is_str).unwrap_or(false);
     let kinds = collect_local_strs(f, cur, cx);
@@ -2195,8 +2574,66 @@ fn hoist_expr(
             }
             if let Some(sink) = sink {
                 if let Expr::Path(p) = func.as_ref() {
-                    if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if matches!(p.as_str(), "Some" | "Ok" | "Err") && args.len() == 1 {
+                        // S06 fix (muse 35183): a Result/Option
+                        // payload is hoisted conservatively — the
+                        // payload's expected type is unknown here, so
+                        // any non-trivial proven-string payload is
+                        // bound first; lowering coerces it only when
+                        // the enclosing site says the slot is a
+                        // string slot.
+                        let a = &mut args[0];
+                        if needs_str_temp(a, kinds, cur, cx) {
+                            let name = fresh_view_temp(taken, next);
+                            let orig = std::mem::replace(a, Expr::Path(name.clone()));
+                            sink.push(Stmt::Let {
+                                name,
+                                mutable: false,
+                                ty: None,
+                                init: Some(orig),
+                            });
+                        }
+                    } else if let Some((_, payloads)) = cx.resolve_variant(cur, p) {
+                        // S06 fix (muse 35183): variant payloads —
+                        // hoist non-trivial proven-string values at
+                        // string payloads (a Copy site needs a temp
+                        // for the owned copy, too).
+                        for (i, a) in args.iter_mut().enumerate() {
+                            let wants_str =
+                                payloads.get(i).map(|t| ty_is_str(t)).unwrap_or(false);
+                            if wants_str && needs_str_temp(a, kinds, cur, cx) {
+                                let name = fresh_view_temp(taken, next);
+                                let orig = std::mem::replace(a, Expr::Path(name.clone()));
+                                sink.push(Stmt::Let {
+                                    name,
+                                    mutable: false,
+                                    ty: None,
+                                    init: Some(orig),
+                                });
+                            }
+                        }
+                    } else if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
                         if let Some(params) = cx.fn_params(&mangled) {
+                            for (i, a) in args.iter_mut().enumerate() {
+                                let wants_str =
+                                    params.get(i).map(|t| ty_is_str(t)).unwrap_or(false);
+                                if wants_str && is_format_call(a) {
+                                    let name = fresh_view_temp(taken, next);
+                                    let orig = std::mem::replace(a, Expr::Path(name.clone()));
+                                    sink.push(Stmt::Let {
+                                        name,
+                                        mutable: false,
+                                        ty: None,
+                                        init: Some(orig),
+                                    });
+                                }
+                            }
+                        }
+                    } else if let Ok(Resolved::External(bare)) = cx.resolve_name(cur, p) {
+                        // S06 fix (muse 35183): same format!-only
+                        // hoist for imported fns, from their scanned
+                        // parameter types.
+                        if let Some(params) = cx.external_fn_params(&bare) {
                             for (i, a) in args.iter_mut().enumerate() {
                                 let wants_str =
                                     params.get(i).map(|t| ty_is_str(t)).unwrap_or(false);
@@ -2281,9 +2718,40 @@ fn hoist_expr(
                 }
             }
         }
-        Expr::StructLit { fields, .. } => {
-            for (_, fexpr) in fields.iter_mut() {
-                hoist_expr(fexpr, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+        Expr::StructLit { name, fields } => {
+            // S06 fix (muse 35183): a non-trivial proven-string
+            // value in a string-typed field is bound first (a Copy
+            // site needs a temp for the owned copy, too). Recurse
+            // first so nested calls hoist their own arguments before
+            // the field value itself is bound.
+            let field_tys = cx
+                .resolve_name(cur, name)
+                .ok()
+                .and_then(|r| match r {
+                    Resolved::Local(m) => cx.struct_field_tys(&m),
+                    _ => None,
+                });
+            for (fname2, fexpr) in fields.iter_mut() {
+                hoist_expr(&mut *fexpr, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+                let is_str_slot = field_tys
+                    .as_ref()
+                    .and_then(|tys| tys.iter().find(|(n, _)| n.as_str() == fname2.as_str()))
+                    .map(|(_, t)| ty_is_str(t))
+                    .unwrap_or(false);
+                if is_str_slot && needs_str_temp(fexpr, kinds, cur, cx) {
+                    if let Some(s) = sink.as_deref_mut() {
+                        let tname = fresh_view_temp(taken, next);
+                        let orig = std::mem::replace(fexpr, Expr::Path(tname.clone()));
+                        s.push(Stmt::Let {
+                            name: tname,
+                            mutable: false,
+                            ty: None,
+                            init: Some(orig),
+                        });
+                    }
+                    // No sink (while cond / else-if cond): leave it;
+                    // lowering rejects loudly (established discipline).
+                }
             }
         }
         Expr::BuiltinPrint { args, .. } => {
@@ -4372,13 +4840,15 @@ fn lower_stmt(
                 s.push_str(&map_ty(t, &format!("fn '{fname}'"), cur, cx)?);
             }
             s.push_str(" = ");
-            if ty.as_deref().map(ty_is_str).unwrap_or(false)
-                && expr_str_kind(init, local_strs, cur, cx) == Some(StrKind::Raw)
-            {
-                // S05 fix (muse 34483): a raw String bound to a
-                // String/&str annotation takes the Str view here.
-                s.push_str(&lower_str_view_arg(
-                    init, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+            if let Some(t) = ty {
+                // S05 fix (muse 34483) + S06 (muse 35183): the
+                // annotation routes through lower_expected — a raw
+                // String bound to a String/&str annotation takes the
+                // Str view here, and a Some/Ok/Err construction bound
+                // to a Result/Option annotation with a string payload
+                // takes the view at the payload.
+                s.push_str(&lower_expected(
+                    init, t, StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                 )?);
             } else {
                 s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
@@ -4457,7 +4927,14 @@ fn lower_stmt(
                             s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
                         }
                     } else {
-                        s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+                        // S06 fix (muse 35183): a constructor value
+                        // returned from the fn takes the owned copy
+                        // for its string slots (a view of a
+                        // frame-local String would dangle, S05 4.1);
+                        // anything else lowers normally.
+                        s.push_str(&lower_expected(
+                            x, ret_ty, StrSite::Copy, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                        )?);
                     }
                 }
                 None => {
@@ -4710,7 +5187,7 @@ fn lower_expr(
             }
             if p.contains("::") {
                 // Enum variant used as a value (`Shape::Dot`).
-                if let Some(v) = cx.resolve_variant(cur, p) {
+                if let Some((v, _)) = cx.resolve_variant(cur, p) {
                     return Ok(v);
                 }
                 return match cx.resolve_name(cur, p) {
@@ -4780,11 +5257,14 @@ fn lower_expr(
                     )));
                 }
                 // Enum variant construction (`Shape::Circle(5)`).
-                if let Some(v) = cx.resolve_variant(cur, p) {
+                // S06 fix (muse 35183): payload types route through
+                // lower_args, so a raw String payload of a String
+                // variant takes the Str view here.
+                if let Some((v, payloads)) = cx.resolve_variant(cur, p) {
                     return Ok(format!(
                         "{}({})",
                         v,
-                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, Some(&payloads), StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ));
                 }
                 match cx.resolve_name(cur, p) {
@@ -4794,6 +5274,7 @@ fn lower_expr(
                         lower_args(
                             args,
                             cx.fn_params(&mangled).as_deref(),
+                            StrSite::View,
                             in_main,
                             fname,
                             ret_ty,
@@ -4803,10 +5284,24 @@ fn lower_expr(
                             cx,
                         )?
                     )),
+                    // S06 fix (muse 35183): an imported fn's call
+                    // site coerces the same way, from the parameter
+                    // types the driver scanned from its `.sla`.
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(
+                            args,
+                            cx.external_fn_params(&bare).as_deref(),
+                            StrSite::View,
+                            in_main,
+                            fname,
+                            ret_ty,
+                            cur,
+                            locals,
+                            local_strs,
+                            cx,
+                        )?
                     )),
                     Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
                 }
@@ -4822,6 +5317,7 @@ fn lower_expr(
                         lower_args(
                             args,
                             cx.fn_params(&mangled).as_deref(),
+                            StrSite::View,
                             in_main,
                             fname,
                             ret_ty,
@@ -4831,10 +5327,22 @@ fn lower_expr(
                             cx,
                         )?
                     )),
+                    // S06 fix (muse 35183): same as above, bare spelling.
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(
+                            args,
+                            cx.external_fn_params(&bare).as_deref(),
+                            StrSite::View,
+                            in_main,
+                            fname,
+                            ret_ty,
+                            cur,
+                            locals,
+                            local_strs,
+                            cx,
+                        )?
                     )),
                     Err(_) => Err(RsaError::lower(format!(
                         "in fn '{fname}': unresolved function '{p}' (not an item or import in scope)"
@@ -4877,7 +5385,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.push({})",
-                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "pop" => {
@@ -4896,7 +5404,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.remove({})",
-                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "len" => {
@@ -5056,7 +5564,7 @@ fn lower_expr(
             Ok(s)
         }
         Expr::StructLit { name, fields } => {
-            lower_struct_lit(name, fields, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+            lower_struct_lit(name, fields, StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
         Expr::BuiltinPrint { name, args } => {
             lower_builtin_print(name, args, in_main, fname, ret_ty, cur, locals, local_strs, cx)
@@ -5074,6 +5582,7 @@ fn lower_expr(
 fn lower_args(
     args: &[Expr],
     param_tys: Option<&[String]>,
+    site: StrSite,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
@@ -5084,16 +5593,16 @@ fn lower_args(
 ) -> RsaResult<String> {
     let mut parts = Vec::new();
     for (i, a) in args.iter().enumerate() {
-        // S05 fix (muse 34483): a raw String flowing into a Str
-        // parameter takes the Str view at the call site.
-        let wants_str = param_tys
-            .and_then(|tys| tys.get(i))
-            .map(|t| ty_is_str(t))
-            .unwrap_or(false);
-        if wants_str && expr_str_kind(a, local_strs, cur, cx) == Some(StrKind::Raw) {
-            parts.push(lower_str_view_arg(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
-        } else {
-            parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+        match param_tys.and_then(|tys| tys.get(i)) {
+            // S05 fix (muse 34483) + S06 (muse 35183): each argument
+            // lowers against its declared parameter type, which
+            // takes the view/copy for a string slot (or a
+            // Result/Option payload slot) and lowers everything else
+            // normally. Unknown parameters (None) lower plainly.
+            Some(ty) => parts.push(lower_expected(
+                a, ty, site, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+            )?),
+            None => parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?),
         }
     }
     Ok(parts.join(", "))
@@ -5163,6 +5672,7 @@ fn lower_try(
 fn lower_struct_lit(
     name: &str,
     fields: &[(String, Expr)],
+    site: StrSite,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
@@ -5184,20 +5694,16 @@ fn lower_struct_lit(
             )));
         }
     };
-    let declared = cx
-        .items
-        .values()
-        .find(|info| info.mangled == mangled && info.kind == Kind::Struct)
-        .map(|info| info.fields.clone())
-        .ok_or_else(|| {
-            RsaError::lower(format!(
-                "in fn '{fname}': struct literal '{name}' has no struct declaration in scope"
-            ))
-        })?;
+    let declared = cx.struct_field_tys(&mangled).ok_or_else(|| {
+        RsaError::lower(format!(
+            "in fn '{fname}': struct literal '{name}' has no struct declaration in scope"
+        ))
+    })?;
+    let declared_names: Vec<String> = declared.iter().map(|(n, _)| n.clone()).collect();
     let mut seen: Vec<String> = Vec::new();
     let mut s = format!("{mangled} {{ ");
     for (i, (fname2, fexpr)) in fields.iter().enumerate() {
-        if !declared.contains(fname2) {
+        if !declared_names.contains(fname2) {
             return Err(RsaError::lower(format!(
                 "in fn '{fname}': struct literal '{name}' has unknown field '{fname2}'"
             )));
@@ -5211,13 +5717,22 @@ fn lower_struct_lit(
         if i > 0 {
             s.push_str(", ");
         }
+        // S06 fix (muse 35183): each field lowers against its
+        // declared type, so a raw String field takes the view (or
+        // the owned copy in return position), and a Some/Ok/Err
+        // field value takes it at the payload.
+        let fty = declared
+            .iter()
+            .find(|(n, _)| n == fname2)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
         s.push_str(&format!(
             "{fname2}: {}",
-            lower_expr(fexpr, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+            lower_expected(fexpr, &fty, site, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         ));
     }
     if declared.len() != fields.len() {
-        let missing: Vec<&String> = declared
+        let missing: Vec<&String> = declared_names
             .iter()
             .filter(|f| !seen.contains(*f))
             .collect();
@@ -5768,7 +6283,10 @@ mod tests {
         });
         k.pkg_symbols.insert(
             ("greet".to_string(), vec!["hello".to_string()]),
-            vec!["greet_answer".to_string()],
+            vec![crate::driver::SlaFnSig {
+                name: "greet_answer".to_string(),
+                params: Some(vec![]),
+            }],
         );
         let sla = emit_sla_crate(&k).unwrap();
         assert!(sla.contains("@import \"greet/hello.sla\""), "{sla}");
@@ -5787,7 +6305,10 @@ mod tests {
         });
         k.pkg_symbols.insert(
             ("greet".to_string(), vec!["hello".to_string()]),
-            vec!["greet_answer".to_string()],
+            vec![crate::driver::SlaFnSig {
+                name: "greet_answer".to_string(),
+                params: Some(vec![]),
+            }],
         );
         let e = emit_sla_crate(&k).unwrap_err();
         assert!(e.to_string().contains("has no item 'nope'"), "{e}");
@@ -6083,6 +6604,184 @@ mod tests {
         // iteration), so lowering rejects loudly instead of guessing.
         let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let n = 0; while greet(format!(\"hi\")) == 0 { return 0; } return 0; }",
+        );
+        assert!(e.contains("bind it to a `let` first"), "{e}");
+    }
+
+    // --- S06 fix: String->Str view/copy in struct fields, enum
+    // variant payloads, external-fn params, Result/Option payloads
+    // (muse 35183) ---
+
+    #[test]
+    fn str_slots_struct_field_view_fmt() {
+        let sla = emit(
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: format!(\"hi\"), n: 3 }; let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("Msg { s: Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) }, n: 3 }"),
+            "{sla}"
+        );
+        assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
+        assert!(sla.contains("greet(m.s)"), "{sla}");
+    }
+
+    #[test]
+    fn str_slots_struct_field_view_lit() {
+        let sla = emit(
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: \"hi\", n: 3 }; let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(
+            sla.contains("Msg { s: Str { ptr: STR_PTR(\"hi\") as u64, len: STR_LEN(\"hi\") }, n: 3 }"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_struct_field_return_copies() {
+        // A struct literal returned from the fn takes the owned copy
+        // for its string fields: a view of the frame-local buffer
+        // would dangle (S05 section 4.1, same rule as a direct
+        // String return).
+        let sla = emit(
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Msg { return Msg { s: format!(\"hi\"), n: 1 }; }\nfn main() -> i32 { let m = make(); let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("return Msg { s: str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)), n: 1 };"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_variant_payload_view_fmt() {
+        let sla = emit(
+            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let e = E::S(format!(\"hi\")); let r = match e { E::S(s) => greet(s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("E::S(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_variant_payload_return_copies() {
+        let sla = emit(
+            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> E { return E::S(format!(\"hi\")); }\nfn main() -> i32 { let e = make(); let r = match e { E::S(s) => greet(s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("return E::S(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_ok_return_copies() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<String, i32> { return Ok(format!(\"hi\")); }\nfn main() -> i32 { let r = match make() { Ok(s) => greet(s), Err(e) => e, }; println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("return Ok(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_ok_let_views() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r: Result<String, i32> = Ok(format!(\"hi\")); let v = match r { Ok(s) => greet(s), Err(e) => e, }; println!(\"v={}\", v); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("let r: Result<Str, i32> = Ok(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) });"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_ok_arg_views() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn take(r: Result<String, i32>) -> i32 { return match r { Ok(s) => greet(s), Err(e) => e, }; }\nfn main() -> i32 { let v = take(Ok(format!(\"hi\"))); println!(\"v={}\", v); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("take(Ok(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) }))"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_some_let_views() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let o: Option<String> = Some(format!(\"hi\")); let v = match o { Some(s) => greet(s), None => 0 - 1, }; println!(\"v={}\", v); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("let o: Option<Str> = Some(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) });"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_err_return_copies() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<i32, String> { return Err(format!(\"hi\")); }\nfn main() -> i32 { let v = match make() { Ok(n) => n, Err(s) => greet(s), }; println!(\"v={}\", v); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("return Err(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_slots_external_fn_param() {
+        // An imported fn's Str parameter coerces at the call site,
+        // from the parameter types the driver scanned from its .sla.
+        let mut pkg_symbols = HashMap::new();
+        pkg_symbols.insert(
+            ("s06pkg".to_string(), vec!["greeter".to_string()]),
+            vec![crate::driver::SlaFnSig {
+                name: "ext_greet".to_string(),
+                params: Some(vec!["String".to_string()]),
+            }],
+        );
+        let krate = Crate {
+            modules: vec![LoadedModule {
+                path: Vec::new(),
+                items: parse_source(
+                    "use s06pkg::greeter::ext_greet;\nfn main() -> i32 { let r = ext_greet(format!(\"hi\")); println!(\"r={}\", r); return 0; }",
+                )
+                .unwrap()
+                .items,
+                file_path: PathBuf::new(),
+                dir: PathBuf::new(),
+            }],
+            packages: vec![Package {
+                name: "s06pkg".to_string(),
+                root: PathBuf::new(),
+            }],
+            pkg_symbols,
+        };
+        let sla = emit_sla_crate(&krate).unwrap();
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("ext_greet(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            "{sla}"
+        );
+        assert!(sla.contains("@import \"s06pkg/greeter.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn str_slots_ok_in_while_cond_still_loud() {
+        // A coercion needed inside a per-iteration `while` condition
+        // cannot hoist, so lowering rejects loudly instead of guessing
+        // (same rule as S05's while-cond case).
+        let e = emit_err(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn take(r: Result<String, i32>) -> i32 { return match r { Ok(s) => greet(s), Err(e) => e, }; }\nfn main() -> i32 { let n = 0; while take(Ok(format!(\"hi\"))) == 0 { return 0; } return 0; }",
         );
         assert!(e.contains("bind it to a `let` first"), "{e}");
     }

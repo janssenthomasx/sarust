@@ -50,15 +50,30 @@ pub struct Package {
     pub root: PathBuf,
 }
 
+/// A `fn` declaration scanned from a package `.sla` file: its name
+/// plus its parameter types, translated to rust2asm (.rsa) spellings
+/// at scan time (SLA `Str` -> `String`, SLA `&Str` -> `&str`; an SLA
+/// raw-`String` parameter has no .rsa spelling that wants a view, so
+/// it becomes the `__sla_raw_string` sentinel, which no str check
+/// accepts). `params` is None when the declaration line cannot be
+/// parsed (e.g. a multi-line signature): the fn is still known by
+/// name, but its call sites are not coerced (S05 behaviour).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlaFnSig {
+    pub name: String,
+    pub params: Option<Vec<String>>,
+}
+
 /// A whole crate: every loaded module plus the registered packages
 /// and the `.sla` symbols scanned for package-module references.
 #[derive(Debug, Clone, Default)]
 pub struct Crate {
     pub modules: Vec<LoadedModule>,
     pub packages: Vec<Package>,
-    /// (package, module path segments) -> `fn` names declared at the
-    /// top of that package's `<mod>.sla` file.
-    pub pkg_symbols: HashMap<(String, Vec<String>), Vec<String>>,
+    /// (package, module path segments) -> `fn` declarations scanned
+    /// from the top of that package's `<mod>.sla` file (names plus
+    /// parameter types, translated to .rsa spellings).
+    pub pkg_symbols: HashMap<(String, Vec<String>), Vec<SlaFnSig>>,
 }
 
 /// Lower an entry `.rsa` file (plus its module tree and Cargo.toml)
@@ -385,9 +400,9 @@ fn read_sa_mod_package(dir: &Path) -> RsaResult<String> {
 
 /// For every package `use` across the crate, resolve the referenced
 /// `.sla` module file under the package root and scan its top-level
-/// `fn` names into `pkg_symbols`. A missing module file or an
-/// unknown package is loud here, at load time — not a silent skip
-/// that only surfaces as an SLA build error.
+/// `fn` declarations (names + parameter types) into `pkg_symbols`.
+/// A missing module file or an unknown package is loud here, at load
+/// time — not a silent skip that only surfaces as an SLA build error.
 fn scan_package_uses(krate: &mut Crate) -> RsaResult<()> {
     let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
     for m in &krate.modules {
@@ -426,7 +441,7 @@ fn scan_package_uses(krate: &mut Crate) -> RsaResult<()> {
             .clone();
         // Longest reading first: `pkg::a::b` as module a/b, else as
         // module a + item b. The module file must exist either way.
-        let mut scanned: Option<(Vec<String>, Vec<String>)> = None;
+        let mut scanned: Option<(Vec<String>, Vec<SlaFnSig>)> = None;
         for take in (1..=segs.len()).rev() {
             let mod_segs = &segs[..take];
             let mut rel = PathBuf::new();
@@ -456,11 +471,15 @@ fn scan_package_uses(krate: &mut Crate) -> RsaResult<()> {
     Ok(())
 }
 
-/// Top-level `fn name(` declarations in an `.sla` file. Only the
-/// declaration line shape is matched (`fn` at line start, allowing
-/// leading whitespace); bodies are not parsed.
-fn scan_sla_fns(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// Top-level `fn name(params)` declarations in an `.sla` file, with
+/// their parameter types translated to .rsa spellings (see
+/// `translate_sla_ty`). Only the declaration line shape is matched
+/// (`fn` at line start, allowing leading whitespace); bodies are not
+/// parsed. A declaration whose parameter list does not close on its
+/// line (multi-line signature) still yields its name, with
+/// `params: None`.
+fn scan_sla_fns(text: &str) -> Vec<SlaFnSig> {
+    let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim_start();
         let Some(rest) = line.strip_prefix("fn ") else {
@@ -470,11 +489,108 @@ fn scan_sla_fns(text: &str) -> Vec<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
-        if !name.is_empty() && rest[name.len()..].trim_start().starts_with('(') {
-            names.push(name);
+        if name.is_empty() {
+            continue;
+        }
+        let after = rest[name.len()..].trim_start();
+        if !after.starts_with('(') {
+            continue;
+        }
+        let params = scan_sla_params(after);
+        out.push(SlaFnSig { name, params });
+    }
+    out
+}
+
+/// Parameter types of one `.sla` fn declaration, from the opening
+/// paren onward, translated to .rsa spellings. None when the list
+/// does not close on this line or a parameter has no `name: Type`
+/// shape.
+fn scan_sla_params(after: &str) -> Option<Vec<String>> {
+    let mut depth = 0usize;
+    let mut end = None;
+    for (i, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
         }
     }
-    names
+    let inner = &after[1..end?];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut params = Vec::new();
+    for p in split_top_level_commas(inner) {
+        let (_, ty) = p.split_once(':')?;
+        params.push(translate_sla_ty(ty.trim()));
+    }
+    Some(params)
+}
+
+/// Split on top-level commas (commas inside `<...>` do not split).
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Split `Base<Arg, ...>` into (base, args) on top-level commas;
+/// None for a non-generic type.
+fn split_sla_generic(norm: &str) -> Option<(String, Vec<String>)> {
+    let lt = norm.find('<')?;
+    if !norm.ends_with('>') {
+        return None;
+    }
+    let base = norm[..lt].to_string();
+    let inner = &norm[lt + 1..norm.len() - 1];
+    Some((base, split_top_level_commas(inner)))
+}
+
+/// Translate one SLA type spelling to the .rsa spelling the
+/// frontend's str checks understand: `Str` -> `String`, `&Str` ->
+/// `&str`; SLA raw `String` (a parameter that takes a raw String, no
+/// view) -> the `__sla_raw_string` sentinel, which no str check
+/// accepts (probed 2026-12-06: SLA accepts `String` params and a raw
+/// `format!` result passes directly, so it must never be coerced).
+/// Generics translate recursively (`Result<Str, i32>` ->
+/// `Result<String, i32>`); anything else passes through verbatim.
+fn translate_sla_ty(ty: &str) -> String {
+    let norm: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some((base, args)) = split_sla_generic(&norm) {
+        let inner: Vec<String> = args.iter().map(|a| translate_sla_ty(a)).collect();
+        return format!("{base}<{}>", inner.join(", "));
+    }
+    match norm.as_str() {
+        "Str" => "String".to_string(),
+        "&Str" => "&str".to_string(),
+        "String" | "&String" => "__sla_raw_string".to_string(),
+        _ => norm,
+    }
 }
 
 #[cfg(test)]
@@ -547,7 +663,64 @@ mod tests {
                 .pkg_symbols
                 .get(&("greet".to_string(), vec!["hello".to_string()]))
                 .unwrap(),
-            &vec!["greet_answer".to_string()]
+            &vec![SlaFnSig {
+                name: "greet_answer".to_string(),
+                params: Some(vec![]),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_sla_fn_param_types() {
+        // S06 fix (muse 35183): external-fn parameter types are
+        // scanned from the .sla declaration and translated to .rsa
+        // spellings, so call sites can coerce String->Str. A raw
+        // SLA `String` parameter must never coerce (probed: a raw
+        // `format!` result passes directly), and a multi-line
+        // signature yields its name with unknown params.
+        let dir = tmp_crate("pkgscan");
+        write_file(
+            &dir.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\ns06pkg = { path = \"../s06pkg\" }\n",
+        );
+        write_file(&dir.join("s06pkg/sa.mod"), "package \"s06pkg\"\n");
+        write_file(
+            &dir.join("s06pkg/greeter.sla"),
+            "fn ext_greet(s: Str) -> i32 {\n    return 0;\n}\nfn raw(s: String) -> i32 {\n    return 0;\n}\nfn mixed(r: Result<Str, i32>, o: Option<Str>) -> i32 {\n    return 0;\n}\nfn multi(\n    a: Str,\n    b: i32,\n) -> i32 {\n    return 0;\n}\n",
+        );
+        write_file(
+            &dir.join("app/src/main.rsa"),
+            "use s06pkg::greeter::ext_greet;\nfn main() -> i32 { return ext_greet(\"hi\"); }\n",
+        );
+        let krate = load_crate(&dir.join("app/src/main.rsa")).unwrap();
+        let fns = krate
+            .pkg_symbols
+            .get(&("s06pkg".to_string(), vec!["greeter".to_string()]))
+            .unwrap();
+        assert_eq!(
+            fns,
+            &vec![
+                SlaFnSig {
+                    name: "ext_greet".to_string(),
+                    params: Some(vec!["String".to_string()]),
+                },
+                SlaFnSig {
+                    name: "raw".to_string(),
+                    params: Some(vec!["__sla_raw_string".to_string()]),
+                },
+                SlaFnSig {
+                    name: "mixed".to_string(),
+                    params: Some(vec![
+                        "Result<String, i32>".to_string(),
+                        "Option<String>".to_string(),
+                    ]),
+                },
+                SlaFnSig {
+                    name: "multi".to_string(),
+                    params: None,
+                },
+            ]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
