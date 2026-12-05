@@ -92,7 +92,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     for m in &krate.modules {
         for item in &m.items {
             if let Item::Fn(f) = item {
-                cx.scan_fn(f);
+                cx.scan_fn(f, &m.path);
             }
         }
     }
@@ -156,9 +156,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_print {
         out.push_str("@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n");
     }
-    if cx.uses_format {
+    if cx.uses_format || cx.uses_str {
         // format! yields String; printing a String variable needs the
-        // STRING_BUF_AS_STR macro, which arrives via str.sla.
+        // STRING_BUF_AS_STR macro, which arrives via str.sla. A Str ==
+        // Str comparison also lowers to str_equal, which is defined
+        // in str.sla (S07 fix, muse 34135).
         out.push_str("@import \"sla_std/str.sla\"\n");
     }
     if cx.uses_args {
@@ -180,7 +182,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         out.push_str(&format!("@import \"{imp}\"\n"));
     }
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
-        || cx.uses_vec || !pkg_imports.is_empty()
+        || cx.uses_vec || cx.uses_str || !pkg_imports.is_empty()
     {
         out.push('\n');
     }
@@ -274,6 +276,9 @@ struct Cx {
     uses_option: bool,
     uses_result: bool,
     uses_vec: bool,
+    /// Set when a Str == Str / != comparison lowers to `str_equal`
+    /// (S07 fix, muse 34135): `sla_std/str.sla` must be imported.
+    uses_str: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -324,6 +329,7 @@ impl Cx {
             uses_option: false,
             uses_result: false,
             uses_vec: false,
+            uses_str: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -919,7 +925,7 @@ impl Cx {
         }
     }
 
-    fn scan_fn(&mut self, f: &FnItem) {
+    fn scan_fn(&mut self, f: &FnItem, cur: &[String]) {
         for (_, pty) in &f.params {
             self.scan_ty(pty);
         }
@@ -928,6 +934,132 @@ impl Cx {
         }
         for s in &f.body {
             self.scan_stmt(s);
+        }
+        // S07 fix: a Str == Str / != comparison lowers to
+        // `str_equal`, which lives in sla_std/str.sla - import it
+        // when one is present.
+        let kinds = collect_local_strs(f, cur, self);
+        for s in &f.body {
+            self.scan_str_eq_stmt(s, &kinds, cur);
+        }
+    }
+
+    fn scan_str_eq_stmt(
+        &mut self,
+        s: &Stmt,
+        kinds: &HashMap<String, StrKind>,
+        cur: &[String],
+    ) {
+        match s {
+            Stmt::Let { init, .. } => {
+                if let Some(e) = init {
+                    self.scan_str_eq_expr(e, kinds, cur);
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    self.scan_str_eq_expr(e, kinds, cur);
+                }
+            }
+            Stmt::Expr(e) => self.scan_str_eq_expr(e, kinds, cur),
+        }
+    }
+
+    fn scan_str_eq_expr(
+        &mut self,
+        e: &Expr,
+        kinds: &HashMap<String, StrKind>,
+        cur: &[String],
+    ) {
+        match e {
+            Expr::Binary(op, l, r) => {
+                if (op == "==" || op == "!=")
+                    && expr_str_kind(l, kinds, cur, self) == Some(StrKind::Str)
+                    && expr_str_kind(r, kinds, cur, self) == Some(StrKind::Str)
+                {
+                    self.uses_str = true;
+                }
+                self.scan_str_eq_expr(l, kinds, cur);
+                self.scan_str_eq_expr(r, kinds, cur);
+            }
+            Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+                self.scan_str_eq_expr(func, kinds, cur);
+                for a in args {
+                    self.scan_str_eq_expr(a, kinds, cur);
+                }
+            }
+            Expr::Unary(_, x)
+            | Expr::Deref(x)
+            | Expr::Ref { inner: x, .. }
+            | Expr::Field { recv: x, .. }
+            | Expr::Cast(x, _)
+            | Expr::Try(x) => self.scan_str_eq_expr(x, kinds, cur),
+            Expr::Index { recv, idx } => {
+                self.scan_str_eq_expr(recv, kinds, cur);
+                self.scan_str_eq_expr(idx, kinds, cur);
+            }
+            Expr::Range(l, r) => {
+                self.scan_str_eq_expr(l, kinds, cur);
+                self.scan_str_eq_expr(r, kinds, cur);
+            }
+            Expr::Block(stmts) => {
+                for s in stmts {
+                    self.scan_str_eq_stmt(s, kinds, cur);
+                }
+            }
+            Expr::If { cond, then, els } => {
+                self.scan_str_eq_expr(cond, kinds, cur);
+                for s in then {
+                    self.scan_str_eq_stmt(s, kinds, cur);
+                }
+                if let Some(e) = els {
+                    self.scan_str_eq_expr(e, kinds, cur);
+                }
+            }
+            Expr::While { cond, body } => {
+                self.scan_str_eq_expr(cond, kinds, cur);
+                for s in body {
+                    self.scan_str_eq_stmt(s, kinds, cur);
+                }
+            }
+            Expr::For { iter, body, .. } => {
+                self.scan_str_eq_expr(iter, kinds, cur);
+                for s in body {
+                    self.scan_str_eq_stmt(s, kinds, cur);
+                }
+            }
+            Expr::Loop(stmts) => {
+                for s in stmts {
+                    self.scan_str_eq_stmt(s, kinds, cur);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.scan_str_eq_expr(scrutinee, kinds, cur);
+                for arm in arms {
+                    for s in &arm.stmts {
+                        self.scan_str_eq_stmt(s, kinds, cur);
+                    }
+                    if let Some(t) = &arm.tail {
+                        self.scan_str_eq_expr(t, kinds, cur);
+                    }
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, fexpr) in fields {
+                    self.scan_str_eq_expr(fexpr, kinds, cur);
+                }
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.scan_str_eq_expr(a, kinds, cur);
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.scan_str_eq_expr(x, kinds, cur);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1294,6 +1426,193 @@ fn collect_locals_expr(e: &Expr, out: &mut HashSet<String>) {
     }
 }
 
+/// What the frontend can prove about a value's string representation
+/// (S07 fix, muse 34135). `.rsa` `String`/`&str` map to SLA `Str`,
+/// but a string literal or a `format!` result is a raw SLA String,
+/// and the two do not interoperate (S05). `==`/`!=` on strings must
+/// lower to a content comparison (`str_eq` for raw, `str_equal` for
+/// Str); anything unprovable is loudly rejected, never silently
+/// compared by handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StrKind {
+    /// Raw SLA String: a string literal or a `format!` result.
+    Raw,
+    /// SLA `Str`: an annotated `String` / `&str` binding, param, or
+    /// fn return.
+    Str,
+}
+
+/// A `.rsa` type string names a Str value iff it normalizes to
+/// `String` or `&str` (map_ty maps both to SLA `Str`).
+fn ty_is_str(ty: &str) -> bool {
+    matches!(norm_ty(ty).as_str(), "String" | "&str")
+}
+
+/// Prove the string kind of an expression, if the frontend can:
+/// string literals and `format!` results are raw Strings; a bare
+/// local takes its recorded kind; a call to a fn declared to return
+/// `String`/`&str` is Str; a cast to `String`/`&str` is Str. Anything
+/// else (fields, indexing, method results, `?`, match bindings, ...)
+/// is unprovable here and yields None - the `==`/`!=` arm rejects
+/// loudly rather than guessing. `for` vars and match bindings get no
+/// entry either (their element/payload type is not tracked).
+fn expr_str_kind(
+    e: &Expr,
+    local_strs: &HashMap<String, StrKind>,
+    cur: &[String],
+    cx: &Cx,
+) -> Option<StrKind> {
+    match e {
+        Expr::Str(_) => Some(StrKind::Raw),
+        Expr::BuiltinPrint { name, .. } if name == "format" => Some(StrKind::Raw),
+        Expr::Path(p) if !p.contains("::") => local_strs.get(p).copied(),
+        Expr::Call { func, .. } => {
+            if let Expr::Path(p) = func.as_ref() {
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if let Some(Some(ret)) = cx.fn_ret(&mangled) {
+                        if ty_is_str(&ret) {
+                            return Some(StrKind::Str);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Expr::Cast(_, ty) => {
+            if ty_is_str(ty) {
+                Some(StrKind::Str)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Per-fn map of locals the frontend can prove are strings (S07 fix):
+/// params and `let`s annotated `String`/`&str` are Str; unannotated
+/// `let`s inherit the kind of their initializer (`let b = a`
+/// propagates). Nested `let`s inside if/while/for/match bodies are
+/// walked the same way as `collect_locals`. Shadowing is rejected by
+/// the SLA checker anyway (own-mut-probe P5), so a flat map is enough.
+fn collect_local_strs(f: &FnItem, cur: &[String], cx: &Cx) -> HashMap<String, StrKind> {
+    let mut out: HashMap<String, StrKind> = HashMap::new();
+    for (name, pty) in &f.params {
+        if ty_is_str(pty) {
+            out.insert(name.clone(), StrKind::Str);
+        }
+    }
+    collect_local_strs_stmts(&f.body, &mut out, cur, cx);
+    out
+}
+
+fn collect_local_strs_stmts(
+    stmts: &[Stmt],
+    out: &mut HashMap<String, StrKind>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, ty, init, .. } => {
+                if let Some(t) = ty {
+                    if ty_is_str(t) {
+                        out.insert(name.clone(), StrKind::Str);
+                    } else {
+                        out.remove(name);
+                    }
+                } else if let Some(e) = init {
+                    match expr_str_kind(e, out, cur, cx) {
+                        Some(k) => {
+                            out.insert(name.clone(), k);
+                        }
+                        None => {
+                            out.remove(name);
+                        }
+                    }
+                }
+                if let Some(e) = init {
+                    collect_local_strs_expr(e, out, cur, cx);
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    collect_local_strs_expr(e, out, cur, cx);
+                }
+            }
+            Stmt::Expr(e) => collect_local_strs_expr(e, out, cur, cx),
+        }
+    }
+}
+
+fn collect_local_strs_expr(
+    e: &Expr,
+    out: &mut HashMap<String, StrKind>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    match e {
+        Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+            collect_local_strs_expr(func, out, cur, cx);
+            for a in args {
+                collect_local_strs_expr(a, out, cur, cx);
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } | Expr::Range(l, r) => {
+            collect_local_strs_expr(l, out, cur, cx);
+            collect_local_strs_expr(r, out, cur, cx);
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => collect_local_strs_expr(x, out, cur, cx),
+        Expr::Block(stmts) => collect_local_strs_stmts(stmts, out, cur, cx),
+        Expr::If { cond, then, els } => {
+            collect_local_strs_expr(cond, out, cur, cx);
+            collect_local_strs_stmts(then, out, cur, cx);
+            if let Some(e) = els {
+                collect_local_strs_expr(e, out, cur, cx);
+            }
+        }
+        Expr::While { cond, body } => {
+            collect_local_strs_expr(cond, out, cur, cx);
+            collect_local_strs_stmts(body, out, cur, cx);
+        }
+        Expr::For { iter, body, .. } => {
+            collect_local_strs_expr(iter, out, cur, cx);
+            collect_local_strs_stmts(body, out, cur, cx);
+        }
+        Expr::Loop(stmts) => collect_local_strs_stmts(stmts, out, cur, cx),
+        Expr::Match { scrutinee, arms } => {
+            collect_local_strs_expr(scrutinee, out, cur, cx);
+            for arm in arms {
+                collect_local_strs_stmts(&arm.stmts, out, cur, cx);
+                if let Some(t) = &arm.tail {
+                    collect_local_strs_expr(t, out, cur, cx);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fexpr) in fields {
+                collect_local_strs_expr(fexpr, out, cur, cx);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                collect_local_strs_expr(a, out, cur, cx);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                collect_local_strs_expr(x, out, cur, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
@@ -1302,6 +1621,8 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         )));
     }
     let locals = collect_locals(f);
+    // S07 fix: which locals the frontend can prove are strings.
+    let local_strs = collect_local_strs(f, cur, cx);
     let mut s = String::new();
     s.push_str("fn ");
     s.push_str(mangled);
@@ -1327,7 +1648,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     s.push_str(" {\n");
     let in_main = mangled == "main";
     for stmt in &f.body {
-        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, cx)?);
+        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
     }
     let ends_returning = match f.body.last() {
         Some(Stmt::Return(_)) => true,
@@ -1358,6 +1679,7 @@ fn lower_stmt(
     fname: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
@@ -1374,7 +1696,7 @@ fn lower_stmt(
                 s.push_str(&map_ty(t, &format!("fn '{fname}'"), cur, cx)?);
             }
             s.push_str(" = ");
-            s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, cx)?);
+            s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
             s.push_str(";\n");
             Ok(s)
         }
@@ -1383,7 +1705,7 @@ fn lower_stmt(
             match e {
                 Some(x) => {
                     s.push(' ');
-                    s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?);
+                    s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
                 }
                 None => {
                     if is_int_ty(ret_ty) {
@@ -1394,7 +1716,7 @@ fn lower_stmt(
             s.push_str(";\n");
             Ok(s)
         }
-        Stmt::Expr(e) => lower_expr_stmt(e, ind, in_main, ret_ty, fname, cur, locals, cx),
+        Stmt::Expr(e) => lower_expr_stmt(e, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx),
     }
 }
 
@@ -1407,6 +1729,7 @@ fn lower_expr_stmt(
     fname: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
@@ -1428,13 +1751,13 @@ fn lower_expr_stmt(
                     }
                     return Ok(format!(
                         "{pad}return {};\n",
-                        lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ));
                 }
             }
             Ok(format!(
                 "{pad}{};\n",
-                lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+                lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             ))
         }
         // `f()?;` lowers through the same match expansion as value
@@ -1444,16 +1767,16 @@ fn lower_expr_stmt(
         // is about written `match`, not the `?` expansion.
         Expr::Try(_) => Ok(format!(
             "{pad}{};\n",
-            lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+            lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
         Expr::If { cond, then, els } => Ok(format!(
             "{pad}{};\n",
-            lower_if(cond, then, els, ind, in_main, ret_ty, fname, cur, locals, cx)?
+            lower_if(cond, then, els, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx)?
         )),
         Expr::While { cond, body } => {
-            let mut s = format!("{pad}while {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, cx)?);
+            let mut s = format!("{pad}while {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
             for st in body {
-                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
+                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
             }
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
@@ -1462,7 +1785,7 @@ fn lower_expr_stmt(
             "in fn '{fname}': `loop` lowering lands in M4 (no `break` in the M0 parser)"
         ))),
         Expr::For { var, iter, body } => lower_for(
-            var, iter, body, ind, in_main, ret_ty, fname, cur, locals, cx,
+            var, iter, body, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx,
         ),
         Expr::Block(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': bare block as a statement is not in the M1 preview slice"
@@ -1479,12 +1802,12 @@ fn lower_expr_stmt(
             Ok(format!(
                 "{}{};\n",
                 pad,
-                lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+                lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             ))
         }
         _ => Ok(format!(
             "{pad}{};\n",
-            lower_expr(e, in_main, fname, ret_ty, cur, locals, cx)?
+            lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
     }
 }
@@ -1511,6 +1834,7 @@ fn lower_for(
     fname: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
@@ -1518,17 +1842,17 @@ fn lower_for(
         Expr::Range(lo, hi) => {
             let mut s = format!(
                 "{pad}for {var} in {}..{} {{\n",
-                lower_expr(lo, in_main, fname, ret_ty, cur, locals, cx)?,
-                lower_expr(hi, in_main, fname, ret_ty, cur, locals, cx)?
+                lower_expr(lo, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                lower_expr(hi, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             );
             for st in body {
-                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
+                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
             }
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
         Expr::Path(_) | Expr::Field { .. } => {
-            let iter_s = lower_expr(iter, in_main, fname, ret_ty, cur, locals, cx)?;
+            let iter_s = lower_expr(iter, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
             let mut idx = format!("__m3_{var}_idx");
             let mut n = 2;
             while locals.contains(&idx) {
@@ -1538,7 +1862,7 @@ fn lower_for(
             let mut s = format!("{pad}for {idx} in 0..len({iter_s}) {{\n");
             s.push_str(&format!("{pad}    let {var} = {iter_s}[{idx}];\n"));
             for st in body {
-                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
+                s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
             }
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
@@ -1562,12 +1886,13 @@ fn lower_if(
     fname: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
-    let mut s = format!("if {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, cx)?);
+    let mut s = format!("if {} {{\n", lower_expr(cond, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
     for st in then {
-        s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
+        s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
     }
     s.push_str(&format!("{pad}}}"));
     if let Some(el) = els {
@@ -1575,7 +1900,7 @@ fn lower_if(
             Expr::Block(stmts) => {
                 s.push_str(" else {\n");
                 for st in stmts {
-                    s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, cx)?);
+                    s.push_str(&lower_stmt(st, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
                 }
                 s.push_str(&format!("{pad}}}"));
             }
@@ -1585,7 +1910,7 @@ fn lower_if(
                 els: e2,
             } => {
                 s.push_str(" else ");
-                s.push_str(&lower_if(c2, t2, e2, ind, in_main, ret_ty, fname, cur, locals, cx)?);
+                s.push_str(&lower_if(c2, t2, e2, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
             }
             _ => {
                 return Err(RsaError::lower(format!(
@@ -1605,6 +1930,7 @@ fn lower_expr(
     ret_ty: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     match e {
@@ -1670,7 +1996,7 @@ fn lower_expr(
                 Ok(format!(
                     "{}({})",
                     p,
-                    lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, cx)?
+                    lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                 ))
             }
             Expr::Path(p) if p.contains("::") => {
@@ -1697,19 +2023,19 @@ fn lower_expr(
                     return Ok(format!(
                         "{}({})",
                         v,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ));
                 }
                 match cx.resolve_name(cur, p) {
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
                         mangled,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
                 }
@@ -1722,12 +2048,12 @@ fn lower_expr(
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
                         mangled,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Err(_) => Err(RsaError::lower(format!(
                         "in fn '{fname}': unresolved function '{p}' (not an item or import in scope)"
@@ -1760,7 +2086,7 @@ fn lower_expr(
                     "in fn '{fname}': method '.{name}()' is not on the M3 Vec whitelist (SLA Vec surface: push/pop/remove/len only; see m3-vec-probe/REPORT.md)"
                 )));
             }
-            let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, cx)?;
+            let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
             match name.as_str() {
                 "push" => {
                     if args.len() != 1 {
@@ -1770,7 +2096,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.push({})",
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "pop" => {
@@ -1789,7 +2115,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.remove({})",
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, cx)?
+                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "len" => {
@@ -1805,35 +2131,87 @@ fn lower_expr(
         }
         Expr::Field { recv, name } => Ok(format!(
             "{}.{}",
-            lower_expr(recv, in_main, fname, ret_ty, cur, locals, cx)?,
+            lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
             name
         )),
         Expr::Index { recv, idx } => Ok(format!(
             "{}[{}]",
-            lower_expr(recv, in_main, fname, ret_ty, cur, locals, cx)?,
-            lower_expr(idx, in_main, fname, ret_ty, cur, locals, cx)?
+            lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+            lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
         Expr::Ref { .. } | Expr::Deref(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': borrow/deref lowering lands in M4"
         ))),
         Expr::Unary(op, x) => Ok(format!(
             "({op}{})",
-            lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?
+            lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
-        Expr::Binary(op, l, r) => Ok(format!(
-            "({} {op} {})",
-            lower_expr(l, in_main, fname, ret_ty, cur, locals, cx)?,
-            lower_expr(r, in_main, fname, ret_ty, cur, locals, cx)?
-        )),
+        Expr::Binary(op, l, r) => {
+            // S07 fix (muse 34135): SLA `==` on strings compares
+            // handles, so a string `==`/`!=` must lower to a content
+            // comparison - `str_eq` for raw Strings, `str_equal`
+            // for Str. Anything the frontend cannot prove a string
+            // is loudly rejected instead of silently comparing
+            // handles (or mixing raw String with Str, which do not
+            // interoperate - S05). Non-string operands pass through
+            // verbatim, as before.
+            if op == "==" || op == "!=" {
+                let kl = expr_str_kind(l, local_strs, cur, cx);
+                let kr = expr_str_kind(r, local_strs, cur, cx);
+                match (kl, kr) {
+                    (Some(StrKind::Raw), Some(StrKind::Raw)) => {
+                        let call = format!(
+                            "str_eq({}, {})",
+                            lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                            lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        );
+                        if op == "==" {
+                            Ok(format!("({call})"))
+                        } else {
+                            Ok(format!("(!{call})"))
+                        }
+                    }
+                    (Some(StrKind::Str), Some(StrKind::Str)) => {
+                        let call = format!(
+                            "str_equal({}, {})",
+                            lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                            lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        );
+                        if op == "==" {
+                            Ok(format!("({call})"))
+                        } else {
+                            Ok(format!("(!{call})"))
+                        }
+                    }
+                    (Some(_), Some(_)) => Err(RsaError::lower(format!(
+                        "in fn '{fname}': string '{op}' with mixed String/Str operands: one side is a raw String and the other a Str (they do not interoperate - see S05); compare values of the same string form"
+                    ))),
+                    (Some(_), None) | (None, Some(_)) => Err(RsaError::lower(format!(
+                        "in fn '{fname}': string '{op}' against a non-string operand: the other side cannot be proven a string (string '{op}' lowers to a content comparison only when both sides are proven strings - S07 fix, muse 34135)"
+                    ))),
+                    (None, None) => Ok(format!(
+                        "({} {op} {})",
+                        lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                        lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                    )),
+                }
+            } else {
+                Ok(format!(
+                    "({} {op} {})",
+                    lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                    lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                ))
+            }
+        }
         Expr::Range(..) => Err(RsaError::lower(format!(
             "in fn '{fname}': range 'a..b' only lowers as a for-loop iterable in M3"
         ))),
         Expr::Cast(x, ty) => Ok(format!(
             "({} as {})",
-            lower_expr(x, in_main, fname, ret_ty, cur, locals, cx)?,
+            lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
             map_ty(ty, &format!("fn '{fname}'"), cur, cx)?
         )),
-        Expr::Try(inner) => lower_try(inner, in_main, fname, ret_ty, cur, locals, cx),
+        Expr::Try(inner) => lower_try(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx),
         Expr::Block(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': block as a value is not in the M1 preview slice"
         ))),
@@ -1846,17 +2224,17 @@ fn lower_expr(
         Expr::Match { scrutinee, arms } => {
             let mut s = format!(
                 "match {} {{\n",
-                lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, cx)?
+                lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             );
             for arm in arms {
                 s.push_str("    ");
                 s.push_str(&lower_pattern(&arm.pattern, cur, cx, fname)?);
                 s.push_str(" => { ");
                 for st in &arm.stmts {
-                    s.push_str(&lower_stmt(st, 0, in_main, ret_ty, fname, cur, locals, cx)?);
+                    s.push_str(&lower_stmt(st, 0, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
                 }
                 if let Some(tail) = &arm.tail {
-                    s.push_str(&lower_expr(tail, in_main, fname, ret_ty, cur, locals, cx)?);
+                    s.push_str(&lower_expr(tail, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
                     s.push(' ');
                 }
                 s.push_str("},\n");
@@ -1865,10 +2243,10 @@ fn lower_expr(
             Ok(s)
         }
         Expr::StructLit { name, fields } => {
-            lower_struct_lit(name, fields, in_main, fname, ret_ty, cur, locals, cx)
+            lower_struct_lit(name, fields, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
         Expr::BuiltinPrint { name, args } => {
-            lower_builtin_print(name, args, in_main, fname, ret_ty, cur, locals, cx)
+            lower_builtin_print(name, args, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
         Expr::Tuple(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': tuple lowering lands in M2"
@@ -1887,11 +2265,12 @@ fn lower_args(
     ret_ty: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let mut parts = Vec::new();
     for a in args {
-        parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, cx)?);
+        parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
     }
     Ok(parts.join(", "))
 }
@@ -1911,6 +2290,7 @@ fn lower_try(
     ret_ty: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     if in_main {
@@ -1947,7 +2327,7 @@ fn lower_try(
             }
         }
     }
-    let inner_s = lower_expr(inner, in_main, fname, ret_ty, cur, locals, cx)?;
+    let inner_s = lower_expr(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
     Ok(format!(
         "match {inner_s} {{\n    Ok(v) => {{ v }},\n    Err(e) => {{ return Err(e); }},\n}}"
     ))
@@ -1964,6 +2344,7 @@ fn lower_struct_lit(
     ret_ty: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     let mangled = match cx.resolve_name(cur, name) {
@@ -2008,7 +2389,7 @@ fn lower_struct_lit(
         }
         s.push_str(&format!(
             "{fname2}: {}",
-            lower_expr(fexpr, in_main, fname, ret_ty, cur, locals, cx)?
+            lower_expr(fexpr, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         ));
     }
     if declared.len() != fields.len() {
@@ -2086,6 +2467,7 @@ fn lower_builtin_print(
     ret_ty: &str,
     cur: &[String],
     locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
     match name {
@@ -2094,7 +2476,7 @@ fn lower_builtin_print(
             let mut s = format!("{name}(\"{fmt}\"");
             for a in rest {
                 s.push_str(", ");
-                s.push_str(&lower_expr(a, in_main, fname, ret_ty, cur, locals, cx)?);
+                s.push_str(&lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
             }
             s.push(')');
             Ok(s)
@@ -2585,5 +2967,106 @@ mod tests {
         );
         let e = emit_sla_crate(&k).unwrap_err();
         assert!(e.to_string().contains("has no item 'nope'"), "{e}");
+    }
+
+    // --- S07 fix: string == / != lowers to a content comparison ---
+
+    fn emit_err(src: &str) -> String {
+        emit_sla(&parse_source(src).unwrap()).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn str_eq_raw_raw() {
+        let sla = emit(
+            "fn main() -> i32 { let a = \"abc\"; let b = \"abc\"; if a == b { println!(\"eq\"); } else { println!(\"ne\"); } return 0; }",
+        );
+        assert!(sla.contains("str_eq(a, b)"), "{sla}");
+        assert!(!sla.contains("(a == b)"), "{sla}");
+        // No Str value anywhere, so no str.sla import.
+        assert!(!sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn str_ne_raw_raw() {
+        let sla = emit(
+            "fn main() -> i32 { let a = \"abc\"; let b = \"abd\"; if a != b { println!(\"ne\"); } else { println!(\"eq\"); } return 0; }",
+        );
+        assert!(sla.contains("(!str_eq(a, b))"), "{sla}");
+    }
+
+    #[test]
+    fn str_eq_literals() {
+        let sla = emit(
+            "fn main() -> i32 { if \"abc\" == \"abc\" { println!(\"eq\"); } return 0; }",
+        );
+        assert!(sla.contains("str_eq(\"abc\", \"abc\")"), "{sla}");
+    }
+
+    #[test]
+    fn str_eq_format_result() {
+        let sla = emit(
+            "fn main() -> i32 { let m = format!(\"hi\"); if m == \"hi\" { println!(\"eq\"); } return 0; }",
+        );
+        assert!(sla.contains("str_eq(m, \"hi\")"), "{sla}");
+    }
+
+    #[test]
+    fn str_eq_let_chain() {
+        let sla = emit(
+            "fn main() -> i32 { let a = \"abc\"; let b = a; if b == \"abc\" { println!(\"eq\"); } return 0; }",
+        );
+        assert!(sla.contains("str_eq(b, \"abc\")"), "{sla}");
+    }
+
+    #[test]
+    fn str_equal_str_str() {
+        let sla = emit(
+            "fn eq2(s: String, t: String) -> i32 { if s == t { return 1; } return 0; }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("str_equal(s, t)"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+        assert!(!sla.contains("str_eq("), "{sla}");
+    }
+
+    #[test]
+    fn str_ne_str_str() {
+        let sla = emit(
+            "fn eq2(s: String, t: String) -> i32 { if s != t { return 1; } return 0; }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("(!str_equal(s, t))"), "{sla}");
+    }
+
+    #[test]
+    fn str_equal_fn_return() {
+        let sla = emit(
+            "fn g() -> String { return \"x\"; }\nfn h() -> String { return \"y\"; }\nfn main() -> i32 { if g() == h() { println!(\"eq\"); } return 0; }",
+        );
+        assert!(sla.contains("str_equal(g(), h())"), "{sla}");
+    }
+
+    #[test]
+    fn str_eq_mixed_rejects() {
+        let e = emit_err(
+            "fn f(s: String) -> i32 { if s == \"abc\" { return 1; } return 0; }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(e.contains("mixed String/Str operands"), "{e}");
+    }
+
+    #[test]
+    fn str_eq_str_int_rejects() {
+        let e = emit_err(
+            "fn main() -> i32 { let a = \"abc\"; if a == 1 { println!(\"x\"); } return 0; }",
+        );
+        assert!(e.contains("cannot be proven a string"), "{e}");
+    }
+
+    #[test]
+    fn str_eq_int_untouched() {
+        let sla = emit(
+            "fn main() -> i32 { let x = 0; if x == 0 { println!(\"z\"); } return 0; }",
+        );
+        assert!(sla.contains("if (x == 0) {"), "{sla}");
+        assert!(!sla.contains("str_eq"), "{sla}");
+        assert!(!sla.contains("str_equal"), "{sla}");
     }
 }

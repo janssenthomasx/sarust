@@ -1,0 +1,11 @@
+// S07 minim: equal contents compared with !=. Expect: run, "eq".
+fn main() -> i32 {
+    let a = "abc";
+    let b = "abc";
+    if a != b {
+        println!("ne");
+    } else {
+        println!("eq");
+    }
+    return 0;
+}

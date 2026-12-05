@@ -1,0 +1,9 @@
+// S07 minim: two literals compared directly. Expect: run, "eq".
+fn main() -> i32 {
+    if "abc" == "abc" {
+        println!("eq");
+    } else {
+        println!("ne");
+    }
+    return 0;
+}

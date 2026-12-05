@@ -1,0 +1,10 @@
+// S07 minim: format! result compared with a literal. Expect: run, "eq".
+fn main() -> i32 {
+    let m = format!("hi");
+    if m == "hi" {
+        println!("eq");
+    } else {
+        println!("ne");
+    }
+    return 0;
+}

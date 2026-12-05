@@ -1,0 +1,11 @@
+// S07 lowering-only: Str param == Str param lowers to str_equal + str.sla import.
+// Not run end-to-end: no genuine Str value can be passed today (S05 break).
+fn eq2(s: String, t: String) -> i32 {
+    if s == t {
+        return 1;
+    }
+    return 0;
+}
+fn main() -> i32 {
+    return 0;
+}
