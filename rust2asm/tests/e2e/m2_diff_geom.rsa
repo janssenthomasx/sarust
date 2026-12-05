@@ -1,0 +1,13 @@
+// corpus f_struct (muse 33735): Pt struct + field update.
+// Corpus original mutates in place (p.x += 1; p.y *= 2;) -- assignment
+// statements are not in the subset yet (M4), so the update is expressed
+// as a struct-literal rebuild, the form the M2 first slice supports.
+pub struct Pt {
+    x: i32,
+    y: i32,
+}
+
+pub fn f_struct(p: Pt) -> i32 {
+    let q = Pt { x: p.x + 1, y: p.y * 2 };
+    return q.x - q.y;
+}

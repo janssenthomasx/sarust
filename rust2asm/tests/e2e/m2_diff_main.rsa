@@ -1,0 +1,46 @@
+// rust2asm M2 diff batch (muse 33735): corpus f_match / f_struct /
+// f_parse-skeleton / f_cast-int, multi-file crate (mod/use, M2 step two).
+mod shape;
+mod geom;
+
+// corpus f_parse skeleton: the ? bind-then-Ok shape, with s.parse() and
+// map_err(closure) replaced by halve() -- parse + closure out of subset.
+fn halve(x: i32) -> Result<i32, i32> {
+    if x == 0 {
+        return Err(1);
+    } else {
+        return Ok(x / 2);
+    }
+}
+
+fn f_parse_num(x: i32) -> Result<i32, i32> {
+    let a = halve(x)?;
+    return Ok(a * 2);
+}
+
+// corpus f_cast, i64-only reduction: the f64 parameter is out of subset
+// (type f64 has no SLA mapping); the integer cast/bitwise core is kept,
+// with b: i64 in place of (2.5 as i32 as i64) == 2. Casts are parenthesized:
+// unparenthesized cast-then-binop is a registered frontend defect
+// (neg/minim_cast_binop.rsa); chained as-casts are split into two lets.
+fn f_cast_int(x: i64, b: i64) -> i64 {
+    let t = x as i32;
+    let a = t as i64;
+    return ((a ^ b) & 0xff) | ((a << 2) | (((b as u64) >> 1) as i64));
+}
+
+fn main() -> i32 {
+    let m = shape::f_match(shape::Shape::Point(1, 2));
+    println!("m={}", m);
+    let m0 = shape::f_match(shape::Shape::None);
+    println!("m0={}", m0);
+    let s = geom::f_struct(geom::Pt { x: 1, y: 2 });
+    println!("s={}", s);
+    let p = match f_parse_num(21) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("p={}", p);
+    let pe = match f_parse_num(0) { Ok(v) => v, Err(e) => 0 - e, };
+    println!("pe={}", pe);
+    let c = f_cast_int(0 - 3, 2);
+    println!("c={}", c);
+    return 0;
+}

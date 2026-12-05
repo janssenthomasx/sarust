@@ -1,0 +1,15 @@
+// corpus f_match (muse 33735): Shape enum + match.
+// Corpus original also has a struct variant Named { x, y } + a guard arm;
+// both are loud rejections in the current subset (see neg/), so this sample
+// covers the unit + tuple-variant arms only.
+pub enum Shape {
+    None,
+    Point(i32, i32),
+}
+
+pub fn f_match(s: Shape) -> i32 {
+    return match s {
+        Shape::None => 0,
+        Shape::Point(x, y) => x + y,
+    };
+}
