@@ -1,0 +1,10 @@
+// expect: assignment statements are rejected
+// P2: &mut whole-variable write-through. Parse fails on '*r = 2;' first,
+// so the borrow/deref lowering error is unreachable in this shape until M4.
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &mut x;
+    *r = 2;
+    println!("x={}", x);
+    return 0;
+}

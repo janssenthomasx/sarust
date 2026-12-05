@@ -1,0 +1,9 @@
+// expect: assignment statements are rejected
+// P1: let mut reassignment. Rejection is via the assignment surface (M4);
+// the mutability rule itself is untestable until assignment statements land.
+fn main() -> i32 {
+    let mut x = 1;
+    x = 2;
+    println!("x={}", x);
+    return 0;
+}

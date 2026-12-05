@@ -1,0 +1,7 @@
+// P6 positive: Copy scalar let-binding, both usable. Expect: run, x=5 y=5.
+fn main() -> i32 {
+    let x = 5;
+    let y = x;
+    println!("x={} y={}", x, y);
+    return 0;
+}

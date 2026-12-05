@@ -1,0 +1,10 @@
+// expect: assignment statements are rejected
+// N3: write through &. Same as P2: parse fails on '*r = 2;' before lowering
+// ever sees '&x'; the borrow/deref lowering error is unreachable until M4.
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    *r = 2;
+    println!("x={}", x);
+    return 0;
+}
