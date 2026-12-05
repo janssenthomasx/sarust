@@ -1,0 +1,12 @@
+// S05 main case: format! result (raw String) bound to a let, passed to &str param.
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let m = format!("hi");
+    let r = greet(m);
+    println!("r={}", r);
+    return 0;
+}

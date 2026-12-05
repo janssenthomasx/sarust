@@ -1,0 +1,12 @@
+// S05 contrast: &str-annotated let initialized by a literal, then passed to &str param.
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let s: &str = "hi";
+    let r = greet(s);
+    println!("r={}", r);
+    return 0;
+}

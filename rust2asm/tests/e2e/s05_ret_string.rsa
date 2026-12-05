@@ -1,0 +1,15 @@
+// S05 contrast (boundary): fn returning String via format!, result passed to &str param.
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn make() -> String {
+    return format!("hi");
+}
+
+fn main() -> i32 {
+    let r = greet(make());
+    println!("r={}", r);
+    return 0;
+}

@@ -156,12 +156,18 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_print {
         out.push_str("@import \"sa_std/io/print.sai\"\n@import \"sa_std/fmt.sai\"\n");
     }
-    if cx.uses_format || cx.uses_str {
+    if cx.uses_format || cx.uses_str || cx.uses_str_view {
         // format! yields String; printing a String variable needs the
         // STRING_BUF_AS_STR macro, which arrives via str.sla. A Str ==
         // Str comparison also lowers to str_equal, which is defined
-        // in str.sla (S07 fix, muse 34135).
+        // in str.sla (S07 fix, muse 34135). A String->Str view also
+        // names the Str struct (S05 fix, muse 34483).
         out.push_str("@import \"sla_std/str.sla\"\n");
+    }
+    if cx.uses_str_view {
+        // S05 fix (muse 34483): a String->Str view is built with the
+        // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
+        out.push_str("@import \"sa_std/string.sa\"\n");
     }
     if cx.uses_args {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
@@ -182,7 +188,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         out.push_str(&format!("@import \"{imp}\"\n"));
     }
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
-        || cx.uses_vec || cx.uses_str || !pkg_imports.is_empty()
+        || cx.uses_vec || cx.uses_str || cx.uses_str_view || !pkg_imports.is_empty()
     {
         out.push('\n');
     }
@@ -256,6 +262,10 @@ struct ItemInfo {
     vis: Vis,
     /// Declared return type (fns only; None means unit).
     ret: Option<String>,
+    /// Declared parameter types, in order (fns only; S05 fix, muse
+    /// 34483: call-site String->Str view coercion needs the callee's
+    /// parameter types at lowering time).
+    params: Vec<String>,
     /// Field names (structs only).
     fields: Vec<String>,
 }
@@ -279,6 +289,10 @@ struct Cx {
     /// Set when a Str == Str / != comparison lowers to `str_equal`
     /// (S07 fix, muse 34135): `sla_std/str.sla` must be imported.
     uses_str: bool,
+    /// Set when a String->Str view is emitted (S05 fix, muse 34483):
+    /// `sa_std/string.sa` must be imported for the STR_PTR/STR_LEN
+    /// macros (and `sla_std/str.sla` for the `Str` struct itself).
+    uses_str_view: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -330,6 +344,7 @@ impl Cx {
             uses_result: false,
             uses_vec: false,
             uses_str: false,
+            uses_str_view: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -358,7 +373,15 @@ impl Cx {
                         }
                     }
                     Item::Fn(f) => {
-                        cx.register_item(&m.path, &f.name, f.vis, Kind::Fn, f.ret.clone(), Vec::new())?;
+                        cx.register_item(
+                            &m.path,
+                            &f.name,
+                            f.vis,
+                            Kind::Fn,
+                            f.ret.clone(),
+                            f.params.iter().map(|(_, t)| t.clone()).collect(),
+                            Vec::new(),
+                        )?;
                     }
                     Item::Struct { name, fields, vis } => {
                         cx.register_item(
@@ -367,11 +390,12 @@ impl Cx {
                             *vis,
                             Kind::Struct,
                             None,
+                            Vec::new(),
                             fields.iter().map(|(f, _)| f.clone()).collect(),
                         )?;
                     }
                     Item::Enum { name, vis, .. } => {
-                        cx.register_item(&m.path, name, *vis, Kind::Enum, None, Vec::new())?;
+                        cx.register_item(&m.path, name, *vis, Kind::Enum, None, Vec::new(), Vec::new())?;
                     }
                     _ => {}
                 }
@@ -436,6 +460,7 @@ impl Cx {
         vis: Vis,
         kind: Kind,
         ret: Option<String>,
+        params: Vec<String>,
         fields: Vec<String>,
     ) -> RsaResult<()> {
         if matches!(name, "Some" | "None" | "Ok" | "Err") {
@@ -457,6 +482,7 @@ impl Cx {
                 mangled,
                 vis,
                 ret,
+                params,
                 fields,
             },
         );
@@ -862,6 +888,17 @@ impl Cx {
             .find(|info| info.mangled == mangled && info.kind == Kind::Fn)
             .map(|info| info.ret.clone())
     }
+
+    /// Declared parameter types of a mangled fn name, if it is a known
+    /// in-crate fn (S05 fix, muse 34483). External (imported) fns have
+    /// no recorded parameter types: their call sites are not coerced
+    /// and the SLA checker rejects a Raw/Str mismatch loudly, as before.
+    fn fn_params(&self, mangled: &str) -> Option<Vec<String>> {
+        self.items
+            .values()
+            .find(|info| info.mangled == mangled && info.kind == Kind::Fn)
+            .map(|info| info.params.clone())
+    }
 }
 
 fn lower_struct(
@@ -941,6 +978,13 @@ impl Cx {
         let kinds = collect_local_strs(f, cur, self);
         for s in &f.body {
             self.scan_str_eq_stmt(s, &kinds, cur);
+        }
+        // S05 fix: a String->Str view is emitted wherever a raw String
+        // flows into a Str expectation (call arg / annotated let /
+        // return); its STR_PTR/STR_LEN macros need sa_std/string.sa.
+        let ret_is_str = f.ret.as_deref().map(ty_is_str).unwrap_or(false);
+        for s in &f.body {
+            self.scan_str_view_stmt(s, &kinds, cur, ret_is_str);
         }
     }
 
@@ -1057,6 +1101,158 @@ impl Cx {
             Expr::Tuple(es) | Expr::Array(es) => {
                 for x in es {
                     self.scan_str_eq_expr(x, kinds, cur);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_str_view_stmt(
+        &mut self,
+        s: &Stmt,
+        kinds: &HashMap<String, StrKind>,
+        cur: &[String],
+        ret_is_str: bool,
+    ) {
+        match s {
+            Stmt::Let { ty, init, .. } => {
+                if let Some(t) = ty {
+                    if ty_is_str(t) {
+                        if let Some(e) = init {
+                            if expr_str_kind(e, kinds, cur, self) == Some(StrKind::Raw) {
+                                self.uses_str_view = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = init {
+                    self.scan_str_view_expr(e, kinds, cur, ret_is_str);
+                }
+            }
+            Stmt::Return(e) => {
+                if ret_is_str {
+                    if let Some(e) = e {
+                        if expr_str_kind(e, kinds, cur, self) == Some(StrKind::Raw) {
+                            self.uses_str_view = true;
+                        }
+                    }
+                }
+                if let Some(e) = e {
+                    self.scan_str_view_expr(e, kinds, cur, ret_is_str);
+                }
+            }
+            Stmt::Expr(e) => self.scan_str_view_expr(e, kinds, cur, ret_is_str),
+        }
+    }
+
+    /// Mirror of `scan_str_eq_expr` for the S05 view scan: a call arg
+    /// flowing into a Str parameter emits a view, so the scan sets
+    /// `uses_str_view` when one is present anywhere in the fn.
+    /// `ret_is_str` is the enclosing fn's return kind, threaded through
+    /// all nesting: a `return` inside a branch still returns from the
+    /// fn, so its Str expectation counts there too.
+    fn scan_str_view_expr(
+        &mut self,
+        e: &Expr,
+        kinds: &HashMap<String, StrKind>,
+        cur: &[String],
+        ret_is_str: bool,
+    ) {
+        match e {
+            Expr::Call { func, args } => {
+                if let Expr::Path(p) = func.as_ref() {
+                    if let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, p) {
+                        if let Some(params) = self.fn_params(&mangled) {
+                            for (i, a) in args.iter().enumerate() {
+                                if params.get(i).map(|t| ty_is_str(t)).unwrap_or(false)
+                                    && expr_str_kind(a, kinds, cur, self) == Some(StrKind::Raw)
+                                {
+                                    self.uses_str_view = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.scan_str_view_expr(func, kinds, cur, ret_is_str);
+                for a in args {
+                    self.scan_str_view_expr(a, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                self.scan_str_view_expr(recv, kinds, cur, ret_is_str);
+                for a in args {
+                    self.scan_str_view_expr(a, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+                self.scan_str_view_expr(l, kinds, cur, ret_is_str);
+                self.scan_str_view_expr(r, kinds, cur, ret_is_str);
+            }
+            Expr::Unary(_, x)
+            | Expr::Deref(x)
+            | Expr::Ref { inner: x, .. }
+            | Expr::Field { recv: x, .. }
+            | Expr::Cast(x, _)
+            | Expr::Try(x) => self.scan_str_view_expr(x, kinds, cur, ret_is_str),
+            Expr::Index { recv, idx } => {
+                self.scan_str_view_expr(recv, kinds, cur, ret_is_str);
+                self.scan_str_view_expr(idx, kinds, cur, ret_is_str);
+            }
+            Expr::Block(stmts) => {
+                for s in stmts {
+                    self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::If { cond, then, els } => {
+                self.scan_str_view_expr(cond, kinds, cur, ret_is_str);
+                for s in then {
+                    self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                }
+                if let Some(e) = els {
+                    self.scan_str_view_expr(e, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::While { cond, body } => {
+                self.scan_str_view_expr(cond, kinds, cur, ret_is_str);
+                for s in body {
+                    self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::For { iter, body, .. } => {
+                self.scan_str_view_expr(iter, kinds, cur, ret_is_str);
+                for s in body {
+                    self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::Loop(stmts) => {
+                for s in stmts {
+                    self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.scan_str_view_expr(scrutinee, kinds, cur, ret_is_str);
+                for arm in arms {
+                    for s in &arm.stmts {
+                        self.scan_str_view_stmt(s, kinds, cur, ret_is_str);
+                    }
+                    if let Some(t) = &arm.tail {
+                        self.scan_str_view_expr(t, kinds, cur, ret_is_str);
+                    }
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, fexpr) in fields {
+                    self.scan_str_view_expr(fexpr, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.scan_str_view_expr(a, kinds, cur, ret_is_str);
+                }
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.scan_str_view_expr(x, kinds, cur, ret_is_str);
                 }
             }
             _ => {}
@@ -1489,6 +1685,86 @@ fn expr_str_kind(
     }
 }
 
+/// Build a zero-copy `Str` view of a raw SLA String (S05 fix, muse
+/// 34483, ruling A): `Str { ptr: STR_PTR(<arg>) as u64, len: STR_LEN(<arg>) }`.
+/// Only the slice record's (ptr, len) is read; no bytes are copied.
+/// `arg` must be a cheap, single-evaluation expression (a string
+/// literal or a bare local path): the macros materialize their operand
+/// at each expansion site, so a call expression here would evaluate
+/// twice (probed: v6_view_fmt_sideeffect.sla prints `tick` twice).
+/// Non-trivial raw values are hoisted to a temp local by
+/// `hoist_str_views` before lowering; if one still reaches here, the
+/// caller rejects loudly instead of duplicating it.
+fn str_view_of(arg: &str) -> String {
+    format!("Str {{ ptr: STR_PTR({arg}) as u64, len: STR_LEN({arg}) }}")
+}
+
+/// A raw-String expression that may be wrapped in a view in place: a
+/// string literal or a bare local path. Anything else (notably a direct
+/// `format!` call) must be hoisted first; wrapping it here would
+/// evaluate it twice (see `str_view_of`).
+fn is_view_coercible(e: &Expr) -> bool {
+    matches!(e, Expr::Str(_) | Expr::Path(_))
+}
+
+/// Lower `e` as a raw String coerced to a `Str` view (S05 fix): wrap a
+/// literal / local path in `str_view_of`; a non-trivial raw value
+/// reaching here was missed by the hoist pass and is loudly rejected
+/// (duplicating it would evaluate it twice) instead of silently
+/// miscompiled.
+#[allow(clippy::too_many_arguments)]
+fn lower_str_view_arg(
+    e: &Expr,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if !is_view_coercible(e) {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': cannot pass a computed String value to a Str parameter here: bind it to a `let` first (S05 view coercion needs a local to take the view of; see s05-view-coercion/REPORT.md section 3)"
+        )));
+    }
+    let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+    Ok(str_view_of(&lowered))
+}
+
+/// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
+/// of a frame-local String would dangle once the frame is gone
+/// (probed: r1_view_return prints garbage, r2_copy_return prints
+/// `hi`), so the return site copies the bytes into a fresh owned
+/// buffer with `str_from_bytes` instead of taking a view. Raw values
+/// copy from `STR_PTR`/`STR_LEN`; Str values copy from their `.ptr` /
+/// `.len` fields. The same single-evaluation gate as
+/// `lower_str_view_arg` applies: only literals and bare locals are
+/// copied in place; anything else must be hoisted first (H3).
+#[allow(clippy::too_many_arguments)]
+fn lower_str_copy_arg(
+    e: &Expr,
+    kind: StrKind,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if !is_view_coercible(e) {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': cannot return a computed String value from a Str-returning fn here: bind it to a `let` first (S05 return-site copy needs a local to copy from; see s05-view-coercion/REPORT.md section 3)"
+        )));
+    }
+    let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+    Ok(match kind {
+        StrKind::Raw => format!("str_from_bytes(STR_PTR({lowered}) as u64, STR_LEN({lowered}))"),
+        StrKind::Str => format!("str_from_bytes({lowered}.ptr, {lowered}.len)"),
+    })
+}
+
 /// Per-fn map of locals the frontend can prove are strings (S07 fix):
 /// params and `let`s annotated `String`/`&str` are Str; unannotated
 /// `let`s inherit the kind of their initializer (`let b = a`
@@ -1613,6 +1889,242 @@ fn collect_local_strs_expr(
     }
 }
 
+/// S05 fix (muse 34483): hoist non-trivial raw-String values out of
+/// Str-expectation positions before lowering.
+///
+/// A `Str` view (`STR_PTR`/`STR_LEN`) materializes its operand at each
+/// macro expansion site, so a direct `format!` call wrapped in a view
+/// would evaluate twice (v6 probe: `tick` prints twice). The lowering
+/// therefore wraps only literals and bare locals in place; a `format!`
+/// result flowing into a Str expectation is first bound to a fresh temp
+/// local (`let __s05_view_N = <expr>;`) inserted immediately before the
+/// enclosing statement, and the view is taken of the temp. The transform
+/// runs on a clone of the fn before `collect_locals` /
+/// `collect_local_strs`, so the temps are ordinary locals downstream.
+///
+/// Positions: (H1) an arg of a plain call whose callee parameter is
+/// `String`/`&str`; (H2) the init of an annotated `String`/`&str` let;
+/// (H3) the return expression of a fn returning `String`/`&str`.
+/// The only non-trivial raw form today is a direct `format!` call
+/// (`expr_str_kind`: literals and locals are trivial, calls returning
+/// `String`/`&str` are already Str); anything else reaching a
+/// coercion site is rejected loudly by `lower_str_view_arg`.
+///
+/// Sink discipline: temps are collected into the enclosing statement's
+/// pre-list, so only subexpressions evaluated exactly once before the
+/// statement may hoist into it. `while` conditions (per-iteration) and
+/// `else if` conditions (conditional) hoist into no sink: a coercion
+/// needed there is rejected loudly instead of evaluated eagerly or
+/// repeatedly. Match arm tails hoist into the arm's own statement list.
+fn is_format_call(e: &Expr) -> bool {
+    matches!(e, Expr::BuiltinPrint { name, .. } if name == "format")
+}
+
+fn hoist_str_views(f: &mut FnItem, cur: &[String], cx: &Cx) {
+    let ret_is_str = f.ret.as_deref().map(ty_is_str).unwrap_or(false);
+    let kinds = collect_local_strs(f, cur, cx);
+    let mut taken: HashSet<String> = collect_locals(f);
+    let mut next = 0usize;
+    hoist_stmts(&mut f.body, cur, cx, &kinds, ret_is_str, &mut taken, &mut next);
+}
+
+fn fresh_view_temp(taken: &mut HashSet<String>, next: &mut usize) -> String {
+    loop {
+        let name = format!("__s05_view_{next}");
+        *next += 1;
+        if taken.insert(name.clone()) {
+            return name;
+        }
+    }
+}
+
+fn hoist_stmts(
+    stmts: &mut Vec<Stmt>,
+    cur: &[String],
+    cx: &Cx,
+    kinds: &HashMap<String, StrKind>,
+    ret_is_str: bool,
+    taken: &mut HashSet<String>,
+    next: &mut usize,
+) {
+    let mut out: Vec<Stmt> = Vec::with_capacity(stmts.len());
+    for mut s in std::mem::take(stmts) {
+        let mut sink: Vec<Stmt> = Vec::new();
+        match &mut s {
+            Stmt::Let { ty, init, .. } => {
+                if let Some(init_expr) = init.as_mut() {
+                    if ty.as_deref().map(ty_is_str).unwrap_or(false) && is_format_call(init_expr)
+                    {
+                        let name = fresh_view_temp(taken, next);
+                        let orig = std::mem::replace(init_expr, Expr::Path(name.clone()));
+                        sink.push(Stmt::Let {
+                            name,
+                            mutable: false,
+                            ty: None,
+                            init: Some(orig),
+                        });
+                    } else {
+                        hoist_expr(init_expr, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                    }
+                }
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e.as_mut() {
+                    // H3: a non-trivial string value returned from a
+                    // Str fn is hoisted so the return site can copy it
+                    // exactly once (a view would dangle; a direct copy
+                    // would evaluate it twice). Literals and bare
+                    // locals copy in place and need no temp.
+                    let kind = expr_str_kind(e, kinds, cur, cx);
+                    if ret_is_str
+                        && kind.is_some()
+                        && !matches!(e, Expr::Str(_) | Expr::Path(_))
+                    {
+                        let name = fresh_view_temp(taken, next);
+                        let orig = std::mem::replace(e, Expr::Path(name.clone()));
+                        sink.push(Stmt::Let {
+                            name,
+                            mutable: false,
+                            ty: None,
+                            init: Some(orig),
+                        });
+                    } else {
+                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                    }
+                }
+            }
+            Stmt::Expr(e) => hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next),
+        }
+        out.append(&mut sink);
+        out.push(s);
+    }
+    *stmts = out;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hoist_expr(
+    e: &mut Expr,
+    mut sink: Option<&mut Vec<Stmt>>,
+    ret_is_str: bool,
+    cur: &[String],
+    cx: &Cx,
+    kinds: &HashMap<String, StrKind>,
+    taken: &mut HashSet<String>,
+    next: &mut usize,
+) {
+    match e {
+        Expr::Call { func, args } => {
+            hoist_expr(func, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            for a in args.iter_mut() {
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            }
+            if let Some(sink) = sink {
+                if let Expr::Path(p) = func.as_ref() {
+                    if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                        if let Some(params) = cx.fn_params(&mangled) {
+                            for (i, a) in args.iter_mut().enumerate() {
+                                let wants_str =
+                                    params.get(i).map(|t| ty_is_str(t)).unwrap_or(false);
+                                if wants_str && is_format_call(a) {
+                                    let name = fresh_view_temp(taken, next);
+                                    let orig = std::mem::replace(a, Expr::Path(name.clone()));
+                                    sink.push(Stmt::Let {
+                                        name,
+                                        mutable: false,
+                                        ty: None,
+                                        init: Some(orig),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            for a in args.iter_mut() {
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            hoist_expr(l, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(r, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next),
+        Expr::Index { recv, idx } => {
+            hoist_expr(recv, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_expr(idx, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+        }
+        Expr::Block(stmts) => {
+            // The sink of the enclosing statement does not reach into a
+            // block value (rejected at lowering anyway); the block's own
+            // statements hoist locally.
+            let _ = sink;
+            hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+        }
+        Expr::If { cond, then, els } => {
+            hoist_expr(cond, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_stmts(then, cur, cx, kinds, ret_is_str, taken, next);
+            if let Some(e) = els.as_mut() {
+                if let Expr::Block(stmts) = e.as_mut() {
+                    hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+                } else {
+                    // `else if`: its condition is conditional, so it
+                    // hoists into no sink (a coercion needed there is
+                    // rejected loudly at lowering); its branches still
+                    // hoist locally via the recursion.
+                    hoist_expr(e, None, ret_is_str, cur, cx, kinds, taken, next);
+                }
+            }
+        }
+        Expr::While { cond, body } => {
+            // Per-iteration condition: hoists into no sink.
+            hoist_expr(cond, None, ret_is_str, cur, cx, kinds, taken, next);
+            hoist_stmts(body, cur, cx, kinds, ret_is_str, taken, next);
+        }
+        Expr::For { iter, body, .. } => {
+            hoist_expr(iter, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            hoist_stmts(body, cur, cx, kinds, ret_is_str, taken, next);
+        }
+        Expr::Loop(stmts) => {
+            hoist_stmts(stmts, cur, cx, kinds, ret_is_str, taken, next);
+        }
+        Expr::Match { scrutinee, arms } => {
+            hoist_expr(scrutinee, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            for arm in arms.iter_mut() {
+                hoist_stmts(&mut arm.stmts, cur, cx, kinds, ret_is_str, taken, next);
+                if let Some(t) = arm.tail.as_mut() {
+                    let mut tail_sink: Vec<Stmt> = Vec::new();
+                    hoist_expr(t, Some(&mut tail_sink), ret_is_str, cur, cx, kinds, taken, next);
+                    arm.stmts.append(&mut tail_sink);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, fexpr) in fields.iter_mut() {
+                hoist_expr(fexpr, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args.iter_mut() {
+                hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es.iter_mut() {
+                hoist_expr(x, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
@@ -1620,6 +2132,12 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
             "in fn '{mangled}': generics land in M2 (frontend monomorphization)"
         )));
     }
+    // S05 fix (muse 34483): hoist `format!` results out of
+    // Str-expectation positions before lowering, so the view is taken
+    // of a temp local and the value is evaluated exactly once.
+    let mut f_owned = f.clone();
+    hoist_str_views(&mut f_owned, cur, cx);
+    let f = &f_owned;
     let locals = collect_locals(f);
     // S07 fix: which locals the frontend can prove are strings.
     let local_strs = collect_local_strs(f, cur, cx);
@@ -1696,7 +2214,17 @@ fn lower_stmt(
                 s.push_str(&map_ty(t, &format!("fn '{fname}'"), cur, cx)?);
             }
             s.push_str(" = ");
-            s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+            if ty.as_deref().map(ty_is_str).unwrap_or(false)
+                && expr_str_kind(init, local_strs, cur, cx) == Some(StrKind::Raw)
+            {
+                // S05 fix (muse 34483): a raw String bound to a
+                // String/&str annotation takes the Str view here.
+                s.push_str(&lower_str_view_arg(
+                    init, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?);
+            } else {
+                s.push_str(&lower_expr(init, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+            }
             s.push_str(";\n");
             Ok(s)
         }
@@ -1705,7 +2233,22 @@ fn lower_stmt(
             match e {
                 Some(x) => {
                     s.push(' ');
-                    s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+                    if ret_ty == "Str" {
+                        if let Some(kind) = expr_str_kind(x, local_strs, cur, cx) {
+                            // S05 fix (muse 34483): a String returned
+                            // from a String/&str fn must be COPIED
+                            // (str_from_bytes): a view of a frame-local
+                            // String dangles once the frame is gone
+                            // (r1/r2 probes, REPORT section 3).
+                            s.push_str(&lower_str_copy_arg(
+                                x, kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                            )?);
+                        } else {
+                            s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+                        }
+                    } else {
+                        s.push_str(&lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+                    }
                 }
                 None => {
                     if is_int_ty(ret_ty) {
@@ -2023,19 +2566,29 @@ fn lower_expr(
                     return Ok(format!(
                         "{}({})",
                         v,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ));
                 }
                 match cx.resolve_name(cur, p) {
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
                         mangled,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(
+                            args,
+                            cx.fn_params(&mangled).as_deref(),
+                            in_main,
+                            fname,
+                            ret_ty,
+                            cur,
+                            locals,
+                            local_strs,
+                            cx,
+                        )?
                     )),
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
                 }
@@ -2048,12 +2601,22 @@ fn lower_expr(
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
                         mangled,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(
+                            args,
+                            cx.fn_params(&mangled).as_deref(),
+                            in_main,
+                            fname,
+                            ret_ty,
+                            cur,
+                            locals,
+                            local_strs,
+                            cx,
+                        )?
                     )),
                     Ok(Resolved::External(bare)) => Ok(format!(
                         "{}({})",
                         bare,
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     )),
                     Err(_) => Err(RsaError::lower(format!(
                         "in fn '{fname}': unresolved function '{p}' (not an item or import in scope)"
@@ -2096,7 +2659,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.push({})",
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "pop" => {
@@ -2115,7 +2678,7 @@ fn lower_expr(
                     }
                     Ok(format!(
                         "{recv_s}.remove({})",
-                        lower_args(args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                        lower_args(args, None, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
                 }
                 "len" => {
@@ -2260,6 +2823,7 @@ fn lower_expr(
 #[allow(clippy::too_many_arguments)]
 fn lower_args(
     args: &[Expr],
+    param_tys: Option<&[String]>,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
@@ -2269,8 +2833,18 @@ fn lower_args(
     cx: &Cx,
 ) -> RsaResult<String> {
     let mut parts = Vec::new();
-    for a in args {
-        parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+    for (i, a) in args.iter().enumerate() {
+        // S05 fix (muse 34483): a raw String flowing into a Str
+        // parameter takes the Str view at the call site.
+        let wants_str = param_tys
+            .and_then(|tys| tys.get(i))
+            .map(|t| ty_is_str(t))
+            .unwrap_or(false);
+        if wants_str && expr_str_kind(a, local_strs, cur, cx) == Some(StrKind::Raw) {
+            parts.push(lower_str_view_arg(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+        } else {
+            parts.push(lower_expr(a, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+        }
     }
     Ok(parts.join(", "))
 }
@@ -3068,5 +3642,149 @@ mod tests {
         assert!(sla.contains("if (x == 0) {"), "{sla}");
         assert!(!sla.contains("str_eq"), "{sla}");
         assert!(!sla.contains("str_equal"), "{sla}");
+    }
+
+    // --- S05 fix: call-site String->Str view coercion (muse 34483) ---
+
+    #[test]
+    fn str_view_fmt_bound_local() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let r = greet(m); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(
+            sla.contains("greet(Str { ptr: STR_PTR(m) as u64, len: STR_LEN(m) })"),
+            "{sla}"
+        );
+        assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn str_view_fmt_direct_hoists_once() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r = greet(format!(\"hi\")); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("greet(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            "{sla}"
+        );
+        assert!(!sla.contains("STR_PTR(format("), "{sla}");
+        assert!(!sla.contains("STR_LEN(format("), "{sla}");
+    }
+
+    #[test]
+    fn str_view_literal_direct() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r = greet(\"hi\"); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(
+            sla.contains("greet(Str { ptr: STR_PTR(\"hi\") as u64, len: STR_LEN(\"hi\") })"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_view_literal_bound() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let s = \"hi\"; let r = greet(s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(
+            sla.contains("greet(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) })"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn str_view_annotated_let() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let s: String = format!(\"hi\"); let r = greet(s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("let s: Str = Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) };"),
+            "{sla}"
+        );
+        assert!(sla.contains("greet(s)"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_annotated_let_literal() {
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let s: &str = \"hi\"; let r = greet(s); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(
+            sla.contains("let s: Str = Str { ptr: STR_PTR(\"hi\") as u64, len: STR_LEN(\"hi\") };"),
+            "{sla}"
+        );
+        assert!(sla.contains("greet(s)"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_return() {
+        // A raw String returned from a String fn is COPIED, not viewed:
+        // a view of the frame-local buffer would dangle (r1 probe).
+        let sla = emit(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> String { return format!(\"hi\"); }\nfn main() -> i32 { let r = greet(make()); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
+        assert!(
+            sla.contains("return str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0));"),
+            "{sla}"
+        );
+        assert!(sla.contains("greet(make())"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_return_param_copies() {
+        // Returning a Str parameter also copies: the returned value
+        // must own its bytes (a view of a caller buffer is not owned).
+        let sla = emit(
+            "fn id2(s: String) -> String { return s; }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("return str_from_bytes(s.ptr, s.len);"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_return_call_hoists_once() {
+        // A Str-returning call in return position is hoisted, then its
+        // result is copied exactly once.
+        let sla = emit(
+            "fn get() -> String { return format!(\"x\"); }\nfn make() -> String { return get(); }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = get();"), "{sla}");
+        assert!(
+            sla.contains("return str_from_bytes(__s05_view_0.ptr, __s05_view_0.len);"),
+            "{sla}"
+        );
+        assert!(!sla.contains("str_from_bytes(get().ptr"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_no_coercion_for_int_param() {
+        let sla = emit(
+            "fn double(n: i32) -> i32 { return n * 2; }\nfn main() -> i32 { let m = format!(\"hi\"); println!(\"{}\", m); let r = double(21); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(sla.contains("double(21)"), "{sla}");
+        assert!(!sla.contains("STR_PTR"), "{sla}");
+    }
+
+    #[test]
+    fn str_view_borrow_still_m4() {
+        let e = emit_err(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let r = greet(&m); println!(\"r={}\", r); return 0; }",
+        );
+        assert!(e.contains("borrow/deref lowering lands in M4"), "{e}");
+    }
+
+    #[test]
+    fn str_view_while_cond_still_loud() {
+        // A coercion needed inside a per-iteration `while` condition
+        // cannot hoist (it would evaluate once instead of per
+        // iteration), so lowering rejects loudly instead of guessing.
+        let e = emit_err(
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let n = 0; while greet(format!(\"hi\")) == 0 { return 0; } return 0; }",
+        );
+        assert!(e.contains("bind it to a `let` first"), "{e}");
     }
 }

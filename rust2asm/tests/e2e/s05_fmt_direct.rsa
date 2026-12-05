@@ -1,0 +1,11 @@
+// S05 contrast: format! result passed directly (no let) to &str param.
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let r = greet(format!("hi"));
+    println!("r={}", r);
+    return 0;
+}

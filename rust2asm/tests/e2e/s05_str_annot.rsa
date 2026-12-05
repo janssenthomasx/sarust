@@ -1,0 +1,12 @@
+// S05 contrast: String-annotated let initialized by format!, then passed to &str param.
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let s: String = format!("hi");
+    let r = greet(s);
+    println!("r={}", r);
+    return 0;
+}

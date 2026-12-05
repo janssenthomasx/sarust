@@ -1,0 +1,12 @@
+// S05 contrast: &String passed to &str param (Rust deref coercion shape).
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let m = format!("hi");
+    let r = greet(&m);
+    println!("r={}", r);
+    return 0;
+}

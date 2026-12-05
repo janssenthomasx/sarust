@@ -1,0 +1,15 @@
+// S05 soundness: Str view of an annotated let, used after another
+// format! allocation (buffer-reuse pressure on the view source).
+fn greet(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+
+fn main() -> i32 {
+    let s: String = format!("hi");
+    let junk = format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    println!("{}", junk);
+    let r = greet(s);
+    println!("r={}", r);
+    return 0;
+}
