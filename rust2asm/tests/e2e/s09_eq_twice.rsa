@@ -1,0 +1,16 @@
+// S09 batch guard: two == on the same let-bound string (str_eq must not
+// consume its operand; demo 10 @test unblock). Expect: eq1, eq2.
+fn main() -> i32 {
+    let a = "abc";
+    if a == "abc" {
+        println!("eq1");
+    } else {
+        println!("ne1");
+    }
+    if a == "abd" {
+        println!("ne2");
+    } else {
+        println!("eq2");
+    }
+    return 0;
+}

@@ -1,0 +1,7 @@
+// S09 minim: format! mixing a literal-bound local and an int. Expect: hi hi, n=3!
+fn main() -> i32 {
+    let s = "hi";
+    let m = format!("hi {}, n={}!", s, 3);
+    println!("{}", m);
+    return 0;
+}

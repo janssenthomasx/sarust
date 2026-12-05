@@ -1,0 +1,7 @@
+// S09 minim: println! of a literal-bound local + inline literal. Expect: hi, yo.
+fn main() -> i32 {
+    let s = "hi";
+    println!("{}", s);
+    println!("{}", "yo");
+    return 0;
+}

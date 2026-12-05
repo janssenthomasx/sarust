@@ -1,0 +1,5 @@
+// S09 control: inline literal + int args (already correct pre-fix). Expect: hi sa, n=3!
+fn main() -> i32 {
+    println!("hi {}, n={}!", "sa", 3);
+    return 0;
+}
