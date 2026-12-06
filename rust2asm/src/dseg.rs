@@ -667,14 +667,18 @@ mod tests {
 //   iterator / scrutinee) executes in the head block; arm bodies live
 //   in their own blocks. Uses in a value tail (non-block `else` value,
 //   `match`-arm tail) execute in an arm, before the join, so they are
-//   attributed to the JOIN block (first block reached by every arm
-//   entry; the function exit if some arm diverges) — attributing them
-//   to the head would let D5 release before the tail executes.
-//   Kills / defs found in value tails have no block of their own:
-//   they are recorded unattributed (`tail_kills` / `tail_defs`) and D3
-//   must NOT treat them as kills (the borrow stays live — sound
-//   over-approximation). Writes in value tails are attributed to the
-//   join (conservative for conflict checks).
+//   recorded as edge-uses on the join's incoming edges (`tail_uses`,
+//   D3 rework muse 36722): a may-use on every incoming edge of the
+//   join (first block reached by every arm entry; the function exit
+//   if some arm diverges) — attributing them to the head would let D5
+//   release before the tail executes, and attributing them to the
+//   join itself would let D5 release at a loop-head join for a use
+//   that repeats every iteration. Kills / defs found in value tails
+//   have no block of their own: they are recorded unattributed
+//   (`tail_kills` / `tail_defs`) and D3 must NOT treat them as kills
+//   (the borrow stays live — sound over-approximation). Writes in
+//   value tails are attributed to the join (conservative for conflict
+//   checks).
 // * Value-position control flow (`let x = if ..`, `match` as a value,
 //   `if` as a `match`-arm tail, `Block` expressions) is NOT split by
 //   D1 (registered v1 gap): the whole statement stays in one block, so
@@ -682,9 +686,15 @@ mod tests {
 // * `push` / `pop` / `remove` (the M3 whitelist, `MUTATING_METHODS` in
 //   lower.rs) and writes through a `&mut` borrow (`*m = v`, `m.a = v`,
 //   `m[i] = v`, `m.push(..)`) are modeled as writes to the receiver /
-//   target place, so D6 can tell a mutating call from a read. Other
-//   calls that may write through a `&mut` argument (`f(&mut x)`) are
-//   NOT modeled here — D8 (cross-function summaries) owns them.
+//   target place, so D6 can tell a mutating call from a read. An
+//   opaque call with a direct `&mut` argument (`f(&mut x)`,
+//   `f(&mut *r)`) is modeled as a may-write to the argument's place
+//   (`WriteKind::Call`, D3 rework muse 36722 — SubQ ruled the
+//   unmodeled case a soundness hole, not precision loss). A method
+//   call on a `&mut` borrow receiver with a non-whitelisted name, and
+//   `&mut` references nested inside array/tuple literals or other
+//   non-place arguments, are still NOT modeled — D8 (cross-function
+//   summaries) owns them.
 // * Temp borrows (`&x` in call-argument position, `&v[i]` guard reads,
 //   `for`-loop iterators over a borrow) are statement-local: they are
 //   not generations and are not tracked; their inner uses still count
@@ -766,6 +776,9 @@ pub enum WriteKind {
     Push,
     Pop,
     Remove,
+    /// Opaque call with a direct `&mut` argument (`f(&mut x)`): a
+    /// may-write to the argument's place (D3 rework, muse 36722).
+    Call,
 }
 
 impl WriteKind {
@@ -845,13 +858,20 @@ pub struct BlockUseKill {
 /// * a kill recorded for a generation ends it — a later release must
 ///   never be placed for that generation after its kill, and a use
 ///   after a kill belongs to a later generation (or is unattributed);
-/// * a borrow is live only at/after its def: D3 must intersect
-///   liveness with def-reachability, because a use may attribute to a
-///   generation on a path where an earlier creation of the same name
-///   has not run (join-before-arm walk order);
+/// * a borrow is live only at/after its def: G4 lives inside D3's
+///   transfer function (`live_in[b] = (uses[b] ∪ (live_out[b] −
+///   kills[b])) ∩ def_in[b]`) with edge-conditioned kills (D3 rework,
+///   muse 36695/36722) — never a post-hoc intersection on the joined
+///   live set, which shrinks the fixpoint too far and releases early;
+///   a use may attribute to a generation on a path where an earlier
+///   creation of the same name has not run (join-before-arm walk order);
 /// * `tail_defs` / `tail_kills` are unattributed: D3 must NOT treat
 ///   them as kills (the borrow stays live) and must treat a tail def
-///   as may-defined at the join.
+///   as may-defined at the join;
+/// * `tail_uses` are edge-uses, not block uses: a tail use is a
+///   may-use on every incoming edge of its join, and never a use of
+///   the join block itself — D3 derives last uses per incoming edge,
+///   and a loop-head join carries loop taint (no last use from it).
 #[derive(Debug, Clone, Default)]
 pub struct UseKill {
     pub borrows: Vec<BorrowDef>,
@@ -861,6 +881,23 @@ pub struct UseKill {
     pub tail_defs: Vec<BorrowDef>,
     /// Names rebound / released in value tails: not modeled as kills.
     pub tail_kills: Vec<String>,
+    /// Uses in value tails (`match`-arm tails, non-block `else`
+    /// values): a may-use on every incoming edge of the join, never
+    /// a use of the join block itself (D3 rework, muse 36722).
+    pub tail_uses: Vec<TailUse>,
+}
+
+/// One use in a value tail: a may-use on every incoming edge of the
+/// join block. The generation is resolved at walk time (same
+/// sequence rule as block uses); `loop_head` marks a join that is a
+/// loop head (some incoming edge is a back-edge) — the use repeats
+/// every iteration, so it never yields a last use (D5 must place the
+/// release at the loop exit instead).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailUse {
+    pub id: BorrowId,
+    pub join: BlockId,
+    pub loop_head: bool,
 }
 
 impl UseKill {
@@ -870,7 +907,18 @@ impl UseKill {
         let mut az = Analyzer::new(cfg, params);
         az.prepass_names();
         az.walk();
-        az.finish()
+        let mut uk = az.finish();
+        // Loop taint (D3 rework, muse 36722): a tail-use join is a
+        // loop head when some incoming edge is a back-edge — the use
+        // repeats every iteration and never yields a last use.
+        for tu in &mut uk.tail_uses {
+            tu.loop_head = cfg.blocks.iter().any(|b| {
+                b.succs
+                    .iter()
+                    .any(|(s, k)| *s == tu.join && *k == EdgeKind::BackEdge)
+            });
+        }
+        uk
     }
 
     /// Generations of one binding name, in creation order.
@@ -941,6 +989,15 @@ impl UseKill {
         }
         if !self.tail_kills.is_empty() {
             out.push_str(&format!("tail_kills: {:?}\n", self.tail_kills));
+        }
+        if !self.tail_uses.is_empty() {
+            out.push_str(&format!(
+                "tail_uses: {:?}\n",
+                self.tail_uses
+                    .iter()
+                    .map(|t| (t.id.0, t.join.0, t.loop_head))
+                    .collect::<Vec<_>>()
+            ));
         }
         out
     }
@@ -1160,6 +1217,38 @@ fn walk_stmt_full(s: &Stmt, emit: &mut dyn FnMut(Effect, EffectLoc), loc: Effect
     }
 }
 
+/// May-writes of an opaque call's direct `&mut` arguments
+/// (`f(&mut x)`, `f(&mut *r)`): one `WriteKind::Call` per argument
+/// whose place resolves (D3 rework, muse 36722 — SubQ ruled the
+/// unmodeled case a soundness hole, not precision loss). `&mut`
+/// references nested inside literals, and non-place arguments, are
+/// not modeled (D8).
+fn emit_call_arg_writes(
+    args: &[Expr],
+    emit: &mut dyn FnMut(Effect, EffectLoc),
+    loc: EffectLoc,
+) {
+    for a in args {
+        if let Expr::Ref {
+            mutable: true,
+            inner,
+        } = a
+        {
+            if let Some((place, root)) = place_of_expr(inner) {
+                emit(
+                    Effect::Write {
+                        place,
+                        kind: WriteKind::Call,
+                        recv_root: root,
+                        path_assign: false,
+                    },
+                    loc,
+                );
+            }
+        }
+    }
+}
+
 /// Structural effects inside an expression (full recursion: nothing
 /// inside an expression is split by D1).
 fn walk_expr_struct(e: &Expr, emit: &mut dyn FnMut(Effect, EffectLoc), loc: EffectLoc) {
@@ -1169,12 +1258,14 @@ fn walk_expr_struct(e: &Expr, emit: &mut dyn FnMut(Effect, EffectLoc), loc: Effe
             for a in args {
                 walk_expr_struct(a, emit, loc);
             }
+            emit_call_arg_writes(args, emit, loc);
         }
         Expr::MethodCall { recv, name, args } => {
             walk_expr_struct(recv, emit, loc);
             for a in args {
                 walk_expr_struct(a, emit, loc);
             }
+            emit_call_arg_writes(args, emit, loc);
             if let Some(kind) = WriteKind::from_method(name) {
                 if let Some((place, root)) = place_of_expr(recv) {
                     emit(
@@ -1303,6 +1394,10 @@ struct Analyzer<'a> {
     blocks: Vec<RawBlock>,
     tail_defs: Vec<BorrowDef>,
     tail_kills: Vec<String>,
+    /// Raw tail uses: (name, exact generation if known, walk
+    /// sequence, join block) — resolved to `TailUse` in `finish()`
+    /// with the same sequence rule as block uses.
+    tail_uses: Vec<(String, Option<BorrowId>, u64, BlockId)>,
     join_cache: HashMap<BlockId, BlockId>,
     /// Global walk-order counter; params have seq 0, Create/Kill
     /// events take increasing values from 1.
@@ -1320,6 +1415,7 @@ impl<'a> Analyzer<'a> {
             blocks: (0..cfg.blocks.len()).map(|_| RawBlock::default()).collect(),
             tail_defs: Vec::new(),
             tail_kills: Vec::new(),
+            tail_uses: Vec::new(),
             join_cache: HashMap::new(),
             seq: 0,
         };
@@ -1464,6 +1560,17 @@ impl<'a> Analyzer<'a> {
             .push((name.to_string(), gen, seq));
     }
 
+    fn record_tail_use(
+        &mut self,
+        join: BlockId,
+        name: &str,
+        cur_gen: &HashMap<String, BorrowId>,
+        seq: u64,
+    ) {
+        let gen = cur_gen.get(name).copied();
+        self.tail_uses.push((name.to_string(), gen, seq, join));
+    }
+
     fn process_stmt(
         &mut self,
         b: BlockId,
@@ -1483,13 +1590,16 @@ impl<'a> Analyzer<'a> {
         for name in self.stmt_use_names(stmt) {
             self.record_use(b, &name, cur_gen, use_seq);
         }
-        // 2. Tail uses -> join block (same entry generation: the head
-        // statement itself does not rebind).
+        // 2. Tail uses -> edge-uses on the join's incoming edges
+        // (D3 rework, muse 36722): recorded in `tail_uses`, never in
+        // the join block's uses — the use executes in an arm, before
+        // the join. Same entry generation: the head statement itself
+        // does not rebind.
         let tail_uses = self.stmt_tail_use_names(stmt);
         if !tail_uses.is_empty() {
             let join = self.join_of(b);
             for name in &tail_uses {
-                self.record_use(join, name, cur_gen, use_seq);
+                self.record_tail_use(join, name, cur_gen, use_seq);
             }
         }
         // 3. Structural effects, in walk order.
@@ -1686,6 +1796,7 @@ impl<'a> Analyzer<'a> {
             blocks,
             tail_defs,
             tail_kills,
+            tail_uses: raw_tail_uses,
             ..
         } = self;
         let mut out_blocks: Vec<BlockUseKill> = Vec::with_capacity(blocks.len());
@@ -1733,11 +1844,42 @@ impl<'a> Analyzer<'a> {
                 writes: raw.writes,
             });
         }
+        // Tail uses resolve with the same sequence rule as block
+        // uses; `loop_head` is set by `UseKill::analyze` (it needs
+        // the CFG). The same generation used in two arms' tails
+        // records once per join.
+        let mut tail_uses = Vec::new();
+        for (name, exact, use_seq, join) in raw_tail_uses {
+            let push = |id: BorrowId, tail_uses: &mut Vec<TailUse>| {
+                if !tail_uses.iter().any(|t| t.id == id && t.join == join) {
+                    tail_uses.push(TailUse {
+                        id,
+                        join,
+                        loop_head: false,
+                    });
+                }
+            };
+            match exact {
+                Some(id) => push(id, &mut tail_uses),
+                None => {
+                    // Unknown generation: every generation created
+                    // at or before this statement (sequence <=).
+                    if let Some(gens) = name_gens.get(&name) {
+                        for &id in gens {
+                            if borrows[id.0].seq <= use_seq {
+                                push(id, &mut tail_uses);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         UseKill {
             borrows,
             blocks: out_blocks,
             tail_defs,
             tail_kills,
+            tail_uses,
         }
     }
 }
@@ -1752,31 +1894,64 @@ impl<'a> Analyzer<'a> {
 // places releases from `last_uses`, D6 reads `live_out` for the
 // push-while-shared-live check.
 //
-// Equations (standard backward may-liveness, block granularity):
-// * `live_out[b] = (∪ live_in[s] for s in succs[b]) ∩ def_out[b]`
+// Equations (standard backward may-liveness, block granularity;
+// D3 rework, muse 36695/36722):
+// * `live_out[b] = ∪ edge_live[b→s] for s in succs[b]`, where the
+//   per-edge flow is
+//   `edge_live[p→s] = { g ∈ uses[s] : g ∈ def_out[p] }`
+//   `              ∪ { g ∈ live_in[s] : g ∉ kills[s] ∨ g ∉ def_out[p] }`
+//   `              ∪ { g : tail use (g, s) ∧ g ∈ def_out[p] }`
+//   (a use in `s` flows back only on edges where its generation is
+//   defined at the source's exit; a kill in `s` applies strongly
+//   only on such edges, otherwise the generation is weakly retained;
+//   a tail use is a may-use on every incoming edge of its join).
+//   Given the transfer function below, the first two terms coincide
+//   with `live_in[s]`; the per-edge form is kept because it is the
+//   specified semantics (kills are edge-conditioned) and because the
+//   tail term needs the edge.
 // * `live_in[b]  = (uses[b] ∪ (live_out[b] − kills[b])) ∩ def_in[b]`
+//   — G4 lives here, in the transfer function.
 // * `def_out[b]  = def_in[b] ∪ defs[b]`
 // * `def_in[b]   = seeds[b] ∪ ∪ def_out[p] for p in preds[b]`,
 //   where `seeds[b]` is the borrow-typed params (at the entry block)
 //   plus the `tail_defs` whose join is `b`.
 //
-// The `∩ def_in/def_out` is the D2-G4 contract (muse 36674): liveness
-// must be intersected with def-reachability. D2 attributes a use to
-// every generation created earlier in walk order, so a use may name a
-// generation on a path where its creation has not run (join-before-arm
-// walk order: a post-join use is walked before the arm that creates
-// the generation). Without the intersection, backward propagation
-// through the arm would report the generation live *before* its
-// creation (e.g. live at the `if` head). With it, a generation is live
-// at a point only if it may have been defined on some path reaching
-// that point. The intersection is sound in the other direction too:
-// def-reachability is a *may* analysis (union over predecessors, so a
-// generation defined on any path reaching the block counts), and the
-// backward fixpoint is the least fixpoint of the intersected
-// equations, so no live generation is ever dropped — only generations
-// that cannot exist at the point are removed. (A generation defined
-// in a loop body is may-defined at the loop head via the back-edge,
-// so loop-carried liveness still flows — see the loop tests.)
+// G4 (muse 36674, reworked muse 36722): liveness must be
+// conditioned on def-reachability, because D2 attributes a use to
+// every generation created earlier in walk order, so a use may name
+// a generation on a path where its creation has not run
+// (join-before-arm walk order: a post-join use is walked before the
+// arm that creates the generation). The conditioning lives in the
+// transfer function (`∩ def_in[b]` in `live_in`) and in the
+// per-edge flow above — NEVER as a post-hoc intersection on the
+// joined live set: the old `live_out[b] = (∪ live_in[succ]) ∩
+// def_out[b]` computed liveness unconditionally and then shrank it,
+// and the shrunken fixpoint cannot grow back, so a generation live
+// on some path was dropped from a predecessor's exit and released
+// early (SubQ first vote, muse 36695). The intersection is sound in
+// the other direction: def-reachability is a *may* analysis (union
+// over predecessors, so a generation defined on any path reaching
+// the block counts), and the backward fixpoint is the least fixpoint
+// of the edge-conditioned equations, so no live generation is ever
+// dropped — only generations that cannot exist at the point are
+// removed. (A generation defined in a loop body is may-defined at
+// the loop head via the back-edge, so loop-carried liveness still
+// flows — see the loop tests.) The weak-retain disjunct is the
+// sound direction on purpose: releases are name-based (`!r;`), so
+// dropping a generation on an edge where its def does not reach
+// could let D5 release the name while it holds a different, live
+// generation.
+//
+// Last uses are derived only from the CONVERGED live set, never
+// mid-iteration (a value-tail loop is the biting case: recording a
+// last use while the back-edge has not yet propagated the use makes
+// the loop body look dead). A block use counts only when the
+// generation is really defined at the block's exit (`g ∈
+// def_out[b]`): a walk-order phantom use of an undefined generation
+// is not a last use (D3-G7). A tail use counts per incoming edge of
+// its join — never at the join itself — and never when the join is
+// a loop head (loop taint: the use repeats every iteration, so the
+// release belongs after the loop, which is D5's job).
 //
 // D2-G3 contract: `tail_kills` are NOT kills — they are ignored
 // entirely (a borrow rebound/released in a value tail stays live; the
@@ -1803,16 +1978,33 @@ impl<'a> Analyzer<'a> {
 //   pre-rebind generation only (the arm-created generation is walked
 //   later), so the old generation stays live out of the rebind arm
 //   into the join. Sound over-approximation; D5 releases the old
-//   generation after the join, never inside the arm.
+//   generation after the join, never inside the arm. (Tail uses no
+//   longer share this: since the rework they are edge-uses with
+//   per-edge last-use derivation, see above.)
 // * D3-G4 (carried from D2-G1): a kill does not end a generation
 //   created later in walk order (loop-carried); the generation stays
-//   live across the back-edge. Sound, less precise.
+//   live across the back-edge. Sound, less precise. (The kill
+//   itself is now edge-conditioned — D3 rework, muse 36722 — but the
+//   walk-order limitation behind G4 is unchanged.)
 // * D3-G5: `writes` (D2 `BlockWrite`s) do not enter the liveness
 //   equations — liveness is uses/kills/defs only. Conflict checks
-//   (D4/D6) combine `live_out` with `writes` themselves.
+//   (D4/D6) combine `live_out` with `writes` themselves. Since the
+//   rework, opaque calls with a direct `&mut` argument are modeled
+//   as may-writes (`WriteKind::Call`); `&mut` references nested in
+//   literals and non-place arguments are still unmodeled (D8).
 // * D3-G6 (carried from D1 v1 gap): value-position control flow is
 //   not split, so all its uses/kills land in the enclosing block;
 //   liveness loses precision there, never soundness.
+// * D3-G7 (walk-order phantom uses): a use may resolve to a
+//   generation that is not defined on the use's path (join-before-arm
+//   walk order). The last-use candidacy condition (`g ∈ def_out[b]`)
+//   keeps such a use from becoming a last-use, but the attribution
+//   itself is still D2's; D5 must only release a generation that is
+//   really live at the release point.
+// * D5 input (loop-carried tail uses): a tail use on a loop-head
+//   join yields no last use (loop taint), so a generation used only
+//   in a loop-body tail has no last-use block — D5 must place its
+//   release at the loop exit, not inside the loop.
 
 /// Backward may-liveness over the D1 `Cfg` with the D2 `UseKill` sets,
 /// per borrow generation. All sets are block-granular; see the section
@@ -1830,9 +2022,11 @@ pub struct Liveness {
     /// Generations that may have been defined on some path reaching
     /// each block's exit.
     pub def_out: Vec<BTreeSet<BorrowId>>,
-    /// Per borrow generation (index = `BorrowId.0`): blocks where the
-    /// generation is used and not live after the block — its last-use
-    /// points. A generation with no use has no last uses.
+    /// Per borrow generation (index = `BorrowId.0`): its last-use
+    /// points — blocks where it is used and not live after the block,
+    /// plus predecessor blocks of a tail-use join (edge-uses; never
+    /// the join itself, never from a loop-head join). A generation
+    /// with no (real) use has no last uses.
     pub last_uses: Vec<Vec<BlockId>>,
 }
 
@@ -1911,19 +2105,48 @@ impl Liveness {
             );
         }
 
-        // Backward liveness fixpoint (least fixpoint from empty sets),
-        // intersected with def-reachability at both ends (G4).
+        // Tail uses grouped by join block, for the edge-conditioned
+        // flow: a tail use is a may-use on every incoming edge of its
+        // join (D3 rework, muse 36722).
+        let mut tail_by_join: Vec<BTreeSet<BorrowId>> = vec![BTreeSet::new(); n];
+        for tu in &uk.tail_uses {
+            tail_by_join[tu.join.0].insert(tu.id);
+        }
+
+        // Backward liveness fixpoint (least fixpoint from empty sets).
+        // G4 lives in the transfer function below (`∩ def_in[b]`)
+        // and in the per-edge flow — never a post-hoc intersection
+        // on the joined live set (see section docs).
         let mut live_in = vec![BTreeSet::new(); n];
         let mut live_out = vec![BTreeSet::new(); n];
         let mut iter = 0usize;
         loop {
             let mut changed = false;
             for b in (0..n).rev() {
+                // `live_out[b] = ∪ edge_live[b→s]`: a use in `s`
+                // flows back only on edges where its generation is
+                // defined at `b`'s exit; a generation live in `s`
+                // flows back unless `s` kills it on a def-reaching
+                // edge (weak retain otherwise); a tail use on the
+                // edge contributes when defined at `b`'s exit.
                 let mut new_out = BTreeSet::new();
                 for (s, _) in cfg.successors(BlockId(b)) {
-                    new_out.extend(live_in[s.0].iter().copied());
+                    for &id in &uk.blocks[s.0].uses {
+                        if def_out[b].contains(&id) {
+                            new_out.insert(id);
+                        }
+                    }
+                    for &id in &live_in[s.0] {
+                        if !uk.blocks[s.0].kills.contains(&id) || !def_out[b].contains(&id) {
+                            new_out.insert(id);
+                        }
+                    }
+                    for &id in &tail_by_join[s.0] {
+                        if def_out[b].contains(&id) {
+                            new_out.insert(id);
+                        }
+                    }
                 }
-                new_out.retain(|id| def_out[b].contains(id));
                 if new_out != live_out[b] {
                     live_out[b] = new_out;
                     changed = true;
@@ -1950,16 +2173,39 @@ impl Liveness {
             );
         }
 
-        // Last uses: a block where the generation is used and not live
-        // after the block. `tail_kills` play no part here — a use in a
-        // block after a (tail) kill still counts (G3).
+        // Last uses, derived only from the CONVERGED live set (never
+        // mid-iteration). A block use counts only when the generation
+        // is really defined at the block's exit (D3-G7: a walk-order
+        // phantom use of an undefined generation is not a last use).
+        // A tail use counts per incoming edge of its join — never at
+        // the join itself, and never when the join is a loop head
+        // (loop taint: the use repeats every iteration). `tail_kills`
+        // play no part here — a use in a block after a (tail) kill
+        // still counts (G3).
         let mut last_uses: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
         for (b, blk) in uk.blocks.iter().enumerate() {
             for &id in &blk.uses {
-                if !live_out[b].contains(&id) {
+                if def_out[b].contains(&id) && !live_out[b].contains(&id) {
                     last_uses[id.0].push(BlockId(b));
                 }
             }
+        }
+        for tu in &uk.tail_uses {
+            if tu.loop_head {
+                continue;
+            }
+            for &p in &preds[tu.join.0] {
+                if p == tu.join {
+                    continue;
+                }
+                if def_out[p.0].contains(&tu.id) && !live_in[tu.join.0].contains(&tu.id) {
+                    last_uses[tu.id.0].push(p);
+                }
+            }
+        }
+        for v in last_uses.iter_mut() {
+            v.sort_by_key(|b| b.0);
+            v.dedup();
         }
 
         Liveness {
@@ -2199,7 +2445,7 @@ mod tests_d2 {
     }
 
     #[test]
-    fn match_tail_use_goes_to_join() {
+    fn match_tail_use_is_edge_use() {
         let (cfg, uk) = usekill_of(
             "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { *r }, _ => { 2 }, } }",
             "main",
@@ -2207,13 +2453,19 @@ mod tests_d2 {
         assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
         let g0 = uk.borrows[0].id;
         // 0 exit, 1 head [lets, match], 2 join (both arms are tails).
+        // D3 rework (muse 36722): a tail use is an edge-use on the
+        // join's incoming edges, never a use of the join block itself.
         assert_eq!(cfg.blocks.len(), 3, "{}", cfg.dump());
         assert!(uk.blocks[1].uses.is_empty());
-        assert!(uses_has(&uk, 2, g0));
+        assert!(uk.blocks[2].uses.is_empty(), "{}", uk.dump());
+        assert_eq!(uk.tail_uses.len(), 1, "{}", uk.dump());
+        assert_eq!(uk.tail_uses[0].id, g0);
+        assert_eq!(uk.tail_uses[0].join, BlockId(2));
+        assert!(!uk.tail_uses[0].loop_head);
     }
 
     #[test]
-    fn tail_use_with_diverging_arm_goes_to_exit() {
+    fn tail_use_with_diverging_arm_edge_use_at_exit() {
         let (_cfg, uk) = usekill_of(
             "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { return; }, _ => { *r }, } }",
             "main",
@@ -2221,9 +2473,15 @@ mod tests_d2 {
         assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
         let g0 = uk.borrows[0].id;
         // 0 exit, 1 head, 2 join, 3 return-arm: the only block both
-        // arms reach is the exit, so the tail use lands there.
+        // arms reach is the exit, so the tail use's join is the exit —
+        // recorded as an edge-use there (D3 rework, muse 36722), not
+        // as a use of the exit block.
         assert!(uk.blocks[1].uses.is_empty());
-        assert!(uses_has(&uk, 0, g0));
+        assert!(uk.blocks[0].uses.is_empty(), "{}", uk.dump());
+        assert_eq!(uk.tail_uses.len(), 1, "{}", uk.dump());
+        assert_eq!(uk.tail_uses[0].id, g0);
+        assert_eq!(uk.tail_uses[0].join, BlockId(0));
+        assert!(!uk.tail_uses[0].loop_head);
     }
 
     #[test]
@@ -2308,6 +2566,10 @@ mod tests_d3 {
 
     fn live_out(lv: &Liveness, block: usize, id: BorrowId) -> bool {
         lv.is_live_out(BlockId(block), id)
+    }
+
+    fn uses_has(uk: &UseKill, block: usize, id: BorrowId) -> bool {
+        uk.blocks[block].uses.contains(&id)
     }
 
     #[test]
@@ -2543,5 +2805,161 @@ mod tests_d3 {
         assert!(lv.dump().contains("block 1: live_in=[] live_out=[]"));
         assert!(lv.dump().contains("last_uses: 0->[1]"));
         assert_eq!(uk.borrows.len(), 1);
+    }
+
+    // --- D3 rework probes (muse 36722; SubQ first vote muse 36695) ---
+
+    #[test]
+    fn edge_conditioned_kill_retains_liveness() {
+        // Item 1 (G4 in the transfer function + edge-conditioned
+        // kills). `r` is created in the then-arm of the first `if`
+        // and used+rebound in the then-arm of the second; the else
+        // arm of the first `if` never defines it. The fixture is
+        // deliberately out-of-scope (as in the G4 test above): it
+        // probes the analysis machinery, not a real Rust program.
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let mut y = 1; let c1 = true; let c2 = true; if c1 { let r = &x; let a = *r; } else { let b = 0; } if c2 { let d = *r; r = &y; } else { let e = 0; } let f = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 2, "{}", uk.dump());
+        let (g0, g1) = (uk.borrows[0].id, uk.borrows[1].id);
+        // 0 exit, 1 head [lets, if c1], 2 join1 [if c2], 3 then1
+        // [let r, let a], 4 else1 [let b], 5 join2 [let f], 6 then2
+        // [let d, r = &y], 7 else2 [let e]. The discriminating fact:
+        // g0 is live out of the else1 arm (block 4) even though that
+        // arm never defines it — the old post-hoc `∩ def_out[b]` in
+        // live_out dropped it there (fixpoint shrunk too far); the
+        // edge-conditioned form retains it (the join uses it, and the
+        // kill in block 6 is a same-block use-then-kill, so the use
+        // wins). The only last use is the then2 use.
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(6)], "{}", lv.dump());
+        assert!(lv.last_uses_of(g1).is_empty(), "{}", lv.dump());
+        assert!(live_out(&lv, 4, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 2, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 6, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn tail_use_in_loop_has_no_last_use() {
+        // Item 3 (value-tail use as a may-use on each incoming edge
+        // of the join; loop-head join carries loop taint; last-use
+        // never lands on the join itself). The match is the loop
+        // body's statement (it lives in the loop head block — `loop`
+        // builds its body into the head); its join flows back to the
+        // head. The tail use (`*r`) repeats every iteration: it
+        // yields no last use anywhere, and the borrow stays live at
+        // the join. Note the shape: the join here is the match join
+        // (block 4), not the loop head itself — `loop_head` is false
+        // for it. A tail-use join that IS a loop head is not
+        // producible with the current parser/builder (the D2 join is
+        // first_common_reachable — the CFG join, the exit, or an arm
+        // block — and arm bodies' `continue` goes through
+        // parse_block_tail/parse_expr, so it does not bypass the CFG
+        // join); the `loop_head` skip in the derivation is a
+        // defensive guard for future D1 shapes, and it is exercised
+        // only by that branch being present, not by a fixture.
+        let (cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let y = 1; loop { match y { Some(v) => { continue; }, _ => { let _a = 1; *r }, } } }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 [lets, loop], 2 loop head [match], 3 loop join,
+        // 4 match join (-> 2 BackEdge), 5 continue-arm, 6 else-arm.
+        assert_eq!(cfg.blocks.len(), 7, "{}", cfg.dump());
+        assert_eq!(uk.tail_uses.len(), 1, "{}", uk.dump());
+        assert_eq!(uk.tail_uses[0].id, g0);
+        assert_eq!(uk.tail_uses[0].join, BlockId(4));
+        assert!(!uk.tail_uses[0].loop_head);
+        let join = uk.tail_uses[0].join;
+        assert!(live_in(&lv, join.0, g0), "{}", lv.dump());
+        assert!(lv.last_uses_of(g0).is_empty(), "{}", lv.dump());
+    }
+
+    #[test]
+    fn tail_use_last_use_is_on_the_arm_not_the_join() {
+        // Item 3 (non-loop case): a match-arm tail use is a may-use
+        // on every incoming edge of the join, so the last uses land
+        // on the predecessor blocks — never on the join itself, and
+        // the join does not count the tail use as its own use.
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { let _a = 1; *r }, _ => { let _b = 2; 0 }, } let z = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, match], 2 join [let z], 3 then-arm
+        // [let _a], 4 else-arm [let _b].
+        assert_eq!(uk.tail_uses.len(), 1, "{}", uk.dump());
+        assert_eq!(uk.tail_uses[0].id, g0);
+        assert_eq!(uk.tail_uses[0].join, BlockId(2));
+        assert!(!uk.tail_uses[0].loop_head);
+        assert!(uk.blocks[2].uses.is_empty(), "{}", uk.dump());
+        assert!(!live_in(&lv, 2, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 4, g0), "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(3), BlockId(4)], "{}", lv.dump());
+    }
+
+    #[test]
+    fn call_with_mut_arg_is_a_may_write() {
+        // Item 4 (`f(&mut x)` is a may-write, not precision loss).
+        let (_cfg, uk, _lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; f(&mut x); let y = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 [lets, f(&mut x), let y]: the call records a
+        // may-write to `x`, and the borrow is still used after it.
+        assert!(uk.blocks[1]
+            .writes
+            .iter()
+            .any(|w| w.place.display() == "x" && w.kind == WriteKind::Call),
+            "{}", uk.dump());
+        assert!(uses_has(&uk, 1, g0), "{}", uk.dump());
+    }
+
+    #[test]
+    fn call_with_mut_deref_arg_writes_through_borrow() {
+        // Item 4 (`f(&mut *r)`): the may-write goes through the
+        // borrow it dereferences.
+        let (_cfg, uk, _lv) = liveness_of(
+            "fn main() { let mut x = 0; let m = &mut x; f(&mut *m); }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        // 0 exit, 1 [lets, f(&mut *m)]: one may-write to `m`
+        // through borrow `m`.
+        assert!(uk.blocks[1].writes.iter().any(|w| w.place.display() == "m"
+            && w.kind == WriteKind::Call
+            && w.through_borrow.as_deref() == Some("m")),
+            "{}", uk.dump());
+    }
+
+    #[test]
+    fn phantom_use_is_not_a_last_use() {
+        // Item 2 (last-use only from the converged live set, with a
+        // real-use candidacy condition). `r` is created in the
+        // then-arm but used in the else-arm — a walk-order phantom
+        // (the generation is not defined on that path; the fixture
+        // is deliberately out-of-scope, as in the G4 test). The
+        // phantom use must not become a last-use: a phantom last-use
+        // would let D5 release the name where it holds a different,
+        // live generation.
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let c = true; if c { let r = &x; let a = *r; } else { let b = *r; } let d = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, if], 2 join [let d], 3 then [let r,
+        // let a], 4 else [let b]. The else-arm use resolves to g0
+        // (walk order) but g0 is not defined at the else-arm's exit,
+        // so only the then-arm is a last use.
+        assert!(uses_has(&uk, 4, g0), "{}", uk.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(3)], "{}", lv.dump());
     }
 }
