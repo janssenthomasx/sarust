@@ -1,0 +1,13 @@
+// expect: DEF-RSA-PUSH-WHILE-MUT-LIVE
+// DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408, gap A under (cxiv)): push on the borrowed
+// container itself while a &mut borrow is in scope (Rust-illegal;
+// SLA lets it through, so the frontend must reject it).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let m = &mut v;
+    v.push(30);
+    println!("m0={} len={}", m[0], m.len());
+    return 0;
+}

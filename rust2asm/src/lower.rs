@@ -3247,6 +3247,12 @@ struct BorrowPass<'a> {
     /// rejects on scope, not last use. Scoped per statement
     /// list (process_list truncates on exit).
     seen_shared: Vec<(String, Place)>,
+    /// Mutable borrows created earlier in the current statement
+    /// list (DEF-RSA-PUSH-WHILE-MUT-LIVE, muse 36408, gap A
+    /// under (cxiv)): (name, target). Same conservative scope
+    /// rule as `seen_shared`; the check exempts calls made
+    /// through a borrow itself (`m.push(..)` stays legal).
+    seen_mut: Vec<(String, Place)>,
 }
 
 impl<'a> BorrowPass<'a> {
@@ -4588,6 +4594,13 @@ impl<'a> BorrowPass<'a> {
     /// covers the call on the borrowed container itself
     /// (`v.push(..)` while `r = &v` is in scope). `len` is
     /// read-only and is not in MUTATING_METHODS.
+    /// DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408, gap A under
+    /// (cxiv)): the same shape for a live `&mut` borrow
+    /// (`v.push(..)` while `m = &mut v` is in scope), tracked
+    /// in `seen_mut`. Calls made through a borrow itself
+    /// (`m.push(..)`, `(*m).push(..)`) are exempt: the receiver's
+    /// root is a live (or param) borrow, so the call mutates
+    /// through that borrow, which is the legitimate path.
     fn check_mutating_method(
         &self,
         stmt: &Stmt,
@@ -4611,6 +4624,26 @@ impl<'a> BorrowPass<'a> {
                 self.fname,
                 place.display()
             )));
+        }
+        // DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408, gap A under
+        // (cxiv)): same shape, live `&mut` borrow. Exempt calls
+        // through a borrow itself (see doc comment above); P08
+        // (check_temps, runs first) already rejects a mutating
+        // call through a shared borrow.
+        let through_borrow = expr_root_name(recv)
+            .map(|root| live.contains_key(&root) || self.param_borrows.contains_key(&root))
+            .unwrap_or(false);
+        if !through_borrow {
+            for (bname, target) in &self.seen_mut {
+                if !target.overlaps(&place) {
+                    continue;
+                }
+                return Err(self.lower_err(format!(
+                    "in fn '{}': cannot call mutating method `{name}` on `{}` while mutable borrow `{bname}` is still in scope (DEF-RSA-PUSH-WHILE-MUT-LIVE: a mutable borrow of the container is live across a push / pop / remove)",
+                    self.fname,
+                    place.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -4920,6 +4953,8 @@ impl<'a> BorrowPass<'a> {
                             // check (scope, not last use).
                             if !m {
                                 self.seen_shared.push((name.clone(), place.clone()));
+                            } else {
+                                self.seen_mut.push((name.clone(), place.clone()));
                             }
                             let bind = BorrowBind {
                                 name: name.clone(),
@@ -5020,6 +5055,8 @@ impl<'a> BorrowPass<'a> {
                         // 36344): as for a creation (see above).
                         if !m {
                             self.seen_shared.push((tname.clone(), place.clone()));
+                        } else {
+                            self.seen_mut.push((tname.clone(), place.clone()));
                         }
                         let bind = BorrowBind {
                             name: tname.clone(),
@@ -5192,9 +5229,11 @@ impl<'a> BorrowPass<'a> {
         let lookup = orig.clone();
         let mut out: Vec<Stmt> = Vec::with_capacity(orig.len() + 4);
         let mut live_here: HashMap<String, BorrowBind> = live_entry.clone();
-        // DEF-RSA-PUSH-WHILE-SHARED-LIVE (muse 36344): borrows
+        // DEF-RSA-PUSH-WHILE-SHARED-LIVE (muse 36344) and
+        // DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408): borrows
         // created inside this list must not leak past it.
         let seen_mark = self.seen_shared.len();
+        let seen_mut_mark = self.seen_mut.len();
         for (i, mut stmt) in orig.into_iter().enumerate() {
             self.check_stmt(&stmt, i, &lookup, &live_here, loop_depth)?;
             let mut pre: Vec<Stmt> = Vec::new();
@@ -5206,6 +5245,7 @@ impl<'a> BorrowPass<'a> {
             self.emit_releases(i, &lookup, &mut live_here, &mut out)?;
         }
         self.seen_shared.truncate(seen_mark);
+        self.seen_mut.truncate(seen_mut_mark);
         *stmts = out;
         Ok(())
     }
@@ -5327,6 +5367,7 @@ fn desugar_borrows(
         taken,
         borrow_names: HashSet::new(),
         seen_shared: Vec::new(),
+        seen_mut: Vec::new(),
     };
     let live_entry: HashMap<String, BorrowBind> = HashMap::new();
     pass.process_list(&mut f.body, &live_entry, 0)
@@ -6853,6 +6894,58 @@ mod tests {
         .unwrap();
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("v.push(10)"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_push_while_mut_borrow_live() {
+        // DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408, gap A under
+        // (cxiv)): `v.push(..)` while `m = &mut v` is in scope
+        // is loud, even though SLA silently accepts it (segment
+        // probe a1).
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m = &mut v; v.push(30); println!(\"{}\", m[0]); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-MUT-LIVE"), "{e}");
+    }
+
+    #[test]
+    fn rejects_pop_while_mut_index_borrow_live() {
+        // Same defect via `pop` and an `&mut` index borrow.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m = &mut v[0]; v.pop(); println!(\"{}\", *m); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-MUT-LIVE"), "{e}");
+    }
+
+    #[test]
+    fn rejects_push_after_dead_mut_borrow() {
+        // Known over-rejection (conservative form, muse 36408):
+        // the borrow's last use precedes the push, so this is
+        // NLL-legal Rust; the D segment's last-use analysis
+        // will relax it. Registered, not silently worked around.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m = &mut v; println!(\"{}\", m[0]); v.push(30); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-MUT-LIVE"), "{e}");
+    }
+
+    #[test]
+    fn push_through_mut_borrow_lowers() {
+        // Positive control: pushing through the `&mut` borrow
+        // itself stays legal (the exemption in
+        // check_mutating_method).
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m = &mut v; m.push(30); println!(\"{}\", m[0]); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("push(30)"), "{sla}");
     }
 
     #[test]
