@@ -3253,6 +3253,16 @@ struct BorrowPass<'a> {
     /// rule as `seen_shared`; the check exempts calls made
     /// through a borrow itself (`m.push(..)` stays legal).
     seen_mut: Vec<(String, Place)>,
+    /// D4 per-function liveness table (`dseg::analyze` once per fn
+    /// in `desugar_borrows`); `None` when the pass runs without it.
+    /// `last_use_of` / `is_live_at` consult it instead of
+    /// rescanning lists; `check_stmt` stays the only conflict
+    /// judgement centre (R1).
+    dseg: Option<crate::dseg::DsegTable>,
+    /// D4 list id of the statement list currently being processed
+    /// (`None` for value-position lists the CFG does not split);
+    /// set and restored by `process_list`.
+    cur_list: Option<crate::dseg::ListId>,
 }
 
 impl<'a> BorrowPass<'a> {
@@ -4026,7 +4036,26 @@ impl<'a> BorrowPass<'a> {
 impl<'a> BorrowPass<'a> {
     /// Last statement index in `stmts` that uses borrow `b`, over
     /// this generation only (from its creation to its next rebind).
+    /// D4: consults the per-function dseg table when the current
+    /// list is mapped (statement-position lists); otherwise falls
+    /// back to the list scan (value-position lists the CFG does
+    /// not split). The table query keeps the old scan's semantics
+    /// exactly (see `DsegTable::last_use_in_list`), so no
+    /// already-accepted code changes output.
     fn last_use_of(&self, stmts: &[Stmt], b: &BorrowBind) -> Option<usize> {
+        if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+            let to = rebind_indices(stmts, &b.name)
+                .iter()
+                .find(|&&j| j > b.created)
+                .copied()
+                .unwrap_or(stmts.len());
+            return dseg.last_use_in_list(list, &b.name, b.created, to);
+        }
+        self.last_use_of_scan(stmts, b)
+    }
+
+    /// Pre-D4 list scan (kept as the fallback for unmapped lists).
+    fn last_use_of_scan(&self, stmts: &[Stmt], b: &BorrowBind) -> Option<usize> {
         let rebinds = rebind_indices(stmts, &b.name);
         let to = rebinds
             .iter()
@@ -5223,6 +5252,22 @@ impl<'a> BorrowPass<'a> {
         loop_depth: usize,
     ) -> RsaResult<()> {
         let orig = std::mem::take(stmts);
+        // D4: identify this list in the per-function table. The
+        // buffer address is stable across the `take` (the buffer is
+        // not reallocated); an empty list holds no statements, so it
+        // is never queried and keeps `cur_list` unset. Nested calls
+        // (via `process_expr`) save and restore the enclosing id.
+        // On error the pass is discarded, so the stale value below
+        // the early return is harmless.
+        let saved_list = self.cur_list;
+        if !orig.is_empty() {
+            self.cur_list = self
+                .dseg
+                .as_ref()
+                .and_then(|d| d.list_id_of(orig.as_ptr()));
+        } else {
+            self.cur_list = None;
+        }
         // The checks and the release placement read the ORIGINAL
         // statements (indices are stable there); the transform
         // consumes `orig` statement by statement.
@@ -5246,6 +5291,7 @@ impl<'a> BorrowPass<'a> {
         }
         self.seen_shared.truncate(seen_mark);
         self.seen_mut.truncate(seen_mut_mark);
+        self.cur_list = saved_list;
         *stmts = out;
         Ok(())
     }
@@ -5355,6 +5401,15 @@ fn desugar_borrows(
         }
     }
     let taken = collect_locals(f);
+    // D4 (muse 36833; ANALYSIS-D §2.2): run the dseg analysis once
+    // per function on the hoisted body, before any `check_stmt`.
+    // Read-only; `BorrowPass` consults it for `last_use_of` /
+    // `is_live_at`. Params are taken from `param_borrows` above
+    // (same rule, sorted for a deterministic table).
+    let mut dseg_params: Vec<(String, bool)> =
+        param_borrows.iter().map(|(n, m)| (n.clone(), *m)).collect();
+    dseg_params.sort();
+    let dseg_table = crate::dseg::DsegTable::analyze(&f.body, &dseg_params);
     let mut pass = BorrowPass {
         fname: mangled,
         cur,
@@ -5368,6 +5423,8 @@ fn desugar_borrows(
         borrow_names: HashSet::new(),
         seen_shared: Vec::new(),
         seen_mut: Vec::new(),
+        dseg: Some(dseg_table),
+        cur_list: None,
     };
     let live_entry: HashMap<String, BorrowBind> = HashMap::new();
     pass.process_list(&mut f.body, &live_entry, 0)

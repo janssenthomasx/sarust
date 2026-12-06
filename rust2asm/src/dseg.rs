@@ -31,6 +31,13 @@ use crate::ast::{AssignTarget, Expr, Stmt};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId(pub usize);
 
+/// A statement-list identifier: one `build_list` call in the CFG
+/// builder (D4). The top-level function body is list 0; nested lists
+/// (arms, bodies, block expressions) take fresh ids in build order.
+/// D4 keys the pass-side list map on this id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ListId(pub usize);
+
 /// What a CFG edge means. `Fallthrough` is the straight-line successor;
 /// `Branch` is a taken/not-taken arm of `if`/`while`/`for`;
 /// `BackEdge` closes a loop body to its head; `Break`/`Continue`/`Return`
@@ -60,6 +67,31 @@ pub struct Cfg {
     pub blocks: Vec<Block>,
     pub entry: BlockId,
     pub exit: BlockId,
+    /// (list, index-in-list) -> (block, stmt-in-block): where each
+    /// statement list's statements landed. Recorded by the builder
+    /// (the single source of truth for block assignment). Only
+    /// statement-position lists are built; value-position lists (D1
+    /// v1 gap) have no entry, and D4 falls back to the old scan for
+    /// them.
+    pub stmt_loc: HashMap<(ListId, usize), (BlockId, usize)>,
+    /// (block, stmt-in-block) -> (list, index-in-list): where a use
+    /// point attributes. The inverse of `stmt_loc`, plus the
+    /// `else if` head statements (clones, not list statements),
+    /// which attribute to the outer `if` statement.
+    pub block_loc: HashMap<(BlockId, usize), (ListId, usize)>,
+    /// Nested list -> the (list, index) of the statement that owns
+    /// it (the `if` / `loop` / `while` / `for` / `match` /
+    /// block-expression statement in the enclosing list). Absent for
+    /// the top list.
+    pub list_owner: HashMap<ListId, (ListId, usize)>,
+    /// Statement-list buffer address -> its id. The builder records
+    /// the slice pointer it was handed; the pass looks a list up by
+    /// the buffer address of the list it is processing
+    /// (`std::mem::take` preserves the buffer). Addresses are keys
+    /// only — never dereferenced. Empty lists are not recorded
+    /// (their pointers are dangling and non-unique); they hold no
+    /// statements, so the pass never queries them.
+    pub list_ptrs: HashMap<*const Stmt, ListId>,
 }
 
 impl Cfg {
@@ -71,14 +103,23 @@ impl Cfg {
             blocks: Vec::new(),
             open: None,
             exit: BlockId(0),
+            next_list: 0,
+            list_ptrs: HashMap::new(),
+            list_owner: HashMap::new(),
+            stmt_loc: HashMap::new(),
+            block_loc: HashMap::new(),
         };
         let exit = b.new_block();
         b.exit = exit;
-        let entry = b.build_list(stmts, (exit, EdgeKind::Fallthrough), None, None);
+        let entry = b.build_list(stmts, (exit, EdgeKind::Fallthrough), None, None, None);
         Cfg {
             blocks: b.blocks,
             entry,
             exit,
+            stmt_loc: b.stmt_loc,
+            block_loc: b.block_loc,
+            list_owner: b.list_owner,
+            list_ptrs: b.list_ptrs,
         }
     }
 
@@ -126,6 +167,16 @@ struct Builder {
     /// Invariant: `build_list` leaves this `None` on return.
     open: Option<BlockId>,
     exit: BlockId,
+    /// Next fresh statement-list id (D4).
+    next_list: usize,
+    /// Statement-list buffer address -> its id (D4; see `Cfg`).
+    list_ptrs: HashMap<*const Stmt, ListId>,
+    /// Nested list -> owning (list, index) (D4; see `Cfg`).
+    list_owner: HashMap<ListId, (ListId, usize)>,
+    /// (list, index) -> (block, stmt-in-block) (D4; see `Cfg`).
+    stmt_loc: HashMap<(ListId, usize), (BlockId, usize)>,
+    /// (block, stmt-in-block) -> (list, index) (D4; see `Cfg`).
+    block_loc: HashMap<(BlockId, usize), (ListId, usize)>,
 }
 
 impl Builder {
@@ -164,52 +215,85 @@ impl Builder {
         }
     }
 
+    /// Push a statement into a block, recording where it landed
+    /// (D4 location maps; see `Cfg`).
+    fn push_stmt(&mut self, list: ListId, idx: usize, block: BlockId, stmt: Stmt) {
+        let pos = self.blocks[block.0].stmts.len();
+        self.blocks[block.0].stmts.push(stmt);
+        self.stmt_loc.insert((list, idx), (block, pos));
+        self.block_loc.insert((block, pos), (list, idx));
+    }
+
     /// Build blocks for `stmts` whose fallthrough continuation is `next`.
     /// Returns the entry block of this list (`next.0` when the list is
     /// empty). `loop_ctx` is the innermost enclosing loop, if any.
     /// `open_override` makes the list's statements accumulate into an
     /// already-created block (the `loop` head) instead of a fresh one.
+    /// `owner` is the (list, index) of the statement that owns this
+    /// list, if it is nested (D4; `None` for the top-level body).
     fn build_list(
         &mut self,
         stmts: &[Stmt],
         next: (BlockId, EdgeKind),
         loop_ctx: Option<LoopCtx>,
         open_override: Option<BlockId>,
+        owner: Option<(ListId, usize)>,
     ) -> BlockId {
+        let list_id = ListId(self.next_list);
+        self.next_list += 1;
+        if !stmts.is_empty() {
+            self.list_ptrs.insert(stmts.as_ptr(), list_id);
+        }
+        if let Some(owner) = owner {
+            self.list_owner.insert(list_id, owner);
+        }
         let mut entry: Option<BlockId> = open_override;
         if let Some(id) = open_override {
             debug_assert!(self.open.is_none());
             self.open = Some(id);
         }
-        for stmt in stmts {
+        for (idx, stmt) in stmts.iter().enumerate() {
             match stmt {
                 Stmt::Return(_) => {
                     let id = self.ensure_open(&mut entry);
-                    self.blocks[id.0].stmts.push(stmt.clone());
+                    self.push_stmt(list_id, idx, id, stmt.clone());
                     let exit = self.exit;
                     self.close_open(vec![(exit, EdgeKind::Return)]);
                 }
                 Stmt::Break => {
                     let id = self.ensure_open(&mut entry);
-                    self.blocks[id.0].stmts.push(stmt.clone());
+                    self.push_stmt(list_id, idx, id, stmt.clone());
                     let tgt = loop_ctx.map_or(self.exit, |(_, e)| e);
                     self.close_open(vec![(tgt, EdgeKind::Break)]);
                 }
                 Stmt::Continue => {
                     let id = self.ensure_open(&mut entry);
-                    self.blocks[id.0].stmts.push(stmt.clone());
+                    self.push_stmt(list_id, idx, id, stmt.clone());
                     let tgt = loop_ctx.map_or(self.exit, |(h, _)| h);
                     self.close_open(vec![(tgt, EdgeKind::Continue)]);
                 }
-                Stmt::Expr(Expr::If { .. }) => self.build_if(stmt, loop_ctx, &mut entry),
-                Stmt::Expr(Expr::Loop(_)) => self.build_loop(stmt, &mut entry),
-                Stmt::Expr(Expr::While { .. }) => self.build_while(stmt, &mut entry),
-                Stmt::Expr(Expr::For { .. }) => self.build_while(stmt, &mut entry),
-                Stmt::Expr(Expr::Match { .. }) => self.build_match(stmt, loop_ctx, &mut entry),
+                Stmt::Expr(Expr::If { .. }) => {
+                    self.build_if(stmt, list_id, idx, loop_ctx, &mut entry)
+                }
+                Stmt::Expr(Expr::Loop(_)) => self.build_loop(stmt, list_id, idx, &mut entry),
+                Stmt::Expr(Expr::While { .. }) => {
+                    self.build_while(stmt, list_id, idx, &mut entry)
+                }
+                Stmt::Expr(Expr::For { .. }) => {
+                    self.build_while(stmt, list_id, idx, &mut entry)
+                }
+                Stmt::Expr(Expr::Match { .. }) => {
+                    self.build_match(stmt, list_id, idx, loop_ctx, &mut entry)
+                }
                 Stmt::Expr(Expr::Block(inner)) => {
                     let join = self.new_block();
-                    let inner_entry =
-                        self.build_list(inner, (join, EdgeKind::Fallthrough), loop_ctx, None);
+                    let inner_entry = self.build_list(
+                        inner,
+                        (join, EdgeKind::Fallthrough),
+                        loop_ctx,
+                        None,
+                        Some((list_id, idx)),
+                    );
                     if entry.is_none() {
                         entry = Some(inner_entry);
                     }
@@ -219,7 +303,7 @@ impl Builder {
                 // early-return, so the block also edges to the exit.
                 _ => {
                     let id = self.ensure_open(&mut entry);
-                    self.blocks[id.0].stmts.push(stmt.clone());
+                    self.push_stmt(list_id, idx, id, stmt.clone());
                     if stmt_has_try(stmt) {
                         let join = self.new_block();
                         let exit = self.exit;
@@ -241,6 +325,8 @@ impl Builder {
     fn build_if(
         &mut self,
         stmt: &Stmt,
+        list: ListId,
+        idx: usize,
         loop_ctx: Option<LoopCtx>,
         entry: &mut Option<BlockId>,
     ) {
@@ -250,22 +336,28 @@ impl Builder {
         };
         let join = self.new_block();
         let head = self.ensure_open(entry);
-        self.blocks[head.0].stmts.push(stmt.clone());
+        self.push_stmt(list, idx, head, stmt.clone());
         self.open = None;
-        let then_entry = self.build_list(then, (join, EdgeKind::Fallthrough), loop_ctx, None);
+        let then_entry = self.build_list(
+            then,
+            (join, EdgeKind::Fallthrough),
+            loop_ctx,
+            None,
+            Some((list, idx)),
+        );
         let else_entry = match els {
             Some(e) => match &**e {
-                Expr::Block(stmts) => {
-                    self.build_list(stmts, (join, EdgeKind::Fallthrough), loop_ctx, None)
-                }
+                Expr::Block(stmts) => self.build_list(
+                    stmts,
+                    (join, EdgeKind::Fallthrough),
+                    loop_ctx,
+                    None,
+                    Some((list, idx)),
+                ),
                 Expr::If { .. } => {
-                    let s = Stmt::Expr((**e).clone());
-                    self.build_list(
-                        std::slice::from_ref(&s),
-                        (join, EdgeKind::Fallthrough),
-                        loop_ctx,
-                        None,
-                    )
+                    // `else if`: build the chain from the ORIGINAL
+                    // expression (D4; see `build_if_chain`).
+                    self.build_if_chain(e, join, loop_ctx, (list, idx))
                 }
                 // Non-block `else` value: not a statement shape; flow
                 // falls through to the join (v1 gap, see module docs).
@@ -283,7 +375,70 @@ impl Builder {
         self.open = Some(join);
     }
 
-    fn build_loop(&mut self, stmt: &Stmt, entry: &mut Option<BlockId>) {
+    /// Build an `else if` chain from the ORIGINAL inner expression.
+    /// Same blocks and edges as building it from a synthesized
+    /// one-statement list (the pre-D4 shape: the chain gets its own
+    /// join, which falls through to `outer_join`, and its head block
+    /// is returned as the else entry) — but the inner arms are built
+    /// from the original slices, so `list_ptrs` keys on the buffers
+    /// the pass itself processes, and the inner head statement (a
+    /// clone, not a list statement) attributes its uses to the outer
+    /// `if` statement (`owner`).
+    fn build_if_chain(
+        &mut self,
+        e: &Expr,
+        outer_join: BlockId,
+        loop_ctx: Option<LoopCtx>,
+        owner: (ListId, usize),
+    ) -> BlockId {
+        let (then, els) = match e {
+            Expr::If { then, els, .. } => (then, els),
+            _ => unreachable!(),
+        };
+        let join = self.new_block();
+        let head = self.new_block();
+        let pos = self.blocks[head.0].stmts.len();
+        self.blocks[head.0].stmts.push(Stmt::Expr(e.clone()));
+        self.block_loc.insert((head, pos), owner);
+        let then_entry = self.build_list(
+            then,
+            (join, EdgeKind::Fallthrough),
+            loop_ctx,
+            None,
+            Some(owner),
+        );
+        let else_entry = match els {
+            Some(e2) => match &**e2 {
+                Expr::Block(stmts) => self.build_list(
+                    stmts,
+                    (join, EdgeKind::Fallthrough),
+                    loop_ctx,
+                    None,
+                    Some(owner),
+                ),
+                Expr::If { .. } => self.build_if_chain(e2, join, loop_ctx, owner),
+                _ => join,
+            },
+            None => join,
+        };
+        self.set_succs(
+            head,
+            vec![
+                (then_entry, EdgeKind::Branch),
+                (else_entry, EdgeKind::Branch),
+            ],
+        );
+        self.set_succs(join, vec![(outer_join, EdgeKind::Fallthrough)]);
+        head
+    }
+
+    fn build_loop(
+        &mut self,
+        stmt: &Stmt,
+        list: ListId,
+        idx: usize,
+        entry: &mut Option<BlockId>,
+    ) {
         let body = match stmt {
             Stmt::Expr(Expr::Loop(body)) => body,
             _ => unreachable!(),
@@ -291,13 +446,14 @@ impl Builder {
         let head = self.new_block();
         let join = self.new_block();
         let pred = self.ensure_open(entry);
-        self.blocks[pred.0].stmts.push(stmt.clone());
+        self.push_stmt(list, idx, pred, stmt.clone());
         self.close_open(vec![(head, EdgeKind::Fallthrough)]);
         self.build_list(
             body,
             (head, EdgeKind::BackEdge),
             Some((head, join)),
             Some(head),
+            Some((list, idx)),
         );
         self.open = Some(join);
     }
@@ -311,7 +467,13 @@ impl Builder {
     /// Note: no outer `loop_ctx` parameter — inside the body,
     /// `break`/`continue` target this loop (innermost), so the body
     /// builds with `Some((head, join))` and shadows any outer loop.
-    fn build_while(&mut self, stmt: &Stmt, entry: &mut Option<BlockId>) {
+    fn build_while(
+        &mut self,
+        stmt: &Stmt,
+        list: ListId,
+        idx: usize,
+        entry: &mut Option<BlockId>,
+    ) {
         let body = match stmt {
             Stmt::Expr(Expr::While { body, .. }) => body,
             Stmt::Expr(Expr::For { body, .. }) => body,
@@ -319,13 +481,14 @@ impl Builder {
         };
         let join = self.new_block();
         let head = self.ensure_open(entry);
-        self.blocks[head.0].stmts.push(stmt.clone());
+        self.push_stmt(list, idx, head, stmt.clone());
         self.open = None;
         let body_entry = self.build_list(
             body,
             (head, EdgeKind::BackEdge),
             Some((head, join)),
             None,
+            Some((list, idx)),
         );
         self.set_succs(
             head,
@@ -340,6 +503,8 @@ impl Builder {
     fn build_match(
         &mut self,
         stmt: &Stmt,
+        list: ListId,
+        idx: usize,
         loop_ctx: Option<LoopCtx>,
         entry: &mut Option<BlockId>,
     ) {
@@ -349,13 +514,19 @@ impl Builder {
         };
         let join = self.new_block();
         let head = self.ensure_open(entry);
-        self.blocks[head.0].stmts.push(stmt.clone());
+        self.push_stmt(list, idx, head, stmt.clone());
         self.open = None;
         let mut succs = Vec::new();
         for arm in arms {
             // Arm tail expressions are values, not split in v1 (see
             // module docs); arm statement lists build normally.
-            let e = self.build_list(&arm.stmts, (join, EdgeKind::Fallthrough), loop_ctx, None);
+            let e = self.build_list(
+                &arm.stmts,
+                (join, EdgeKind::Fallthrough),
+                loop_ctx,
+                None,
+                Some((list, idx)),
+            );
             succs.push((e, EdgeKind::MatchArm));
         }
         if succs.is_empty() {
@@ -885,6 +1056,14 @@ pub struct UseKill {
     /// values): a may-use on every incoming edge of the join, never
     /// a use of the join block itself (D3 rework, muse 36722).
     pub tail_uses: Vec<TailUse>,
+    /// Per borrow generation (index = `BorrowId.0`): its use points
+    /// — (block, stmt-in-block) where the generation is used, in
+    /// walk order (D4). Same generation resolution as the block
+    /// `uses` sets (an unknown generation resolves to every earlier
+    /// generation by sequence), so a use point may appear in several
+    /// generations' lists; D4 queries union them per name. The
+    /// block-level `uses` sets stay the D3 liveness input.
+    pub use_points: Vec<Vec<(BlockId, usize)>>,
 }
 
 /// One use in a value tail: a may-use on every incoming edge of the
@@ -892,12 +1071,16 @@ pub struct UseKill {
 /// sequence rule as block uses); `loop_head` marks a join that is a
 /// loop head (some incoming edge is a back-edge) — the use repeats
 /// every iteration, so it never yields a last use (D5 must place the
-/// release at the loop exit instead).
+/// release at the loop exit instead). `head` is the head statement
+/// the tail belongs to (the `if` / `match` statement in its block):
+/// a tail use attributes to this statement's list position in D4
+/// queries (the old pass's `stmt_uses_name` counts it there).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailUse {
     pub id: BorrowId,
     pub join: BlockId,
     pub loop_head: bool,
+    pub head: (BlockId, usize),
 }
 
 impl UseKill {
@@ -1372,8 +1555,10 @@ fn walk_target_struct(t: &AssignTarget, emit: &mut dyn FnMut(Effect, EffectLoc),
 /// the end (names -> generations by sequence).
 #[derive(Default)]
 struct RawBlock {
-    /// (name, exact generation if known, walk sequence of the use).
-    uses: Vec<(String, Option<BorrowId>, u64)>,
+    /// (name, exact generation if known, walk sequence of the use,
+    /// statement index in the block). The index is D4: it turns the
+    /// block-level use into a statement-level use point.
+    uses: Vec<(String, Option<BorrowId>, u64, usize)>,
     /// (name, walk sequence of the kill).
     kills: Vec<(String, u64)>,
     defs: Vec<BorrowId>,
@@ -1395,9 +1580,11 @@ struct Analyzer<'a> {
     tail_defs: Vec<BorrowDef>,
     tail_kills: Vec<String>,
     /// Raw tail uses: (name, exact generation if known, walk
-    /// sequence, join block) — resolved to `TailUse` in `finish()`
-    /// with the same sequence rule as block uses.
-    tail_uses: Vec<(String, Option<BorrowId>, u64, BlockId)>,
+    /// sequence, join block, head block, head statement index) —
+    /// resolved to `TailUse` in `finish()` with the same sequence
+    /// rule as block uses. The head (D4) is the `if` / `match`
+    /// statement the tail belongs to.
+    tail_uses: Vec<(String, Option<BorrowId>, u64, BlockId, BlockId, usize)>,
     join_cache: HashMap<BlockId, BlockId>,
     /// Global walk-order counter; params have seq 0, Create/Kill
     /// events take increasing values from 1.
@@ -1550,6 +1737,7 @@ impl<'a> Analyzer<'a> {
     fn record_use(
         &mut self,
         block: BlockId,
+        stmt: usize,
         name: &str,
         cur_gen: &HashMap<String, BorrowId>,
         seq: u64,
@@ -1557,18 +1745,20 @@ impl<'a> Analyzer<'a> {
         let gen = cur_gen.get(name).copied();
         self.blocks[block.0]
             .uses
-            .push((name.to_string(), gen, seq));
+            .push((name.to_string(), gen, seq, stmt));
     }
 
     fn record_tail_use(
         &mut self,
         join: BlockId,
+        head: (BlockId, usize),
         name: &str,
         cur_gen: &HashMap<String, BorrowId>,
         seq: u64,
     ) {
         let gen = cur_gen.get(name).copied();
-        self.tail_uses.push((name.to_string(), gen, seq, join));
+        self.tail_uses
+            .push((name.to_string(), gen, seq, join, head.0, head.1));
     }
 
     fn process_stmt(
@@ -1588,7 +1778,7 @@ impl<'a> Analyzer<'a> {
         // 1. Uses in this block (entry `cur_gen`: uses belong to the
         // generation live at statement entry).
         for name in self.stmt_use_names(stmt) {
-            self.record_use(b, &name, cur_gen, use_seq);
+            self.record_use(b, i, &name, cur_gen, use_seq);
         }
         // 2. Tail uses -> edge-uses on the join's incoming edges
         // (D3 rework, muse 36722): recorded in `tail_uses`, never in
@@ -1599,7 +1789,7 @@ impl<'a> Analyzer<'a> {
         if !tail_uses.is_empty() {
             let join = self.join_of(b);
             for name in &tail_uses {
-                self.record_tail_use(join, name, cur_gen, use_seq);
+                self.record_tail_use(join, (b, i), name, cur_gen, use_seq);
             }
         }
         // 3. Structural effects, in walk order.
@@ -1800,12 +1990,23 @@ impl<'a> Analyzer<'a> {
             ..
         } = self;
         let mut out_blocks: Vec<BlockUseKill> = Vec::with_capacity(blocks.len());
-        for raw in blocks {
+        // D4 use points, per generation (index = `BorrowId.0`):
+        // same generation resolution as the block `uses` sets below.
+        let mut use_points: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); borrows.len()];
+        for (blk_idx, raw) in blocks.into_iter().enumerate() {
             let mut uses = BTreeSet::new();
-            for (name, exact, use_seq) in raw.uses {
+            for (name, exact, use_seq, stmt) in raw.uses {
+                // Resolve to generations (same rule as `uses`); the
+                // point is recorded for every resolved generation.
+                let resolve = |id: BorrowId,
+                               uses: &mut BTreeSet<BorrowId>,
+                               use_points: &mut [Vec<(BlockId, usize)>]| {
+                    uses.insert(id);
+                    use_points[id.0].push((BlockId(blk_idx), stmt));
+                };
                 match exact {
                     Some(id) => {
-                        uses.insert(id);
+                        resolve(id, &mut uses, &mut use_points);
                     }
                     None => {
                         // Unknown generation: every generation created
@@ -1817,7 +2018,7 @@ impl<'a> Analyzer<'a> {
                         if let Some(gens) = name_gens.get(&name) {
                             for &id in gens {
                                 if borrows[id.0].seq <= use_seq {
-                                    uses.insert(id);
+                                    resolve(id, &mut uses, &mut use_points);
                                 }
                             }
                         }
@@ -1849,13 +2050,15 @@ impl<'a> Analyzer<'a> {
         // the CFG). The same generation used in two arms' tails
         // records once per join.
         let mut tail_uses = Vec::new();
-        for (name, exact, use_seq, join) in raw_tail_uses {
+        for (name, exact, use_seq, join, head_block, head_stmt) in raw_tail_uses {
+            let head = (head_block, head_stmt);
             let push = |id: BorrowId, tail_uses: &mut Vec<TailUse>| {
                 if !tail_uses.iter().any(|t| t.id == id && t.join == join) {
                     tail_uses.push(TailUse {
                         id,
                         join,
                         loop_head: false,
+                        head,
                     });
                 }
             };
@@ -1880,6 +2083,7 @@ impl<'a> Analyzer<'a> {
             tail_defs,
             tail_kills,
             tail_uses,
+            use_points,
         }
     }
 }
@@ -2268,6 +2472,120 @@ impl Liveness {
             out.push_str(&format!("last_uses: {}->[{}]\n", id, blocks.join(",")));
         }
         out
+    }
+}
+
+// ---------- D4: hook into `desugar_borrows` ----------
+// (muse 36833; ANALYSIS-D §7 D4 row, deps D3; §2.2.)
+//
+// One `DsegTable` per function, built once in `desugar_borrows` on
+// the hoisted body, read-only thereafter. `BorrowPass` consults it
+// for `last_use_of` / `is_live_at` instead of rescanning statement
+// lists; `check_stmt` stays the only conflict-judgement centre (R1)
+// and `Place` / P07 / P08 are untouched.
+//
+// Query semantics — deliberately the OLD scan's semantics, so no
+// already-accepted code changes output:
+// * Name-based, not per-generation: `last_use_in_list` unions the
+//   use points of ALL generations of the name, exactly as the old
+//   `last_use_of` counted every use of the name in the list window
+//   (a use after a nested rebind still counts — the old scan did
+//   not split generations at nested rebinds). Per-generation
+//   precision is D5/D6's to exploit, not D4's.
+// * No `def_out` (D3-G7) guard here: a walk-order phantom use is
+//   counted, as the old scan counted it. The guard lives in
+//   `Liveness::last_uses` (D5's input), not in this query.
+// * The window `[from, to)` is the caller's (the old
+//   `rebind_indices` cap on top-level rebinds in the list); `from`
+//   is the borrow's `created` index read as an index into the
+//   CURRENT list, phantom-quirk included (an entry borrow created
+//   at index 5 in an enclosing list scans a 1-statement nested list
+//   from 5, i.e. finds nothing — the old behaviour).
+// * A use in a nested list counts at its owner statement's index
+//   (owner links); a tail use counts at its head statement's index.
+// * Lists the CFG does not split (value-position control flow, D1
+//   v1 gap) have no `ListId`; the pass falls back to the old scan
+//   for them, as it does for borrows created inside them.
+//
+// The table is built from the same body the pass then processes,
+// so the `list_ptrs` buffer addresses stay valid for the lookup in
+// `process_list` (`std::mem::take` preserves the buffer).
+
+/// Per-function dseg table for `desugar_borrows`.
+#[derive(Debug, Clone)]
+pub struct DsegTable {
+    pub cfg: Cfg,
+    pub uk: UseKill,
+    pub live: Liveness,
+}
+
+impl DsegTable {
+    /// Analyze one function body: CFG + use/kill + liveness.
+    /// `params` are the borrow-typed parameters as (name, `&mut`?)
+    /// pairs, live at entry.
+    pub fn analyze(stmts: &[Stmt], params: &[(String, bool)]) -> DsegTable {
+        let cfg = Cfg::build(stmts);
+        let uk = UseKill::analyze(&cfg, params);
+        let live = Liveness::analyze(&cfg, &uk);
+        DsegTable { cfg, uk, live }
+    }
+
+    /// List id of the statement list at this buffer address, if the
+    /// CFG builder built it (statement-position lists only).
+    pub fn list_id_of(&self, ptr: *const Stmt) -> Option<ListId> {
+        self.cfg.list_ptrs.get(&ptr).copied()
+    }
+
+    /// Map a use point (block, stmt-in-block) to a statement index
+    /// in `list`, following owner links up (a use in a nested list
+    /// counts at its owner statement's index). `None` if the point
+    /// is not in `list`'s subtree.
+    fn index_in_list(&self, list: ListId, block: BlockId, stmt: usize) -> Option<usize> {
+        let (mut cur_list, mut cur_idx) = self.cfg.block_loc.get(&(block, stmt)).copied()?;
+        loop {
+            if cur_list == list {
+                return Some(cur_idx);
+            }
+            let (owner_list, owner_idx) = self.cfg.list_owner.get(&cur_list).copied()?;
+            cur_list = owner_list;
+            cur_idx = owner_idx;
+        }
+    }
+
+    /// Last statement index in `list` that uses borrow `name`,
+    /// within [`from`, `to`) — the D4 table-backed `last_use_of`.
+    /// Block uses map through `block_loc` + owner links; tail uses
+    /// count at their head statement.
+    pub fn last_use_in_list(
+        &self,
+        list: ListId,
+        name: &str,
+        from: usize,
+        to: usize,
+    ) -> Option<usize> {
+        let mut last = None;
+        let consider = |idx: usize, last: &mut Option<usize>| {
+            if idx >= from && idx < to && last.map_or(true, |l| idx > l) {
+                *last = Some(idx);
+            }
+        };
+        for id in self.uk.gens_of(name) {
+            for &(block, stmt) in &self.uk.use_points[id.0] {
+                if let Some(idx) = self.index_in_list(list, block, stmt) {
+                    consider(idx, &mut last);
+                }
+            }
+        }
+        for tu in &self.uk.tail_uses {
+            if self.uk.borrows[tu.id.0].name != name {
+                continue;
+            }
+            let (hblock, hstmt) = tu.head;
+            if let Some(idx) = self.index_in_list(list, hblock, hstmt) {
+                consider(idx, &mut last);
+            }
+        }
+        last
     }
 }
 
@@ -2961,5 +3279,183 @@ mod tests_d3 {
         // so only the then-arm is a last use.
         assert!(uses_has(&uk, 4, g0), "{}", uk.dump());
         assert_eq!(lv.last_uses_of(g0), &[BlockId(3)], "{}", lv.dump());
+    }
+}
+
+#[cfg(test)]
+mod tests_d4 {
+    use super::*;
+    use crate::ast::{FnItem, Item};
+    use crate::parser::parse_source;
+
+    fn table_of(src: &str, fname: &str) -> (FnItem, DsegTable) {
+        let parsed = parse_source(src).expect("parse test fn");
+        let item = parsed
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f.clone()),
+                _ => None,
+            })
+            .expect("fn");
+        let params = param_borrows_of(&item);
+        let table = DsegTable::analyze(&item.body, &params);
+        (item, table)
+    }
+
+    /// The list id of a nested list, by navigating the parsed body.
+    /// (Exercises `list_id_of` on the real buffer addresses, as the
+    /// pass does in `process_list`.)
+    fn list_id_of_expr_list(table: &DsegTable, list: &[Stmt]) -> Option<ListId> {
+        table.list_id_of(list.as_ptr())
+    }
+
+    #[test]
+    fn straight_line_last_use_in_list() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let y = *r; let z = 0; }",
+            "main",
+        );
+        // 0 exit, 1 [lets]: the use is statement 2 of the body.
+        assert_eq!(table.list_id_of(item.body.as_ptr()), Some(ListId(0)));
+        assert_eq!(table.uk.borrows.len(), 1, "{}", table.uk.dump());
+        let g0 = table.uk.borrows[0].id;
+        assert_eq!(table.uk.use_points[g0.0], vec![(BlockId(1), 2)]);
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 1, 4), Some(2));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 3, 4), None);
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 1, 2), None);
+        assert_eq!(table.last_use_in_list(ListId(0), "q", 0, 4), None);
+    }
+
+    #[test]
+    fn branch_use_counts_at_if_statement() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let c = true; let r = &x; if c { let a = *r; } else { let b = 0; } let d = *r; }",
+            "main",
+        );
+        // Body: [let x, let c, let r, if, let d]. The then-arm use
+        // counts at the `if` statement (index 3); the post-join use
+        // is the last one.
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 5), Some(4));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 4), Some(3));
+        // The arm lists, by AST navigation: then uses `r` at its
+        // statement 0; else does not use it.
+        let (then, els) = match &item.body[3] {
+            Stmt::Expr(Expr::If { then, els, .. }) => (then, els),
+            _ => panic!("body[3] is not an if"),
+        };
+        let then_id = list_id_of_expr_list(&table, then).expect("then list mapped");
+        assert_eq!(table.last_use_in_list(then_id, "r", 0, 1), Some(0));
+        let els_stmts = match els.as_deref() {
+            Some(Expr::Block(stmts)) => stmts,
+            _ => panic!("else is not a block"),
+        };
+        let else_id = list_id_of_expr_list(&table, els_stmts).expect("else list mapped");
+        assert_eq!(table.last_use_in_list(else_id, "r", 0, 1), None);
+    }
+
+    #[test]
+    fn loop_body_use_counts_at_while_statement() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let mut i = 0; while i < 3 { let y = *r; i = i + 1; } let z = 0; }",
+            "main",
+        );
+        // Body: [let x, let r, let i, while, let z]. The body use
+        // counts at the `while` statement (index 3).
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 1, 5), Some(3));
+        let body = match &item.body[3] {
+            Stmt::Expr(Expr::While { body, .. }) => body,
+            _ => panic!("body[3] is not a while"),
+        };
+        let body_id = list_id_of_expr_list(&table, body).expect("loop body mapped");
+        assert_eq!(table.last_use_in_list(body_id, "r", 0, 2), Some(0));
+    }
+
+    #[test]
+    fn match_tail_use_counts_at_match_statement() {
+        let (_item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { *r }, _ => { 2 }, } }",
+            "main",
+        );
+        // Body: [let x, let r, let y, match]. The arm-tail use is an
+        // edge-use whose head is the `match` statement (index 3).
+        assert_eq!(table.uk.tail_uses.len(), 1, "{}", table.uk.dump());
+        assert_eq!(table.uk.tail_uses[0].head, (BlockId(1), 3));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 1, 4), Some(3));
+    }
+
+    #[test]
+    fn else_if_chain_arm_uses_map() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let c = true; let d = false; let r = &x; if c { let a = *r; } else if d { let b = *r; } else { let e = 0; } let z = 0; }",
+            "main",
+        );
+        // Body: [let x, let c, let d, let r, if, let z]. Both arm
+        // uses count at the outer `if` statement (index 4).
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 3, 6), Some(4));
+        let (then, els) = match &item.body[4] {
+            Stmt::Expr(Expr::If { then, els, .. }) => (then, els),
+            _ => panic!("body[4] is not an if"),
+        };
+        let then_id = list_id_of_expr_list(&table, then).expect("then list mapped");
+        assert_eq!(table.last_use_in_list(then_id, "r", 0, 1), Some(0));
+        // The `else if` arm is built from the ORIGINAL expression
+        // (D4 `build_if_chain`): its list is mapped, and its owner
+        // is the outer `if` statement — without the chain fix the
+        // list id lookup below would be `None`.
+        let (inner_then, inner_els) = match els.as_deref() {
+            Some(Expr::If { then, els, .. }) => (then, els),
+            _ => panic!("else is not an if"),
+        };
+        let inner_then_id =
+            list_id_of_expr_list(&table, inner_then).expect("else-if then list mapped");
+        assert_eq!(
+            table.cfg.list_owner.get(&inner_then_id),
+            Some(&(ListId(0), 4))
+        );
+        assert_eq!(table.last_use_in_list(inner_then_id, "r", 0, 1), Some(0));
+        let inner_else = match inner_els.as_deref() {
+            Some(Expr::Block(stmts)) => stmts,
+            _ => panic!("inner else is not a block"),
+        };
+        let inner_else_id =
+            list_id_of_expr_list(&table, inner_else).expect("else-if else list mapped");
+        assert_eq!(table.last_use_in_list(inner_else_id, "r", 0, 1), None);
+    }
+
+    #[test]
+    fn value_position_list_is_unmapped_but_use_counts_at_let() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let c = true; let y = if c { let z = *r; } else { let w = 0; }; }",
+            "main",
+        );
+        // The value-position `if`'s then-list is NOT split by D1, so
+        // it has no list id (the pass falls back to the old scan
+        // there) — but the use inside it still counts at the enclosing
+        // `let` statement (index 3) for the body list.
+        let init_if = match &item.body[3] {
+            Stmt::Let {
+                init: Some(Expr::If { then, .. }),
+                ..
+            } => then,
+            _ => panic!("body[3] is not a let-if"),
+        };
+        assert_eq!(list_id_of_expr_list(&table, init_if), None);
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 1, 4), Some(3));
+    }
+
+    #[test]
+    fn rebind_window_is_name_based() {
+        let (_item, table) = table_of(
+            "fn main() { let mut x = 0; let mut y = 1; let r = &x; let a = *r; r = &y; let b = *r; }",
+            "main",
+        );
+        // Body: [let x, let y, let r, let a, r=&y, let b]. The
+        // pass caps the window at the top-level rebind (index 4),
+        // so the pre-rebind last use is 3; the query itself is
+        // name-based (the union over generations), so a wider window
+        // also sees the post-rebind use of the new generation at 5.
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 4), Some(3));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 6), Some(5));
     }
 }
