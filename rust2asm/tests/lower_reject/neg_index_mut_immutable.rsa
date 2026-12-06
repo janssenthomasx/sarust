@@ -1,0 +1,16 @@
+// expect: immutable local
+// Index borrow (muse 36151): &mut v[0] where v is not declared mut (P07:
+// the cell copy-back would assign to an element of an immutable local).
+fn bump(x: &mut i32) -> i32 { *x = 42; return 0; }
+fn build() -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    return v;
+}
+fn main() -> i32 {
+    let v = build();
+    bump(&mut v[0]);
+    println!("v0={}", v[0]);
+    return 0;
+}

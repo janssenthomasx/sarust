@@ -1,0 +1,11 @@
+// expect: reborrow
+// Index borrow (muse 36151): &*r where r is a cell-backed &mut index borrow.
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let r = &mut v[0];
+    let s = &*r;
+    println!("s={}", *s);
+    return 0;
+}

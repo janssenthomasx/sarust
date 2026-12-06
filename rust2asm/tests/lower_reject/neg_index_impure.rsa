@@ -1,0 +1,13 @@
+// expect: impure index
+// Index borrow (muse 36151): &mut v[next()] — the index calls a function,
+// so the cell copy-back would evaluate it a second time.
+fn next() -> i32 { return 0; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let r = &mut v[next()];
+    *r = 1;
+    println!("v0={}", v[0]);
+    return 0;
+}

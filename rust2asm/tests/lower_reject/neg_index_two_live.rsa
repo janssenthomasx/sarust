@@ -1,0 +1,12 @@
+// expect: still live
+// Index borrow (muse 36151): two shared index borrows live at once
+// (conservative: the pass never proves two indices disjoint).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    let a = &v[0];
+    let b = &v[1];
+    println!("{} {}", *a, *b);
+    return 0;
+}

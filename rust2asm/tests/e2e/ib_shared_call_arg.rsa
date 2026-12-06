@@ -1,0 +1,9 @@
+// Index borrow (muse 36151): shared &v[0] as a call argument (temp position).
+fn get(x: &i32) -> i32 { return *x; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    println!("v={}", get(&v[0]));
+    return 0;
+}

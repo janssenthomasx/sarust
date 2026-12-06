@@ -2915,18 +2915,22 @@ fn hoist_expr(
 //   release a borrow created outside them. A borrow whose last use
 //   is the last statement of its list (or a `return`) needs no
 //   release: it dies at the end of the list.
-// * A `&mut` field borrow goes through a cell: copy the field into
-//   a `__m4_cell_N` temp, borrow the temp, copy back after the last
-//   use (the rsa line's `ref_field_cell_ty` gate; the (lxxxii) minim
-//   set shows direct `&mut p.a` used to zero the next field, so the
-//   cell never depends on that fix being complete for every shape).
+// * A `&mut` field / index borrow goes through a cell: copy the field /
+//   element into a `__m4_cell_N` temp, borrow the temp, copy back after
+//   the last use (the rsa line's `ref_field_cell_ty` gate; the (lxxxii)
+//   minim set shows direct `&mut p.a` used to zero the next field, so
+//   the cell never depends on that fix being complete for every shape).
+// * A shared `&v[i]` borrow lowers direct as `&v[i]` in SLA, but with
+//   a bounds-guard read `let __ib_guard_N = v[i];` before it: SLA's
+//   `&v[i]` alone silently reads 0 on OOB (PROBES.log s3), while a
+//   plain `v[i]` read traps 32 (M3). The guard keeps the M3
+//   invariant (out-of-bounds is always loud) for index borrows.
 // * P07: assigning to a `let` (not `let mut`) local, or to a field /
 //   index of one, is a loud rejection. P08: writing through a shared
 //   `&` borrow (`*r = v`, `r.push(..)`, `r.a = v`, `r[i] = v`) is a
 //   loud rejection. Escapes (returning a borrow, re-borrowing through
-//   `*r`, borrowing `&v[i]`, storing a borrow in a struct) are loud
-//   rejections. When in doubt the pass rejects, never guesses narrow
-//   (muse 34147).
+//   `*r`, storing a borrow in a struct) are loud rejections. When in
+//   doubt the pass rejects, never guesses narrow (muse 34147).
 // * Loop-carried borrows, branch joins, re-borrows and captures
 //   (muse 34632) have negative probes in the M4 probe set, verified
 //   fail-first; the pass rejects the negative shapes here. Known
@@ -2954,7 +2958,7 @@ struct Place {
 impl Place {
     /// Two places overlap iff one path is a prefix of the other.
     /// Index segments always overlap (the pass never proves two
-    /// indices disjoint; index borrows are rejected in M4 anyway).
+    /// indices disjoint, so two index borrows of one Vec always conflict).
     fn overlaps(&self, other: &Place) -> bool {
         if self.root != other.root {
             return false;
@@ -2979,18 +2983,28 @@ impl Place {
     }
 }
 
-/// Cell rewrite for a `&mut <field>` borrow: the field value is
-/// copied into a temp, the temp is borrowed, and the field is copied
-/// back after the borrow's last use.
+/// Cell rewrite for a `&mut <field>` / `&mut <index>` borrow: the
+/// field / element value is copied into a temp, the temp is
+/// borrowed, and the place is copied back after the borrow's last use.
 #[derive(Debug, Clone)]
 struct CellInfo {
     name: String,
-    field_expr: Expr,
-    /// `<field-expr> = <cell>;`, built at creation time (the inner
-    /// is known to be a Field there). The field place itself lives
+    place_expr: Expr,
+    /// `<place-expr> = <cell>;`, built at creation time (the inner
+    /// is known to be a Field or Index there). The place itself lives
     /// in the owning `BorrowBind::target` (creation cells) or in the
     /// temp list (call-arg cells), so it is not stored here.
     copyback_target: AssignTarget,
+}
+
+/// Bounds guard for a shared `&v[i]` borrow: `let __ib_guard_N =
+/// <index-expr>;` before the borrow creation. The read traps 32 on
+/// OOB; SLA's `&v[i]` alone silently reads 0 (PROBES.log s3). No
+/// copy-back: the guard value is never used.
+#[derive(Debug, Clone)]
+struct GuardInfo {
+    name: String,
+    index_expr: Expr,
 }
 
 /// One live borrow binding.
@@ -3217,6 +3231,7 @@ struct BorrowPass<'a> {
     /// part in the P08 checks (a write through a shared param).
     param_borrows: HashMap<String, bool>,
     cell_n: usize,
+    guard_n: usize,
     taken: HashSet<String>,
     /// Names that have ever been borrow bindings in this function
     /// (from a `let` creation or a rebind). A released borrow is
@@ -3235,9 +3250,9 @@ impl<'a> BorrowPass<'a> {
     /// Classify a `&` / `&mut` expression, mirroring the lowering's
     /// `Expr::Ref` arm exactly: a `&` of a raw String is the Str
     /// view (not a borrow); a `&` of a Str value is rejected by the
-    /// lowering; anything else must be a borrow of a local or a
-    /// field. Returns Ok(None) for a Str view, Ok(Some((place,
-    /// mutable))) for a real borrow.
+    /// lowering; anything else must be a borrow of a local, a
+    /// field, or an index. Returns Ok(None) for a Str view,
+    /// Ok(Some((place, mutable))) for a real borrow.
     fn classify_ref(
         &self,
         mutable: bool,
@@ -3266,6 +3281,7 @@ impl<'a> BorrowPass<'a> {
                 // to reborrow -- all three stay loud. A `&mut` field
                 // borrow is cell-backed, and the cell copy-back cannot
                 // see through a reborrow, so that shape stays loud too.
+                // (Field and index borrows share the cell path.)
                 match inner.as_ref() {
                     Expr::Path(n) if self.param_borrows.contains_key(n) => {
                         Err(self.lower_err(format!(
@@ -3288,7 +3304,7 @@ impl<'a> BorrowPass<'a> {
                         }
                         if src.cell.is_some() {
                             return Err(self.lower_err(format!(
-                                "in fn '{}': reborrowing a `&mut` field borrow `{n}` (`&*r` where `r` borrows a field through a cell) lands in a later segment: the cell copy-back cannot see through the reborrow",
+                                "in fn '{}': reborrowing a `&mut` borrow `{n}` (`&*r` where `r` borrows through a cell) lands in a later segment: the cell copy-back cannot see through the reborrow",
                                 self.fname
                             )));
                         }
@@ -3300,10 +3316,26 @@ impl<'a> BorrowPass<'a> {
                     ))),
                 }
             }
-            Expr::Index { .. } => Err(self.lower_err(format!(
-                "in fn '{}': `&v[i]` (index borrow) lands after M4 in rust2asm v1",
-                self.fname
-            ))),
+            Expr::Index { idx, .. } => {
+                // Index borrow (muse 36151): the place resolves
+                // through effective_place (root + Index segment).
+                // The index is evaluated twice (bounds guard +
+                // creation for `&`, cell creation + copy-back for
+                // `&mut`), so a call in it is loudly rejected.
+                if Self::index_has_call(idx) {
+                    return Err(self.lower_err(format!(
+                        "in fn '{}': impure index in `&v[i]` / `&mut v[i]` (index borrow) lands after M4 in rust2asm v1: the index is evaluated twice (bounds guard + borrow creation), so bind a call result to a `let` first",
+                        self.fname
+                    )));
+                }
+                let place = effective_place(inner, live).ok_or_else(|| {
+                    self.lower_err(format!(
+                        "in fn '{}': borrow of this shape only lowers in `let` / call-argument position in the M4 slice",
+                        self.fname
+                    ))
+                })?;
+                Ok(Some((place, mutable)))
+            }
             Expr::Path(name)
                 if live.contains_key(name) || self.param_borrows.contains_key(name) =>
             {
@@ -3458,21 +3490,157 @@ impl<'a> BorrowPass<'a> {
         }
     }
 
-    /// Rewrite every `&mut <field>` in `e` (head positions only) to
-    /// a borrow of a fresh `__m4_cell_N` temp, returning the cells
-    /// created (the caller inserts the cell `let`s before the
-    /// statement and the copy-backs after it). Does NOT descend into
-    /// nested statement lists; a `&mut <field>` in a loop condition
-    /// or a for iterable is a loud rejection (it cannot be hoisted
+    /// Does `e` contain a call (`Call` / `MethodCall` /
+    /// `BuiltinPrint`, anywhere including nested statement lists)?
+    /// An index borrow evaluates its index twice (bounds guard +
+    /// creation for `&`, cell creation + copy-back for `&mut`), so
+    /// an index holding a call is loudly rejected instead of
+    /// evaluated twice (same rule as compound-assign impure indices).
+    fn index_has_call(e: &Expr) -> bool {
+        match e {
+            Expr::Call { .. } | Expr::MethodCall { .. } | Expr::BuiltinPrint { .. } => true,
+            Expr::Field { recv, .. } | Expr::Deref(recv) => Self::index_has_call(recv),
+            Expr::Index { recv, idx } => {
+                Self::index_has_call(recv) || Self::index_has_call(idx)
+            }
+            Expr::Ref { inner, .. } => Self::index_has_call(inner),
+            Expr::Unary(_, x) | Expr::Try(x) | Expr::Cast(x, _) => Self::index_has_call(x),
+            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+                Self::index_has_call(l) || Self::index_has_call(r)
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(Self::index_has_call),
+            Expr::StructLit { fields, .. } => {
+                fields.iter().any(|(_, v)| Self::index_has_call(v))
+            }
+            Expr::Block(stmts) => stmts.iter().any(Self::stmt_has_call),
+            Expr::If { cond, then, els } => {
+                Self::index_has_call(cond)
+                    || then.iter().any(Self::stmt_has_call)
+                    || els.as_ref().map(|e| Self::index_has_call(e)).unwrap_or(false)
+            }
+            Expr::Loop(body) => body.iter().any(Self::stmt_has_call),
+            Expr::While { cond, body } => {
+                Self::index_has_call(cond) || body.iter().any(Self::stmt_has_call)
+            }
+            Expr::For { iter, body, .. } => {
+                Self::index_has_call(iter) || body.iter().any(Self::stmt_has_call)
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::index_has_call(scrutinee)
+                    || arms.iter().any(|a| {
+                        a.stmts.iter().any(Self::stmt_has_call)
+                            || a.tail
+                                .as_ref()
+                                .map(|t| Self::index_has_call(t))
+                                .unwrap_or(false)
+                    })
+            }
+            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => false,
+        }
+    }
+
+    /// Does statement `s` contain a call (for `index_has_call`)?
+    fn stmt_has_call(s: &Stmt) -> bool {
+        match s {
+            Stmt::Let { init: Some(e), .. } => Self::index_has_call(e),
+            Stmt::Let { init: None, .. } => false,
+            Stmt::Assign { target, value } => {
+                Self::index_has_call(value)
+                    || match target {
+                        AssignTarget::Path(_) => false,
+                        AssignTarget::Field { recv, .. } => Self::index_has_call(recv),
+                        AssignTarget::Index { recv, idx } => {
+                            Self::index_has_call(recv) || Self::index_has_call(idx)
+                        }
+                        AssignTarget::Deref(inner) => Self::index_has_call(inner),
+                    }
+            }
+            Stmt::Expr(e) => Self::index_has_call(e),
+            Stmt::Return(Some(e)) => Self::index_has_call(e),
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Release(_) => false,
+        }
+    }
+
+    /// Does `e` contain an index borrow (`&v[i]` / `&mut v[i]`)?
+    /// With `mutable_only`, only `&mut v[i]` counts. Guards and cells
+    /// cannot be hoisted into a per-iteration loop condition / for
+    /// iterable, and a cell copy-back cannot run after a `return`,
+    /// so those positions reject index borrows (same shape as the
+    /// `&mut <field>` gate).
+    fn expr_has_index_borrow(e: &Expr, mutable_only: bool) -> bool {
+        match e {
+            Expr::Ref { mutable, inner } => {
+                ((!mutable_only || *mutable) && matches!(inner.as_ref(), Expr::Index { .. }))
+                    || Self::expr_has_index_borrow(inner, mutable_only)
+            }
+            Expr::Call { func, args } => {
+                Self::expr_has_index_borrow(func, mutable_only)
+                    || args
+                        .iter()
+                        .any(|a| Self::expr_has_index_borrow(a, mutable_only))
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                Self::expr_has_index_borrow(recv, mutable_only)
+                    || args
+                        .iter()
+                        .any(|a| Self::expr_has_index_borrow(a, mutable_only))
+            }
+            Expr::Field { recv, .. } | Expr::Deref(recv) => {
+                Self::expr_has_index_borrow(recv, mutable_only)
+            }
+            Expr::Index { recv, idx } => {
+                Self::expr_has_index_borrow(recv, mutable_only)
+                    || Self::expr_has_index_borrow(idx, mutable_only)
+            }
+            Expr::Unary(_, x) | Expr::Try(x) | Expr::Cast(x, _) => {
+                Self::expr_has_index_borrow(x, mutable_only)
+            }
+            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+                Self::expr_has_index_borrow(l, mutable_only)
+                    || Self::expr_has_index_borrow(r, mutable_only)
+            }
+            Expr::Tuple(xs) | Expr::Array(xs) => {
+                xs.iter().any(|x| Self::expr_has_index_borrow(x, mutable_only))
+            }
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .any(|(_, v)| Self::expr_has_index_borrow(v, mutable_only)),
+            Expr::BuiltinPrint { args, .. } => args
+                .iter()
+                .any(|a| Self::expr_has_index_borrow(a, mutable_only)),
+            Expr::If { cond, .. } => Self::expr_has_index_borrow(cond, mutable_only),
+            Expr::Match { scrutinee, .. } => {
+                Self::expr_has_index_borrow(scrutinee, mutable_only)
+            }
+            Expr::While { cond, .. } => Self::expr_has_index_borrow(cond, mutable_only),
+            Expr::For { iter, .. } => Self::expr_has_index_borrow(iter, mutable_only),
+            Expr::Block(_) | Expr::Loop(_) => false,
+            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => false,
+        }
+    }
+
+    /// Rewrite every `&mut <field>` / `&mut <index>` in `e` (head
+    /// positions only) to a borrow of a fresh `__m4_cell_N` temp,
+    /// returning the cells created (the caller inserts the cell
+    /// `let`s before the enclosing statement and the copy-backs
+    /// after it). Shared `&v[i]` temps are NOT rewritten -- they
+    /// lower direct -- but each gets a bounds-guard read, returned
+    /// alongside (the caller inserts the guard `let`s before the
+    /// enclosing statement; cells first, then guards, so a guard
+    /// whose index holds a cell sees the cell already bound).
+    /// Does NOT descend into nested statement lists; a `&mut`
+    /// place borrow (or any index borrow) in a loop condition or
+    /// a for iterable is a loud rejection (it cannot be hoisted
     /// out of a per-iteration evaluation).
     fn rewrite_field_mut_cells(
         &mut self,
         e: &mut Expr,
         live: &HashMap<String, BorrowBind>,
-    ) -> RsaResult<Vec<CellInfo>> {
+    ) -> RsaResult<(Vec<CellInfo>, Vec<GuardInfo>)> {
         let mut cells: Vec<CellInfo> = Vec::new();
-        self.rewrite_field_mut_cells_inner(e, live, &mut cells)?;
-        Ok(cells)
+        let mut guards: Vec<GuardInfo> = Vec::new();
+        self.rewrite_field_mut_cells_inner(e, live, &mut cells, &mut guards)?;
+        Ok((cells, guards))
     }
 
     fn rewrite_field_mut_cells_inner(
@@ -3480,18 +3648,31 @@ impl<'a> BorrowPass<'a> {
         e: &mut Expr,
         live: &HashMap<String, BorrowBind>,
         cells: &mut Vec<CellInfo>,
+        guards: &mut Vec<GuardInfo>,
     ) -> RsaResult<()> {
         match e {
             Expr::Ref { mutable, inner } => {
-                // Recurse into the inner first (a `&mut <field>`
-                // nested in an index / call arg gets its own cell,
-                // created before the outer one).
-                self.rewrite_field_mut_cells_inner(inner, live, cells)?;
-                if *mutable && matches!(inner.as_ref(), Expr::Field { .. }) {
+                // Recurse into the inner first (a `&mut <field>` /
+                // `&mut <index>` nested in an index / call arg gets
+                // its own cell, created before the outer one).
+                self.rewrite_field_mut_cells_inner(inner, live, cells, guards)?;
+                // A shared `&v[i]` temp needs a bounds guard: SLA
+                // `&v[i]` alone reads 0 on OOB (PROBES.log s3), so
+                // read the element once first (traps 32). The Ref
+                // itself stays direct `&v[i]`. Built (cloned) here,
+                // before any assignment to `*e` below, from the
+                // post-rewrite inner, so a cell nested in the index
+                // is shared, not remade.
+                let guard_opt = if !*mutable && matches!(inner.as_ref(), Expr::Index { .. }) {
+                    Some(self.fresh_guard(inner))
+                } else {
+                    None
+                };
+                if *mutable && matches!(inner.as_ref(), Expr::Field { .. } | Expr::Index { .. }) {
                     // Extract the cell data as owned values first:
                     // assigning to `*e` below is only legal once the
                     // borrow of `inner` has ended.
-                    let cell = self.cell_for_field_mut(inner, live)?;
+                    let cell = self.cell_for_place_mut(inner, live)?;
                     let cell_name = cell.name.clone();
                     *e = Expr::Ref {
                         mutable: false,
@@ -3499,66 +3680,69 @@ impl<'a> BorrowPass<'a> {
                     };
                     cells.push(cell);
                 }
+                if let Some(guard) = guard_opt {
+                    guards.push(guard);
+                }
             }
             Expr::Call { func, args } => {
-                self.rewrite_field_mut_cells_inner(func, live, cells)?;
+                self.rewrite_field_mut_cells_inner(func, live, cells, guards)?;
                 for a in args {
-                    self.rewrite_field_mut_cells_inner(a, live, cells)?;
+                    self.rewrite_field_mut_cells_inner(a, live, cells, guards)?;
                 }
             }
             Expr::MethodCall { recv, args, .. } => {
-                self.rewrite_field_mut_cells_inner(recv, live, cells)?;
+                self.rewrite_field_mut_cells_inner(recv, live, cells, guards)?;
                 for a in args {
-                    self.rewrite_field_mut_cells_inner(a, live, cells)?;
+                    self.rewrite_field_mut_cells_inner(a, live, cells, guards)?;
                 }
             }
             Expr::Field { recv, .. } | Expr::Deref(recv) => {
-                self.rewrite_field_mut_cells_inner(recv, live, cells)?;
+                self.rewrite_field_mut_cells_inner(recv, live, cells, guards)?;
             }
             Expr::Index { recv, idx } => {
-                self.rewrite_field_mut_cells_inner(recv, live, cells)?;
-                self.rewrite_field_mut_cells_inner(idx, live, cells)?;
+                self.rewrite_field_mut_cells_inner(recv, live, cells, guards)?;
+                self.rewrite_field_mut_cells_inner(idx, live, cells, guards)?;
             }
             Expr::Unary(_, x) | Expr::Try(x) | Expr::Cast(x, _) => {
-                self.rewrite_field_mut_cells_inner(x, live, cells)?;
+                self.rewrite_field_mut_cells_inner(x, live, cells, guards)?;
             }
             Expr::Binary(_, l, r) | Expr::Range(l, r) => {
-                self.rewrite_field_mut_cells_inner(l, live, cells)?;
-                self.rewrite_field_mut_cells_inner(r, live, cells)?;
+                self.rewrite_field_mut_cells_inner(l, live, cells, guards)?;
+                self.rewrite_field_mut_cells_inner(r, live, cells, guards)?;
             }
             Expr::Tuple(xs) | Expr::Array(xs) => {
                 for x in xs {
-                    self.rewrite_field_mut_cells_inner(x, live, cells)?;
+                    self.rewrite_field_mut_cells_inner(x, live, cells, guards)?;
                 }
             }
             Expr::StructLit { fields, .. } => {
                 for (_, v) in fields {
-                    self.rewrite_field_mut_cells_inner(v, live, cells)?;
+                    self.rewrite_field_mut_cells_inner(v, live, cells, guards)?;
                 }
             }
             Expr::BuiltinPrint { args, .. } => {
                 for a in args {
-                    self.rewrite_field_mut_cells_inner(a, live, cells)?;
+                    self.rewrite_field_mut_cells_inner(a, live, cells, guards)?;
                 }
             }
             Expr::If { cond, els, .. } => {
-                self.rewrite_field_mut_cells_inner(cond, live, cells)?;
+                self.rewrite_field_mut_cells_inner(cond, live, cells, guards)?;
                 if let Some(els) = els {
                     // An else-if chain: rewrite its condition. An
                     // else block is a statement list, handled by
                     // the recursion, not here.
                     if matches!(els.as_ref(), Expr::If { .. }) {
-                        self.rewrite_field_mut_cells_inner(els, live, cells)?;
+                        self.rewrite_field_mut_cells_inner(els, live, cells, guards)?;
                     }
                 }
             }
             Expr::Match { scrutinee, arms, .. } => {
-                self.rewrite_field_mut_cells_inner(scrutinee, live, cells)?;
+                self.rewrite_field_mut_cells_inner(scrutinee, live, cells, guards)?;
                 // A `&mut <field>` in an arm tail is evaluated once
                 // when the arm matches; hoist it like the scrutinee.
                 for arm in arms {
                     if let Some(tail) = &mut arm.tail {
-                        self.rewrite_field_mut_cells_inner(tail, live, cells)?;
+                        self.rewrite_field_mut_cells_inner(tail, live, cells, guards)?;
                     }
                 }
             }
@@ -3569,11 +3753,23 @@ impl<'a> BorrowPass<'a> {
                         self.fname
                     )));
                 }
+                if Self::expr_has_index_borrow(cond, false) {
+                    return Err(self.lower_err(format!(
+                        "in fn '{}': `&v[i]` / `&mut v[i]` in a loop condition lands after M4 in rust2asm v1: bind it to a `let` before the loop",
+                        self.fname
+                    )));
+                }
             }
             Expr::For { iter, .. } => {
                 if Self::expr_has_field_mut(iter) {
                     return Err(self.lower_err(format!(
                         "in fn '{}': `&mut <field>` in a `for` iterable lands after M4 in rust2asm v1: bind it to a `let` before the loop",
+                        self.fname
+                    )));
+                }
+                if Self::expr_has_index_borrow(iter, false) {
+                    return Err(self.lower_err(format!(
+                        "in fn '{}': `&v[i]` / `&mut v[i]` in a `for` iterable lands after M4 in rust2asm v1: bind it to a `let` before the loop",
                         self.fname
                     )));
                 }
@@ -3595,11 +3791,37 @@ impl<'a> BorrowPass<'a> {
         }
     }
 
-    /// Build the cell for a `&mut <field>` whose inner is known to
-    /// be a Field expression. Shared by the cell rewriter and the
-    /// borrow-creation path. A `&mut` of a field through a shared
-    /// borrow cannot copy back, so it is rejected here.
-    fn cell_for_field_mut(
+    /// Fresh `__ib_guard_N` name for a bounds guard (same `taken`
+    /// set as cells, so the two namespaces never collide).
+    fn fresh_guard_name(&mut self) -> String {
+        loop {
+            let name = format!("__ib_guard_{}", self.guard_n);
+            self.guard_n += 1;
+            if !self.taken.contains(&name) {
+                self.taken.insert(name.clone());
+                return name;
+            }
+        }
+    }
+
+    /// Build the bounds guard for a shared `&v[i]` borrow from
+    /// the post-rewrite place expression, so a cell nested in the
+    /// index is shared, not remade.
+    fn fresh_guard(&mut self, index_expr: &Expr) -> GuardInfo {
+        GuardInfo {
+            name: self.fresh_guard_name(),
+            index_expr: index_expr.clone(),
+        }
+    }
+
+    /// Build the cell for a `&mut <field>` / `&mut <index>` whose
+    /// inner is known to be a Field or Index expression. Shared by
+    /// the cell rewriter and the borrow-creation path. A `&mut` of
+    /// a place through a shared borrow cannot copy back, so it is
+    /// rejected here; so is a `&mut` of a place whose root is an
+    /// immutable local (the copy-back assigns to it -- P07; before
+    /// this segment the copy-back silently bypassed P07, PROBES.log p3).
+    fn cell_for_place_mut(
         &mut self,
         inner: &Expr,
         live: &HashMap<String, BorrowBind>,
@@ -3607,7 +3829,7 @@ impl<'a> BorrowPass<'a> {
         // The place must resolve (the caller already validated the
         // shape); the place itself is recorded by the caller in the
         // `BorrowBind::target` (creation) or the temp list.
-        let _place = effective_place(inner, live).ok_or_else(|| {
+        let place = effective_place(inner, live).ok_or_else(|| {
             self.lower_err(format!(
                 "in fn '{}': borrow of this shape only lowers in `let` / call-argument position in the M4 slice",
                 self.fname
@@ -3625,9 +3847,32 @@ impl<'a> BorrowPass<'a> {
                     self.fname
                 )));
             }
+            // P07: the copy-back assigns to the place, so the root
+            // must be mutable: a `&mut` parameter, a live `&mut`
+            // binding, or a plain local declared `let mut`.
+            let root_mut = self
+                .param_borrows
+                .get(&root)
+                .copied()
+                .or_else(|| live.get(&root).map(|b| b.mutable))
+                .or_else(|| self.muts.get(&root).copied());
+            if root_mut == Some(false) {
+                return Err(self.lower_err(format!(
+                    "in fn '{}': cannot take `&mut` of `{}` through immutable local `{root}` (M4 P07): declare it `let mut`",
+                    self.fname,
+                    place.display(),
+                )));
+            }
         }
-        let (recv, name) = match inner {
-            Expr::Field { recv, name } => (recv.clone(), name.clone()),
+        let copyback_target = match inner {
+            Expr::Field { recv, name } => AssignTarget::Field {
+                recv: recv.clone(),
+                name: name.clone(),
+            },
+            Expr::Index { recv, idx } => AssignTarget::Index {
+                recv: recv.clone(),
+                idx: idx.clone(),
+            },
             _ => {
                 return Err(self.lower_err(format!(
                     "in fn '{}': borrow of this shape only lowers in `let` / call-argument position in the M4 slice",
@@ -3638,26 +3883,36 @@ impl<'a> BorrowPass<'a> {
         let cell_name = self.fresh_cell_name();
         Ok(CellInfo {
             name: cell_name,
-            field_expr: inner.clone(),
-            copyback_target: AssignTarget::Field { recv, name },
+            place_expr: inner.clone(),
+            copyback_target,
         })
     }
 
-    /// `let <cell> = <field-expr>;` for a cell rewrite.
+    /// `let <cell> = <place-expr>;` for a cell rewrite.
     fn cell_let_stmt(cell: &CellInfo) -> Stmt {
         Stmt::Let {
             name: cell.name.clone(),
             mutable: false,
             ty: None,
-            init: Some(cell.field_expr.clone()),
+            init: Some(cell.place_expr.clone()),
         }
     }
 
-    /// `<field-expr> = <cell>;` (copy back after the last use).
+    /// `<place-expr> = <cell>;` (copy back after the last use).
     fn cell_copyback_stmt(cell: &CellInfo) -> Stmt {
         Stmt::Assign {
             target: cell.copyback_target.clone(),
             value: Expr::Path(cell.name.clone()),
+        }
+    }
+
+    /// `let <guard> = <index-expr>;` (bounds guard, no copy-back).
+    fn guard_let_stmt(guard: &GuardInfo) -> Stmt {
+        Stmt::Let {
+            name: guard.name.clone(),
+            mutable: false,
+            ty: None,
+            init: Some(guard.index_expr.clone()),
         }
     }
 
@@ -4567,25 +4822,40 @@ impl<'a> BorrowPass<'a> {
                     self.process_expr(&mut init_e, live, loop_depth)?;
                     if matches!(init_e, Expr::Ref { .. }) {
                         // A borrow creation (`let r = &...;`).
-                        let (place_opt, cell_opt, inner_cells) = {
+                        let (place_opt, cell_opt, inner_cells, inner_guards, guard_opt) = {
                             let Expr::Ref { mutable, inner } = &mut init_e else {
                                 unreachable!()
                             };
                             let mutable = *mutable;
-                            let inner_cells =
+                            let (inner_cells, inner_guards) =
                                 self.rewrite_field_mut_cells(&mut **inner, live)?;
                             let mut cell_opt = None;
-                            if mutable && matches!(**inner, Expr::Field { .. }) {
-                                let c = self.cell_for_field_mut(&**inner, live)?;
+                            if mutable
+                                && matches!(**inner, Expr::Field { .. } | Expr::Index { .. })
+                            {
+                                let c = self.cell_for_place_mut(&**inner, live)?;
                                 cell_opt = Some(c);
                             }
                             let place_opt =
                                 self.classify_ref(mutable, &**inner, live)?;
-                            (place_opt, cell_opt, inner_cells)
+                            // A shared index borrow needs a bounds
+                            // guard (SLA `&v[i]` reads 0 on OOB);
+                            // the `&mut` cell read already traps.
+                            let mut guard_opt = None;
+                            if !mutable && matches!(**inner, Expr::Index { .. }) {
+                                guard_opt = Some(self.fresh_guard(&**inner));
+                            }
+                            (place_opt, cell_opt, inner_cells, inner_guards, guard_opt)
                         };
                         for c in &inner_cells {
                             pre.push(Self::cell_let_stmt(c));
                             post.push(Self::cell_copyback_stmt(c));
+                        }
+                        for g in &inner_guards {
+                            pre.push(Self::guard_let_stmt(g));
+                        }
+                        if let Some(g) = &guard_opt {
+                            pre.push(Self::guard_let_stmt(g));
                         }
                         if let Some(c) = &cell_opt {
                             pre.push(Self::cell_let_stmt(c));
@@ -4607,12 +4877,17 @@ impl<'a> BorrowPass<'a> {
                             live.insert(name.clone(), bind);
                         }
                     } else {
-                        // Not a creation: rewrite `&mut <field>`
-                        // temps in the init (call args, ...).
-                        let cells = self.rewrite_field_mut_cells(&mut init_e, live)?;
+                        // Not a creation: rewrite `&mut <field>` /
+                        // `&mut <index>` temps in the init (call
+                        // args, ...), and guard shared `&v[i]` temps.
+                        let (cells, guards) =
+                            self.rewrite_field_mut_cells(&mut init_e, live)?;
                         for c in &cells {
                             pre.push(Self::cell_let_stmt(c));
                             post.push(Self::cell_copyback_stmt(c));
+                        }
+                        for g in &guards {
+                            pre.push(Self::guard_let_stmt(g));
                         }
                     }
                     *init = Some(init_e);
@@ -4643,24 +4918,39 @@ impl<'a> BorrowPass<'a> {
                         AssignTarget::Path(n) => n.clone(),
                         _ => unreachable!(),
                     };
-                    let (place_opt, cell_opt, inner_cells) = {
+                    let (place_opt, cell_opt, inner_cells, inner_guards, guard_opt) = {
                         let Expr::Ref { mutable, inner } = &mut *value else {
                             unreachable!()
                         };
                         let mutable = *mutable;
-                        let inner_cells =
+                        let (inner_cells, inner_guards) =
                             self.rewrite_field_mut_cells(&mut **inner, live)?;
                         let mut cell_opt = None;
-                        if mutable && matches!(**inner, Expr::Field { .. }) {
-                            let c = self.cell_for_field_mut(&**inner, live)?;
+                        if mutable
+                            && matches!(**inner, Expr::Field { .. } | Expr::Index { .. })
+                        {
+                            let c = self.cell_for_place_mut(&**inner, live)?;
                             cell_opt = Some(c);
                         }
                         let place_opt = self.classify_ref(mutable, &**inner, live)?;
-                        (place_opt, cell_opt, inner_cells)
+                        // Shared index rebind: same bounds guard
+                        // as a creation (the `&mut` cell read
+                        // already traps, so it needs none).
+                        let mut guard_opt = None;
+                        if !mutable && matches!(**inner, Expr::Index { .. }) {
+                            guard_opt = Some(self.fresh_guard(&**inner));
+                        }
+                        (place_opt, cell_opt, inner_cells, inner_guards, guard_opt)
                     };
                     for c in &inner_cells {
                         pre.push(Self::cell_let_stmt(c));
                         post.push(Self::cell_copyback_stmt(c));
+                    }
+                    for g in &inner_guards {
+                        pre.push(Self::guard_let_stmt(g));
+                    }
+                    if let Some(g) = &guard_opt {
+                        pre.push(Self::guard_let_stmt(g));
                     }
                     if let Some(c) = &cell_opt {
                         pre.push(Self::cell_let_stmt(c));
@@ -4683,25 +4973,38 @@ impl<'a> BorrowPass<'a> {
                     }
                     return Ok(());
                 }
-                // Not a rebind: rewrite `&mut <field>` temps in the
-                // value and in the target's sub-expressions.
-                let mut all_cells = self.rewrite_field_mut_cells(value, live)?;
+                // Not a rebind: rewrite `&mut <field>` / `&mut <index>`
+                // temps in the value and in the target's
+                // sub-expressions, and guard shared `&v[i]` temps.
+                let (mut all_cells, mut all_guards) =
+                    self.rewrite_field_mut_cells(value, live)?;
                 match target {
                     AssignTarget::Field { recv, .. } => {
-                        all_cells.extend(self.rewrite_field_mut_cells(recv, live)?);
+                        let (c, g) = self.rewrite_field_mut_cells(recv, live)?;
+                        all_cells.extend(c);
+                        all_guards.extend(g);
                     }
                     AssignTarget::Index { recv, idx } => {
-                        all_cells.extend(self.rewrite_field_mut_cells(recv, live)?);
-                        all_cells.extend(self.rewrite_field_mut_cells(idx, live)?);
+                        let (c, g) = self.rewrite_field_mut_cells(recv, live)?;
+                        all_cells.extend(c);
+                        all_guards.extend(g);
+                        let (c, g) = self.rewrite_field_mut_cells(idx, live)?;
+                        all_cells.extend(c);
+                        all_guards.extend(g);
                     }
                     AssignTarget::Deref(inner) => {
-                        all_cells.extend(self.rewrite_field_mut_cells(inner, live)?);
+                        let (c, g) = self.rewrite_field_mut_cells(inner, live)?;
+                        all_cells.extend(c);
+                        all_guards.extend(g);
                     }
                     AssignTarget::Path(_) => {}
                 }
                 for c in &all_cells {
                     pre.push(Self::cell_let_stmt(c));
                     post.push(Self::cell_copyback_stmt(c));
+                }
+                for g in &all_guards {
+                    pre.push(Self::guard_let_stmt(g));
                 }
                 // A borrow binding assigned a non-Ref value ends (a
                 // type error the lowering rejects; drop the stale
@@ -4714,22 +5017,42 @@ impl<'a> BorrowPass<'a> {
             }
             Stmt::Expr(e) => {
                 self.process_expr(e, live, loop_depth)?;
-                let cells = self.rewrite_field_mut_cells(e, live)?;
+                let (cells, guards) = self.rewrite_field_mut_cells(e, live)?;
                 for c in &cells {
                     pre.push(Self::cell_let_stmt(c));
                     post.push(Self::cell_copyback_stmt(c));
+                }
+                for g in &guards {
+                    pre.push(Self::guard_let_stmt(g));
                 }
             }
             Stmt::Return(e) => {
                 if let Some(e) = e {
                     self.process_expr(e, live, loop_depth)?;
-                    // A `&mut <field>` in a return value cannot copy
-                    // back (the function returns); reject it.
-                    if Self::expr_has_field_mut(e) {
+                    // A `&mut <field>` / `&mut <index>` in a return
+                    // value cannot copy back (the function
+                    // returns); reject it.
+                    if Self::expr_has_field_mut(e)
+                        || Self::expr_has_index_borrow(e, true)
+                    {
                         return Err(self.lower_err(format!(
-                            "in fn '{}': `&mut <field>` in a return value lands after M4 in rust2asm v1: bind it to a `let` before returning",
+                            "in fn '{}': `&mut <field>` / `&mut <index>` in a return value lands after M4 in rust2asm v1: bind it to a `let` before returning",
                             self.fname
                         )));
+                    }
+                    // Shared `&v[i]` temps in a return value still
+                    // need their bounds guard (hoisted to `pre`,
+                    // which runs before the return). No cells can
+                    // remain here: `&mut` places were rejected above.
+                    let (cells, guards) = self.rewrite_field_mut_cells(e, live)?;
+                    if !cells.is_empty() {
+                        return Err(self.lower_err(format!(
+                            "in fn '{}': `&mut <field>` / `&mut <index>` in a return value lands after M4 in rust2asm v1: bind it to a `let` before returning",
+                            self.fname
+                        )));
+                    }
+                    for g in &guards {
+                        pre.push(Self::guard_let_stmt(g));
                     }
                 }
             }
@@ -4935,6 +5258,7 @@ fn desugar_borrows(
         muts,
         param_borrows,
         cell_n: 0,
+        guard_n: 0,
         taken,
         borrow_names: HashSet::new(),
     };
@@ -4955,9 +5279,10 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let mut f_owned = f.clone();
     hoist_str_views(&mut f_owned, cur, cx);
     // M4: borrow desugar + P07/P08 checks (B desugar: shared `&` by
-    // last-use minimal scope via `!r;` release; `&mut` field borrows
-    // via the ref_field_cell_ty cell). Runs on the hoisted body, so
-    // S05 temps are ordinary locals downstream.
+    // last-use minimal scope via `!r;` release; `&mut` field / index
+    // borrows via the ref_field_cell_ty cell; shared `&v[i]` with a
+    // bounds guard). Runs on the hoisted body, so S05 temps are
+    // ordinary locals downstream.
     let str_kinds = collect_local_strs(&f_owned, cur, cx);
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
     let f = &f_owned;
@@ -5690,7 +6015,11 @@ fn lower_expr(
             // other inner shape was rejected by the pass; reject
             // defensively here as well.
             match inner.as_ref() {
-                Expr::Path(_) | Expr::Field { .. } => Ok(format!(
+                // Index borrow (muse 36151): the borrow pass has
+                // already validated the shape, emitted the bounds
+                // guard (shared) or the cell (`&mut`), and placed
+                // the release; a shared `&v[i]` lowers direct.
+                Expr::Path(_) | Expr::Field { .. } | Expr::Index { .. } => Ok(format!(
                     "&{}",
                     lower_expr(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                 )),
@@ -6347,6 +6676,68 @@ mod tests {
         let f = parse_source("fn main() { let x = 5; let r = &x; let s = &mut *r; }").unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("shared borrow"), "{e}");
+    }
+
+    #[test]
+    fn shared_index_borrow_lowers_with_guard() {
+        // Index borrow (muse 36151): `let r = &v[0]` lowers direct
+        // as `&v[0]` with a bounds-guard read before it (SLA `&v[i]`
+        // alone reads 0 on OOB -- see PROBES.log s3).
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v[0]; println!(\"{}\", *r); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("__ib_guard_0"), "{sla}");
+        assert!(sla.contains("&v[0]"), "{sla}");
+        assert!(sla.contains("!r;"), "{sla}");
+    }
+
+    #[test]
+    fn mut_index_borrow_lowers_via_cell() {
+        // Index borrow (muse 36151): `&mut v[0]` goes through the
+        // M4 cell, like `&mut p.a`, with copy-back `v[0] = cell`.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &mut v[0]; *r = 42; println!(\"{}\", v[0]); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("__m4_cell_0"), "{sla}");
+        assert!(sla.contains("v[0] = __m4_cell_0"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_impure_index_borrow() {
+        let f = parse_source(
+            "fn next() -> i32 { return 0; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &mut v[next()]; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("impure index"), "{e}");
+    }
+
+    #[test]
+    fn rejects_mut_index_borrow_of_immutable() {
+        // P07 via the cell copy-back (probe p3): `&mut v[0]` of an
+        // immutable Vec is loud, like a direct assign would be.
+        let f = parse_source(
+            "fn bump(x: &mut i32) -> i32 { *x = 42; return 0; } fn build() -> Vec<i32> { let mut v: Vec<i32> = Vec::new(); v.push(10); return v; } fn main() { let v = build(); bump(&mut v[0]); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("immutable local"), "{e}");
+    }
+
+    #[test]
+    fn rejects_two_live_index_borrows() {
+        // Conservative overlap: the pass never proves two indices
+        // disjoint, so two live index borrows conflict.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); let a = &v[0]; let b = &v[1]; println!(\"{} {}\", *a, *b); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("still live"), "{e}");
     }
 
     #[test]
