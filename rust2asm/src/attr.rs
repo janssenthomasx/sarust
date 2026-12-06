@@ -118,14 +118,12 @@ pub fn classify(attr: &Attr) -> RsaResult<()> {
         "repr" => Err(reject(attr, "'repr' changes memory layout; layout is load-bearing")),
         "no_mangle" | "export_name" | "link_name" | "link_section" | "link_ordinal" | "link"
         | "used" | "no_link" => Err(reject(attr, "linkage/ABI attribute; load-bearing")),
-        // Codegen-hint class, classified load-bearing for this segment
-        // per the task's example list. Rust-wise these are only hints;
-        // the segment REPORT.md records the possible muse re-rule to
-        // erasable.
-        "inline" | "cold" => Err(reject(
-            attr,
-            "codegen-hint class, classified load-bearing for this segment (see annotation-erase REPORT.md for the possible muse re-rule to erasable)",
-        )),
+        // Codegen hints only (muse 35611 re-rule of annotation-erase
+        // REPORT.md section 9.2): `#[inline]` / `#[cold]` (incl.
+        // `#[inline(...)]`) change no program behaviour, only codegen
+        // hints; erased as bookkeeping. Previously load-bearing per the
+        // annotation-erase task's example list.
+        "inline" | "cold" => Ok(()),
         "test" | "bench" | "ignore" | "should_panic" => Err(reject(
             attr,
             "test-harness role; rust2asm has no test harness",
@@ -346,8 +344,6 @@ mod tests {
             "#[repr(C)] struct S { a: i32 } fn main() { return; }",
             "#[cfg(test)] fn f() {} fn main() { return; }",
             "#[cfg_attr(test, allow(dead_code))] fn f() {} fn main() { return; }",
-            "#[inline] fn f() {} fn main() { return; }",
-            "#[cold] fn f() {} fn main() { return; }",
             "#[no_mangle] fn f() {} fn main() { return; }",
             "#[link(name = \"m\")] fn f() {} fn main() { return; }",
             "#[test] fn f() {} fn main() { return; }",
@@ -364,6 +360,27 @@ mod tests {
             let e = parse_source(src).unwrap_err();
             assert!(e.to_string().contains("attribute"), "{src}: {e}");
         }
+    }
+
+    #[test]
+    fn inline_and_cold_erased() {
+        // muse 35611 re-rule: codegen hints are bookkeeping, erased.
+        for src in [
+            "#[inline] fn f() {} fn main() { return; }",
+            "#[cold] fn f() {} fn main() { return; }",
+            "#[inline(always)] fn f() {} fn main() { return; }",
+        ] {
+            parse_source(src).unwrap();
+        }
+        let with = parse_source(
+            "#[inline] fn helper() -> i32 { return 1; } #[cold] fn slow() -> i32 { return 2; } fn main() { return; }",
+        )
+        .unwrap();
+        let without = parse_source(
+            "fn helper() -> i32 { return 1; } fn slow() -> i32 { return 2; } fn main() { return; }",
+        )
+        .unwrap();
+        assert_eq!(with, without);
     }
 
     #[test]
