@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let x = 5;
+    let r = &x;
+    let s = &*r;
+    println!("r={} s={}", *r, *s);
+    return 0;
+}

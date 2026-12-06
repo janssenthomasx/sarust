@@ -1,0 +1,9 @@
+// expect: still live
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *r = 9;
+    println!("s={}", *s);
+    return 0;
+}

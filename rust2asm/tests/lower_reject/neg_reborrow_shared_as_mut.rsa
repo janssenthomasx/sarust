@@ -1,0 +1,8 @@
+// expect: shared borrow
+fn main() -> i32 {
+    let x = 5;
+    let r = &x;
+    let s = &mut *r;
+    println!("s={}", *s);
+    return 0;
+}

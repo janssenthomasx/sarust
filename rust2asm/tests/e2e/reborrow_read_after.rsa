@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &*r;
+    println!("s={}", *s);
+    println!("x={}", x);
+    return 0;
+}

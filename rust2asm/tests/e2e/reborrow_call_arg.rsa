@@ -1,0 +1,10 @@
+fn get(r: &i32) -> i32 {
+    return *r;
+}
+fn main() -> i32 {
+    let x = 42;
+    let r = &x;
+    let v = get(&*r);
+    println!("v={}", v);
+    return 0;
+}

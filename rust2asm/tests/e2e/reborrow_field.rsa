@@ -1,0 +1,9 @@
+struct P { a: i32, b: i32 }
+fn main() -> i32 {
+    let mut p = P { a: 1, b: 2 };
+    let r = &mut p;
+    let s = &mut *r;
+    s.a = 9;
+    println!("a={} b={}", p.a, p.b);
+    return 0;
+}

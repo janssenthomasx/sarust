@@ -1,0 +1,7 @@
+// expect: reborrow
+fn main() -> i32 {
+    let x = 5;
+    let s = &*x;
+    println!("s={}", *s);
+    return 0;
+}

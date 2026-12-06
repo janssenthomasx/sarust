@@ -1,0 +1,10 @@
+// expect: parameter
+fn f(r: &i32) -> i32 {
+    let s = &*r;
+    return *s;
+}
+fn main() -> i32 {
+    let x = 42;
+    println!("v={}", f(&x));
+    return 0;
+}

@@ -2981,6 +2981,21 @@ fn expr_root_name(e: &Expr) -> Option<String> {
 /// borrow bindings (so `r.a` where `r` borrows `p` resolves to
 /// `p.a`, and `*r` resolves to `r`'s target). Returns None when
 /// the expression is not a place, or a deref of a non-borrow.
+/// Desugar batch (muse 35798): the live borrow a reborrow
+/// expression draws its place through (`&*r` -> `r`, `&(*r).a` ->
+/// `r`), if any. Only the source borrow itself is exempt from the
+/// borrow-creation conflict check.
+fn reborrow_source(inner: &Expr, live: &HashMap<String, BorrowBind>) -> Option<String> {
+    match inner {
+        Expr::Deref(x) => match x.as_ref() {
+            Expr::Path(n) if live.contains_key(n) => Some(n.clone()),
+            _ => None,
+        },
+        Expr::Field { recv, .. } | Expr::Index { recv, .. } => reborrow_source(recv, live),
+        _ => None,
+    }
+}
+
 fn effective_place(e: &Expr, live: &HashMap<String, BorrowBind>) -> Option<Place> {
     match e {
         Expr::Path(name) => {
@@ -3201,10 +3216,49 @@ impl<'a> BorrowPass<'a> {
             }
         }
         match inner {
-            Expr::Deref(_) => Err(self.lower_err(format!(
-                "in fn '{}': re-borrowing through a deref (`&*r`) lands after M4 in rust2asm v1: bind the place to a `let` first",
-                self.fname
-            ))),
+            Expr::Deref(inner) => {
+                // Desugar batch (muse 35798): `&*r` / `&mut *r`
+                // reborrows the place `r` points at. The source must
+                // be a live let-bound borrow; a borrow parameter's
+                // target lives in the caller, a double deref has no
+                // single place, and a non-borrow deref has no borrow
+                // to reborrow -- all three stay loud. A `&mut` field
+                // borrow is cell-backed, and the cell copy-back cannot
+                // see through a reborrow, so that shape stays loud too.
+                match inner.as_ref() {
+                    Expr::Path(n) if self.param_borrows.contains_key(n) => {
+                        Err(self.lower_err(format!(
+                            "in fn '{}': reborrowing a borrow parameter `{n}` (`&*r` where `r` is a parameter) lands in a later segment: the target lives in the caller",
+                            self.fname
+                        )))
+                    }
+                    Expr::Path(n) => {
+                        let Some(src) = live.get(n) else {
+                            return Err(self.lower_err(format!(
+                                "in fn '{}': `&*r` reborrows through `{n}`, which is not a live borrow binding in the M4 slice: bind the place to a `let` first",
+                                self.fname
+                            )));
+                        };
+                        if mutable && !src.mutable {
+                            return Err(self.lower_err(format!(
+                                "in fn '{}': cannot reborrow a shared borrow `{n}` as `&mut` (P08: a shared borrow cannot become mutable)",
+                                self.fname
+                            )));
+                        }
+                        if src.cell.is_some() {
+                            return Err(self.lower_err(format!(
+                                "in fn '{}': reborrowing a `&mut` field borrow `{n}` (`&*r` where `r` borrows a field through a cell) lands in a later segment: the cell copy-back cannot see through the reborrow",
+                                self.fname
+                            )));
+                        }
+                        Ok(Some((src.target.clone(), mutable)))
+                    }
+                    _ => Err(self.lower_err(format!(
+                        "in fn '{}': reborrowing through a double deref (`&**r`) lands in a later segment: bind the place to a `let` first",
+                        self.fname
+                    ))),
+                }
+            }
             Expr::Index { .. } => Err(self.lower_err(format!(
                 "in fn '{}': `&v[i]` (index borrow) lands after M4 in rust2asm v1",
                 self.fname
@@ -4082,7 +4136,15 @@ impl<'a> BorrowPass<'a> {
         let Some((place, _m)) = self.classify_ref(mutable, inner, live)? else {
             return Ok(()); // Str view, not a borrow.
         };
+        // Desugar batch (muse 35798): a reborrow does not conflict
+        // with its own source borrow -- the source's mention inside
+        // the reborrow expression is not a later use. Any other
+        // overlapping live borrow still conflicts.
+        let source = reborrow_source(inner, live);
         for b in live.values() {
+            if Some(&b.name) == source.as_ref() {
+                continue;
+            }
             if !b.target.overlaps(&place) {
                 continue;
             }
@@ -4957,10 +5019,15 @@ fn lower_stmt(
                     s.push_str(&format!("{pad}{name} = "));
                 }
                 AssignTarget::Field { recv, name } => {
-                    s.push_str(&format!(
-                        "{pad}{}.{name} = ",
-                        lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
-                    ));
+                    let r = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                    // Desugar batch (muse 35798): same parens rule as
+                    // the Field expression arm (`(*r).a = ...`).
+                    let r = if matches!(recv.as_ref(), Expr::Deref(_)) {
+                        format!("({r})")
+                    } else {
+                        r
+                    };
+                    s.push_str(&format!("{pad}{r}.{name} = "));
                 }
                 AssignTarget::Index { recv, idx } => {
                     s.push_str(&format!(
@@ -5543,11 +5610,18 @@ fn lower_expr(
                 _ => unreachable!(),
             }
         }
-        Expr::Field { recv, name } => Ok(format!(
-            "{}.{}",
-            lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
-            name
-        )),
+        Expr::Field { recv, name } => {
+            let r = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+            // Desugar batch (muse 35798): a field access through a
+            // deref (`(*r).a`) keeps its parens -- SLA parses `*r.a`
+            // as `*(r.a)` (probed: DereferenceNonPointer on i32).
+            let r = if matches!(recv.as_ref(), Expr::Deref(_)) {
+                format!("({r})")
+            } else {
+                r
+            };
+            Ok(format!("{r}.{name}"))
+        }
         Expr::Index { recv, idx } => Ok(format!(
             "{}[{}]",
             lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
@@ -5577,6 +5651,13 @@ fn lower_expr(
             match inner.as_ref() {
                 Expr::Path(_) | Expr::Field { .. } => Ok(format!(
                     "&{}",
+                    lower_expr(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                )),
+                // Desugar batch (muse 35798): a reborrow passes
+                // through verbatim as `&(*r)` (the parenthesized
+                // form is the one the SLA probes verified).
+                Expr::Deref(_) => Ok(format!(
+                    "&({})",
                     lower_expr(inner, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                 )),
                 _ => Err(RsaError::lower(format!(
@@ -6168,6 +6249,25 @@ mod tests {
         assert!(sla.contains("__tuple_0: i32"), "{sla}");
         assert!(sla.contains("P { __tuple_0: 1 }"), "{sla}");
         assert!(sla.contains("p.__tuple_0"), "{sla}");
+    }
+
+    #[test]
+    fn reborrow_through_deref_lowers() {
+        // Desugar batch (muse 35798): `let s = &mut *r` passes the
+        // reborrow through as `&(*r)` in the .sla.
+        let f = parse_source(
+            "fn main() { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 7; println!(\"{}\", x); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("&(*r)"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_reborrow_shared_as_mut() {
+        let f = parse_source("fn main() { let x = 5; let r = &x; let s = &mut *r; }").unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("shared borrow"), "{e}");
     }
 
     #[test]
