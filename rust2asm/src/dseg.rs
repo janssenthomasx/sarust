@@ -625,3 +625,1373 @@ mod tests {
         assert_eq!(succs(&cfg, 2), vec![(0, EdgeKind::Fallthrough)]);
     }
 }
+
+// ---------- D2: use/kill extraction + generation tracking ----------
+// (muse 36596; ANALYSIS-D §7 D2 row, deps D1.)
+//
+// For one function body (already built into a `Cfg` by D1), extract,
+// per basic block and per borrow *generation*:
+// * `uses` — borrow generations read in the block;
+// * `kills` — borrow generations ended in the block (rebind of the
+//   binding name, `!r;` release, re-`let` of the name);
+// * `defs` — borrow generations created in the block (`let r = &...`,
+//   `r = &...`; borrow-typed params are live at entry, not defs);
+// * `writes` — places written in the block (assignments, `push` /
+//   `pop` / `remove` calls, writes through a `&mut` borrow).
+//
+// A *generation* is one lifetime of one borrow binding name: `let r =
+// &x;` starts generation 0 of `r`; `r = &y;` ends generation 0 and
+// starts generation 1. Borrow-typed params are generation 0 of their
+// name, live at entry. D3's fixpoint consumes these sets; D4 hooks
+// them into `desugar_borrows`; D6 relaxes the conservative
+// push-while-shared reject with the precise last use.
+//
+// Soundness rules (over-approximate, never under-approximate):
+// * Names are unique per function (SLA rejects shadowing): a name has
+//   one declaration, so a `let r` inside a `Block` expression is the
+//   same binding `r`, scoped to that expression. D2 does not model
+//   that inner scope separately; uses of `r` outside the expression
+//   attribute to the same generations (in valid code there are none,
+//   or they refer to an outer generation with an earlier sequence).
+// * A use of a name whose current generation is unknown at that point
+//   (block entry, or after a join) counts as a use of every generation
+//   of that name created earlier in walk order (sequence comparison).
+//   A rebind / release kills every generation of the name created
+//   before it in walk order. A generation created later in walk order
+//   than the kill is NOT killed (loop-carried generations: the kill in
+//   an earlier-visited block does not see a generation created in a
+//   later-visited block of the same loop body) — it stays live, which
+//   is sound but less precise; registered gap D2-G1.
+// * Statement-position control flow (`if` / `while` / `for` / `match`
+//   as a statement) is split by D1: only the head part (condition /
+//   iterator / scrutinee) executes in the head block; arm bodies live
+//   in their own blocks. Uses in a value tail (non-block `else` value,
+//   `match`-arm tail) execute in an arm, before the join, so they are
+//   attributed to the JOIN block (first block reached by every arm
+//   entry; the function exit if some arm diverges) — attributing them
+//   to the head would let D5 release before the tail executes.
+//   Kills / defs found in value tails have no block of their own:
+//   they are recorded unattributed (`tail_kills` / `tail_defs`) and D3
+//   must NOT treat them as kills (the borrow stays live — sound
+//   over-approximation). Writes in value tails are attributed to the
+//   join (conservative for conflict checks).
+// * Value-position control flow (`let x = if ..`, `match` as a value,
+//   `if` as a `match`-arm tail, `Block` expressions) is NOT split by
+//   D1 (registered v1 gap): the whole statement stays in one block, so
+//   all its effects are attributed to that block in full.
+// * `push` / `pop` / `remove` (the M3 whitelist, `MUTATING_METHODS` in
+//   lower.rs) and writes through a `&mut` borrow (`*m = v`, `m.a = v`,
+//   `m[i] = v`, `m.push(..)`) are modeled as writes to the receiver /
+//   target place, so D6 can tell a mutating call from a read. Other
+//   calls that may write through a `&mut` argument (`f(&mut x)`) are
+//   NOT modeled here — D8 (cross-function summaries) owns them.
+// * Temp borrows (`&x` in call-argument position, `&v[i]` guard reads,
+//   `for`-loop iterators over a borrow) are statement-local: they are
+//   not generations and are not tracked; their inner uses still count
+//   (a use of a borrow name inside a temp is a use of that borrow).
+// * `&r` where `r` is itself a borrow (`&&T`) is rejected elsewhere
+//   (lower.rs); `&*r` reborrows are tracked with `reborrow_of`. A
+//   borrow of a field through a borrow (`&r.a`) records `reborrow_of`
+//   when the root is a borrow name; otherwise the target is the
+//   root-named place and D6 must resolve it conservatively.
+// * Uses are found with `stmt_uses_name` / `expr_uses_name`, reused
+//   from lower.rs, so the use traversal cannot drift from the pass's
+//   own. Kills / defs / writes come from the structural walker below,
+//   which mirrors the CFG's split: head-only for statement-position
+//   control flow, full recursion inside expressions.
+// * Releases are statement-granular: a use and a kill of one name in
+//   the SAME statement (only via a `Block`-expression rebind, which
+//   SLA's no-shadowing rule rejects) attributes the use to the
+//   pre-kill generation. D5 must never emit a release after such a
+//   statement for the killed generation.
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+use crate::ast::FnItem;
+use crate::lower::{expr_uses_name, stmt_uses_name};
+
+/// Identity of one borrow generation: index into `UseKill::borrows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BorrowId(pub usize);
+
+/// One segment of a [`UsePlace`]: a field access or an index.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UseSeg {
+    Field(String),
+    Index,
+}
+
+/// A borrow target / written place: root local + field/index segments.
+/// Same overlap rule as `Place` in lower.rs (a place overlaps another
+/// iff one path is a prefix of the other; index segments always
+/// overlap, so two index borrows of one Vec always conflict).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UsePlace {
+    pub root: String,
+    pub segs: Vec<UseSeg>,
+}
+
+impl UsePlace {
+    pub fn overlaps(&self, other: &UsePlace) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        let n = self.segs.len().min(other.segs.len());
+        self.segs[..n] == other.segs[..n]
+    }
+
+    pub fn display(&self) -> String {
+        let mut s = self.root.clone();
+        for seg in &self.segs {
+            match seg {
+                UseSeg::Field(f) => {
+                    s.push('.');
+                    s.push_str(f);
+                }
+                UseSeg::Index => s.push_str("[..]"),
+            }
+        }
+        s
+    }
+}
+
+/// What kind of write a [`BlockWrite`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteKind {
+    /// Plain assignment to a field / index / deref place (`p.a = v`,
+    /// `v[i] = v`, `*m = v`).
+    Assign,
+    /// Mutating Vec method call (M3 whitelist): `v.push(..)`,
+    /// `v.pop()`, `v.remove(..)`.
+    Push,
+    Pop,
+    Remove,
+}
+
+impl WriteKind {
+    fn from_method(name: &str) -> Option<WriteKind> {
+        match name {
+            "push" => Some(WriteKind::Push),
+            "pop" => Some(WriteKind::Pop),
+            "remove" => Some(WriteKind::Remove),
+            _ => None,
+        }
+    }
+}
+
+/// One write to a place inside a block.
+#[derive(Debug, Clone)]
+pub struct BlockWrite {
+    pub place: UsePlace,
+    pub kind: WriteKind,
+    /// The borrow binding the write goes through, if any (`*m = v`,
+    /// `m.a = v`, `m.push(..)`): the written place is that borrow's
+    /// target. `None` for a direct write to a local (`x = 1`,
+    /// `v.push(..)`).
+    pub through_borrow: Option<String>,
+    /// Index of the statement in its block; `usize::MAX` for a write
+    /// attributed from a value tail (it executes in an arm, before the
+    /// join — see the section docs).
+    pub stmt: usize,
+}
+
+/// One borrow generation: one lifetime of one binding name.
+#[derive(Debug, Clone)]
+pub struct BorrowDef {
+    pub id: BorrowId,
+    pub name: String,
+    /// Per-name generation index: 0 for the first creation (or a
+    /// borrow-typed param), +1 at each rebind.
+    pub gen: usize,
+    pub mutable: bool,
+    /// Target place, if the borrowed expression resolves to one
+    /// (`&p.a` -> `p.a`; `&v[i]` -> `v[..]`). `None` for params
+    /// (their target lives in the caller) and for unresolvable
+    /// shapes — D3/D6 must treat those conservatively.
+    pub target: Option<UsePlace>,
+    /// The borrow this generation draws its target through, if any
+    /// (`&*r` reborrows; `&r.a` where `r` is a borrow). Resolved by
+    /// target-root membership in the borrow-name set.
+    pub reborrow_of: Option<String>,
+    /// Borrow-typed fn param: live at entry, never created here.
+    pub param: bool,
+    /// Block holding the creation statement (entry block for params;
+    /// join block for `tail_defs`, with `stmt == usize::MAX`).
+    pub block: BlockId,
+    /// Index of the creation statement in its block (`usize::MAX`
+    /// for params and tail defs).
+    pub stmt: usize,
+    /// Global walk-order sequence of the creation; kill/use
+    /// resolution compares sequences (see `UseKill` docs).
+    pub seq: u64,
+}
+
+/// Per-block use/kill/def/write sets for one [`Cfg`].
+#[derive(Debug, Clone, Default)]
+pub struct BlockUseKill {
+    pub uses: BTreeSet<BorrowId>,
+    pub kills: BTreeSet<BorrowId>,
+    pub defs: Vec<BorrowId>,
+    pub writes: Vec<BlockWrite>,
+}
+
+/// Use/kill extraction for one function body. Load-bearing contracts
+/// for D3/D5:
+/// * a use recorded for a generation is a use *at or after* that
+///   generation's creation on some path — never before it (uses are
+///   resolved to generations created earlier in walk order; a use
+///   with no known generation attributes to every earlier generation
+///   of the name);
+/// * a kill recorded for a generation ends it — a later release must
+///   never be placed for that generation after its kill, and a use
+///   after a kill belongs to a later generation (or is unattributed);
+/// * a borrow is live only at/after its def: D3 must intersect
+///   liveness with def-reachability, because a use may attribute to a
+///   generation on a path where an earlier creation of the same name
+///   has not run (join-before-arm walk order);
+/// * `tail_defs` / `tail_kills` are unattributed: D3 must NOT treat
+///   them as kills (the borrow stays live) and must treat a tail def
+///   as may-defined at the join.
+#[derive(Debug, Clone, Default)]
+pub struct UseKill {
+    pub borrows: Vec<BorrowDef>,
+    pub blocks: Vec<BlockUseKill>,
+    /// Defs found in value tails (`match`-arm tails, non-block `else`
+    /// values): no block of their own; may-defined at the join.
+    pub tail_defs: Vec<BorrowDef>,
+    /// Names rebound / released in value tails: not modeled as kills.
+    pub tail_kills: Vec<String>,
+}
+
+impl UseKill {
+    /// Analyze `cfg` for one function body. `params` are the
+    /// borrow-typed parameters as (name, `&mut`?) pairs, live at entry.
+    pub fn analyze(cfg: &Cfg, params: &[(String, bool)]) -> UseKill {
+        let mut az = Analyzer::new(cfg, params);
+        az.prepass_names();
+        az.walk();
+        az.finish()
+    }
+
+    /// Generations of one binding name, in creation order.
+    pub fn gens_of(&self, name: &str) -> Vec<BorrowId> {
+        self.borrows
+            .iter()
+            .filter(|b| b.name == name)
+            .map(|b| b.id)
+            .collect()
+    }
+
+    /// One line per borrow and per block, for debugging and tests.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        for b in &self.borrows {
+            out.push_str(&format!(
+                "borrow {}: {} gen{} {} target={} reborrow_of={:?} param={} @block{}:{}\n",
+                b.id.0,
+                b.name,
+                b.gen,
+                if b.mutable { "&mut" } else { "&" },
+                b.target
+                    .as_ref()
+                    .map(|t| t.display())
+                    .unwrap_or_else(|| "?".to_string()),
+                b.reborrow_of,
+                b.param,
+                b.block.0,
+                if b.stmt == usize::MAX {
+                    "-".to_string()
+                } else {
+                    b.stmt.to_string()
+                },
+            ));
+        }
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let uses: Vec<String> = blk.uses.iter().map(|id| id.0.to_string()).collect();
+            let kills: Vec<String> = blk.kills.iter().map(|id| id.0.to_string()).collect();
+            let defs: Vec<String> = blk.defs.iter().map(|id| id.0.to_string()).collect();
+            let writes: Vec<String> = blk
+                .writes
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}:{:?}{}",
+                        w.place.display(),
+                        w.kind,
+                        w.through_borrow
+                            .as_ref()
+                            .map(|t| format!(" via {t}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "block {i}: uses=[{}] kills=[{}] defs=[{}] writes=[{}]\n",
+                uses.join(","),
+                kills.join(","),
+                defs.join(","),
+                writes.join(",")
+            ));
+        }
+        if !self.tail_defs.is_empty() {
+            out.push_str(&format!(
+                "tail_defs: {:?}\n",
+                self.tail_defs.iter().map(|b| b.id.0).collect::<Vec<_>>()
+            ));
+        }
+        if !self.tail_kills.is_empty() {
+            out.push_str(&format!("tail_kills: {:?}\n", self.tail_kills));
+        }
+        out
+    }
+}
+
+/// Borrow-typed params of a function item, as (name, `&mut`?) pairs —
+/// same rule as `desugar_borrows` in lower.rs (whitespace-stripped type
+/// starts with `&`; `&mut` for mutable).
+pub fn param_borrows_of(f: &FnItem) -> Vec<(String, bool)> {
+    f.params
+        .iter()
+        .filter_map(|p| {
+            let t: String = p.ty.chars().filter(|c| !c.is_whitespace()).collect();
+            if t.starts_with('&') {
+                Some((p.name.clone(), t.starts_with("&mut")))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Where a walker effect executes: in the block holding the statement,
+/// or in a value tail (an arm of the statement's control flow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EffectLoc {
+    Here,
+    Tail,
+}
+
+/// One structural effect found by the walker. Uses are NOT events:
+/// they come from `stmt_uses_name` / `expr_uses_name` (reused from
+/// lower.rs) so the use traversal cannot drift from the pass's own.
+#[derive(Debug, Clone)]
+enum Effect {
+    Create {
+        name: String,
+        mutable: bool,
+        target: Option<UsePlace>,
+    },
+    Kill {
+        name: String,
+    },
+    Write {
+        place: UsePlace,
+        kind: WriteKind,
+        recv_root: Option<String>,
+        /// True when the write is a bare-Path assignment (`x = 1`):
+        /// the written place is the local itself. Such a write to a
+        /// borrow *binding* is a rebind, not a write to its target,
+        /// so the analyzer drops it when the root is a borrow name
+        /// (the Kill already covers it).
+        path_assign: bool,
+    },
+}
+
+/// The place an expression denotes, if it is a place chain
+/// (Path / Field / Index / Deref). The second element is the root
+/// name, for `through_borrow` resolution.
+fn place_of_expr(e: &Expr) -> Option<(UsePlace, Option<String>)> {
+    match e {
+        Expr::Path(n) => Some((
+            UsePlace {
+                root: n.clone(),
+                segs: Vec::new(),
+            },
+            Some(n.clone()),
+        )),
+        Expr::Field { recv, name } => {
+            let (mut p, root) = place_of_expr(recv)?;
+            p.segs.push(UseSeg::Field(name.clone()));
+            Some((p, root))
+        }
+        Expr::Index { recv, .. } => {
+            let (mut p, root) = place_of_expr(recv)?;
+            p.segs.push(UseSeg::Index);
+            Some((p, root))
+        }
+        Expr::Deref(inner) => place_of_expr(inner),
+        _ => None,
+    }
+}
+
+/// The place an assignment target denotes (`None` for a bare-Path
+/// target: the binding itself is rebound, not a borrow target).
+fn target_place(t: &AssignTarget) -> Option<(UsePlace, Option<String>)> {
+    match t {
+        AssignTarget::Path(_) => None,
+        AssignTarget::Field { recv, name } => {
+            let (mut p, root) = place_of_expr(recv)?;
+            p.segs.push(UseSeg::Field(name.clone()));
+            Some((p, root))
+        }
+        AssignTarget::Index { recv, .. } => {
+            let (mut p, root) = place_of_expr(recv)?;
+            p.segs.push(UseSeg::Index);
+            Some((p, root))
+        }
+        AssignTarget::Deref(inner) => place_of_expr(inner),
+    }
+}
+
+/// Structural effects of a statement at the top level of a CFG block.
+/// Statement-position control flow is head-only (arm bodies live in
+/// their own blocks); value tails are flagged `Tail`.
+fn walk_stmt_top(s: &Stmt, emit: &mut dyn FnMut(Effect, EffectLoc)) {
+    match s {
+        Stmt::Expr(Expr::If { cond, els, .. }) => {
+            walk_expr_struct(cond, emit, EffectLoc::Here);
+            if let Some(els) = els {
+                match &**els {
+                    Expr::Block(_) | Expr::If { .. } => {}
+                    tail => walk_expr_struct(tail, emit, EffectLoc::Tail),
+                }
+            }
+        }
+        Stmt::Expr(Expr::While { cond, .. }) => {
+            walk_expr_struct(cond, emit, EffectLoc::Here);
+        }
+        Stmt::Expr(Expr::For { iter, .. }) => {
+            walk_expr_struct(iter, emit, EffectLoc::Here);
+        }
+        Stmt::Expr(Expr::Match { scrutinee, arms }) => {
+            walk_expr_struct(scrutinee, emit, EffectLoc::Here);
+            for arm in arms {
+                if let Some(tail) = &arm.tail {
+                    walk_expr_struct(tail, emit, EffectLoc::Tail);
+                }
+            }
+        }
+        Stmt::Expr(Expr::Loop(_)) => {}
+        _ => walk_stmt_full(s, emit, EffectLoc::Here),
+    }
+}
+
+/// Structural effects of a statement with full recursion (used for
+/// statements nested inside expressions, where D1 splits nothing).
+fn walk_stmt_full(s: &Stmt, emit: &mut dyn FnMut(Effect, EffectLoc), loc: EffectLoc) {
+    match s {
+        Stmt::Let { name, init, .. } => {
+            if let Some(init) = init {
+                walk_expr_struct(init, emit, loc);
+                if let Expr::Ref { mutable, inner } = init {
+                    // Re-`let` ends any prior generation of this name
+                    // (the Kill is a no-op for a first creation: no
+                    // generation exists yet with a smaller sequence).
+                    emit(Effect::Kill { name: name.clone() }, loc);
+                    emit(
+                        Effect::Create {
+                            name: name.clone(),
+                            mutable: *mutable,
+                            target: place_of_expr(inner).map(|(p, _)| p),
+                        },
+                        loc,
+                    );
+                } else {
+                    emit(Effect::Kill { name: name.clone() }, loc);
+                }
+            } else {
+                emit(Effect::Kill { name: name.clone() }, loc);
+            }
+        }
+        Stmt::Assign { target, value } => {
+            walk_expr_struct(value, emit, loc);
+            walk_target_struct(target, emit, loc);
+            match target {
+                AssignTarget::Path(n) => {
+                    emit(Effect::Kill { name: n.clone() }, loc);
+                    if let Expr::Ref { mutable, inner } = value {
+                        emit(
+                            Effect::Create {
+                                name: n.clone(),
+                                mutable: *mutable,
+                                target: place_of_expr(inner).map(|(p, _)| p),
+                            },
+                            loc,
+                        );
+                    } else {
+                        // A plain assignment to a local writes that
+                        // place (`x = 1` writes `x` — the borrow
+                        // target D6 checks against). If the local is
+                        // a borrow binding this is a rebind instead;
+                        // the analyzer drops the write then.
+                        emit(
+                            Effect::Write {
+                                place: UsePlace {
+                                    root: n.clone(),
+                                    segs: Vec::new(),
+                                },
+                                kind: WriteKind::Assign,
+                                recv_root: Some(n.clone()),
+                                path_assign: true,
+                            },
+                            loc,
+                        );
+                    }
+                }
+                _ => {
+                    if let Some((place, root)) = target_place(target) {
+                        emit(
+                            Effect::Write {
+                                place,
+                                kind: WriteKind::Assign,
+                                recv_root: root,
+                                path_assign: false,
+                            },
+                            loc,
+                        );
+                    }
+                }
+            }
+        }
+        Stmt::Return(Some(e)) => walk_expr_struct(e, emit, loc),
+        Stmt::Release(n) => emit(Effect::Kill { name: n.clone() }, loc),
+        Stmt::Expr(e) => walk_expr_struct(e, emit, loc),
+        _ => {}
+    }
+}
+
+/// Structural effects inside an expression (full recursion: nothing
+/// inside an expression is split by D1).
+fn walk_expr_struct(e: &Expr, emit: &mut dyn FnMut(Effect, EffectLoc), loc: EffectLoc) {
+    match e {
+        Expr::Call { func, args } => {
+            walk_expr_struct(func, emit, loc);
+            for a in args {
+                walk_expr_struct(a, emit, loc);
+            }
+        }
+        Expr::MethodCall { recv, name, args } => {
+            walk_expr_struct(recv, emit, loc);
+            for a in args {
+                walk_expr_struct(a, emit, loc);
+            }
+            if let Some(kind) = WriteKind::from_method(name) {
+                if let Some((place, root)) = place_of_expr(recv) {
+                    emit(
+                        Effect::Write {
+                            place,
+                            kind,
+                            recv_root: root,
+                            path_assign: false,
+                        },
+                        loc,
+                    );
+                }
+            }
+        }
+        Expr::Field { recv, .. }
+        | Expr::Deref(recv)
+        | Expr::Unary(_, recv)
+        | Expr::Try(recv)
+        | Expr::Cast(recv, _) => walk_expr_struct(recv, emit, loc),
+        Expr::Index { recv, idx } => {
+            walk_expr_struct(recv, emit, loc);
+            walk_expr_struct(idx, emit, loc);
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            walk_expr_struct(l, emit, loc);
+            walk_expr_struct(r, emit, loc);
+        }
+        Expr::Ref { inner, .. } => walk_expr_struct(inner, emit, loc),
+        Expr::Block(stmts) => {
+            for s in stmts {
+                walk_stmt_full(s, emit, loc);
+            }
+        }
+        Expr::If { cond, then, els } => {
+            walk_expr_struct(cond, emit, loc);
+            for s in then {
+                walk_stmt_full(s, emit, loc);
+            }
+            if let Some(els) = els {
+                walk_expr_struct(els, emit, loc);
+            }
+        }
+        Expr::Loop(body) => {
+            for s in body {
+                walk_stmt_full(s, emit, loc);
+            }
+        }
+        Expr::While { cond, body } => {
+            walk_expr_struct(cond, emit, loc);
+            for s in body {
+                walk_stmt_full(s, emit, loc);
+            }
+        }
+        Expr::For { iter, body, .. } => {
+            walk_expr_struct(iter, emit, loc);
+            for s in body {
+                walk_stmt_full(s, emit, loc);
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            walk_expr_struct(scrutinee, emit, loc);
+            for arm in arms {
+                for s in &arm.stmts {
+                    walk_stmt_full(s, emit, loc);
+                }
+                if let Some(t) = &arm.tail {
+                    walk_expr_struct(t, emit, loc);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                walk_expr_struct(v, emit, loc);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                walk_expr_struct(a, emit, loc);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                walk_expr_struct(x, emit, loc);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Structural effects inside an assignment target's sub-expressions.
+fn walk_target_struct(t: &AssignTarget, emit: &mut dyn FnMut(Effect, EffectLoc), loc: EffectLoc) {
+    match t {
+        AssignTarget::Path(_) => {}
+        AssignTarget::Field { recv, .. } => walk_expr_struct(recv, emit, loc),
+        AssignTarget::Index { recv, idx } => {
+            walk_expr_struct(recv, emit, loc);
+            walk_expr_struct(idx, emit, loc);
+        }
+        AssignTarget::Deref(inner) => walk_expr_struct(inner, emit, loc),
+    }
+}
+
+/// Raw per-block sets during the walk; resolved to `BlockUseKill` at
+/// the end (names -> generations by sequence).
+#[derive(Default)]
+struct RawBlock {
+    /// (name, exact generation if known, walk sequence of the use).
+    uses: Vec<(String, Option<BorrowId>, u64)>,
+    /// (name, walk sequence of the kill).
+    kills: Vec<(String, u64)>,
+    defs: Vec<BorrowId>,
+    writes: Vec<BlockWrite>,
+}
+
+struct Analyzer<'a> {
+    cfg: &'a Cfg,
+    borrows: Vec<BorrowDef>,
+    /// name -> generations in creation order.
+    name_gens: HashMap<String, Vec<BorrowId>>,
+    /// name -> next generation index.
+    next_gen: HashMap<String, usize>,
+    /// All borrow names (params + creations), collected in a pre-pass
+    /// so use detection never misses a name created later in walk
+    /// order.
+    borrow_names: HashSet<String>,
+    blocks: Vec<RawBlock>,
+    tail_defs: Vec<BorrowDef>,
+    tail_kills: Vec<String>,
+    join_cache: HashMap<BlockId, BlockId>,
+    /// Global walk-order counter; params have seq 0, Create/Kill
+    /// events take increasing values from 1.
+    seq: u64,
+}
+
+impl<'a> Analyzer<'a> {
+    fn new(cfg: &'a Cfg, params: &[(String, bool)]) -> Self {
+        let mut az = Analyzer {
+            cfg,
+            borrows: Vec::new(),
+            name_gens: HashMap::new(),
+            next_gen: HashMap::new(),
+            borrow_names: HashSet::new(),
+            blocks: (0..cfg.blocks.len()).map(|_| RawBlock::default()).collect(),
+            tail_defs: Vec::new(),
+            tail_kills: Vec::new(),
+            join_cache: HashMap::new(),
+            seq: 0,
+        };
+        for (name, mutable) in params {
+            let id = BorrowId(az.borrows.len());
+            az.borrows.push(BorrowDef {
+                id,
+                name: name.clone(),
+                gen: 0,
+                mutable: *mutable,
+                target: None,
+                reborrow_of: None,
+                param: true,
+                block: cfg.entry,
+                stmt: usize::MAX,
+                seq: 0,
+            });
+            az.name_gens.entry(name.clone()).or_default().push(id);
+            az.next_gen.insert(name.clone(), 1);
+            az.borrow_names.insert(name.clone());
+        }
+        az
+    }
+
+    /// Pre-pass: collect every borrow name (params are already in).
+    /// Use detection in the main walk then never misses a name whose
+    /// creation sits later in walk order than its use.
+    fn prepass_names(&mut self) {
+        let cfg = self.cfg;
+        for block in &cfg.blocks {
+            for stmt in &block.stmts {
+                let mut names: Vec<String> = Vec::new();
+                walk_stmt_top(stmt, &mut |e, _| {
+                    if let Effect::Create { name, .. } = e {
+                        names.push(name);
+                    }
+                });
+                for n in names {
+                    self.borrow_names.insert(n);
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self) {
+        let cfg = self.cfg;
+        for b in 0..cfg.blocks.len() {
+            let mut cur_gen: HashMap<String, BorrowId> = HashMap::new();
+            for (i, stmt) in cfg.blocks[b].stmts.iter().enumerate() {
+                self.process_stmt(BlockId(b), stmt, i, &mut cur_gen);
+            }
+        }
+    }
+
+    /// Borrow names used by this statement in its own block: for
+    /// statement-position control flow only the head part (condition /
+    /// iterator / scrutinee) — arm bodies live in their own blocks.
+    fn stmt_use_names(&self, stmt: &Stmt) -> Vec<String> {
+        let mut out = Vec::new();
+        match stmt {
+            Stmt::Expr(Expr::If { cond, .. }) => {
+                for n in &self.borrow_names {
+                    if expr_uses_name(cond, n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            Stmt::Expr(Expr::While { cond, .. }) => {
+                for n in &self.borrow_names {
+                    if expr_uses_name(cond, n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            Stmt::Expr(Expr::For { iter, .. }) => {
+                for n in &self.borrow_names {
+                    if expr_uses_name(iter, n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            Stmt::Expr(Expr::Match { scrutinee, .. }) => {
+                for n in &self.borrow_names {
+                    if expr_uses_name(scrutinee, n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+            Stmt::Expr(Expr::Loop(_)) => {}
+            _ => {
+                for n in &self.borrow_names {
+                    if stmt_uses_name(stmt, n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Borrow names used in this statement's value tails (non-block
+    /// `else` value, `match`-arm tails): they execute in an arm,
+    /// before the join.
+    fn stmt_tail_use_names(&self, stmt: &Stmt) -> Vec<String> {
+        let mut out = Vec::new();
+        match stmt {
+            Stmt::Expr(Expr::If { els: Some(els), .. }) => {
+                if !matches!(&**els, Expr::Block(_) | Expr::If { .. }) {
+                    for n in &self.borrow_names {
+                        if expr_uses_name(els, n) {
+                            out.push(n.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::Expr(Expr::Match { arms, .. }) => {
+                for arm in arms {
+                    if let Some(tail) = &arm.tail {
+                        for n in &self.borrow_names {
+                            if expr_uses_name(tail, n) {
+                                out.push(n.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn record_use(
+        &mut self,
+        block: BlockId,
+        name: &str,
+        cur_gen: &HashMap<String, BorrowId>,
+        seq: u64,
+    ) {
+        let gen = cur_gen.get(name).copied();
+        self.blocks[block.0]
+            .uses
+            .push((name.to_string(), gen, seq));
+    }
+
+    fn process_stmt(
+        &mut self,
+        b: BlockId,
+        stmt: &Stmt,
+        i: usize,
+        cur_gen: &mut HashMap<String, BorrowId>,
+    ) {
+        // Sequence at statement start: a generation created by an
+        // earlier statement has seq <= this; one created inside this
+        // statement (a `Block`-expression creation) has a larger seq
+        // and is excluded from this statement's uses (harmless: a
+        // release is statement-granular, so it lands after the use
+        // inside the statement anyway).
+        let use_seq = self.seq;
+        // 1. Uses in this block (entry `cur_gen`: uses belong to the
+        // generation live at statement entry).
+        for name in self.stmt_use_names(stmt) {
+            self.record_use(b, &name, cur_gen, use_seq);
+        }
+        // 2. Tail uses -> join block (same entry generation: the head
+        // statement itself does not rebind).
+        let tail_uses = self.stmt_tail_use_names(stmt);
+        if !tail_uses.is_empty() {
+            let join = self.join_of(b);
+            for name in &tail_uses {
+                self.record_use(join, name, cur_gen, use_seq);
+            }
+        }
+        // 3. Structural effects, in walk order.
+        let mut effects: Vec<(Effect, EffectLoc)> = Vec::new();
+        walk_stmt_top(stmt, &mut |e, loc| effects.push((e, loc)));
+        for (effect, loc) in effects {
+            match loc {
+                EffectLoc::Here => self.apply_effect(b, effect, cur_gen, i),
+                EffectLoc::Tail => {
+                    let join = self.join_of(b);
+                    self.apply_tail_effect(join, effect);
+                }
+            }
+        }
+    }
+
+    fn next_gen(&mut self, name: &str) -> usize {
+        let g = *self.next_gen.get(name).unwrap_or(&0);
+        self.next_gen.insert(name.to_string(), g + 1);
+        g
+    }
+
+    fn reborrow_of(&self, target: &Option<UsePlace>) -> Option<String> {
+        target.as_ref().and_then(|t| {
+            if self.borrow_names.contains(&t.root) {
+                Some(t.root.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn apply_effect(
+        &mut self,
+        b: BlockId,
+        effect: Effect,
+        cur_gen: &mut HashMap<String, BorrowId>,
+        i: usize,
+    ) {
+        match effect {
+            Effect::Create {
+                name,
+                mutable,
+                target,
+            } => {
+                let gen = self.next_gen(&name);
+                let id = BorrowId(self.borrows.len());
+                self.seq += 1;
+                let reborrow_of = self.reborrow_of(&target);
+                self.borrows.push(BorrowDef {
+                    id,
+                    name: name.clone(),
+                    gen,
+                    mutable,
+                    target,
+                    reborrow_of,
+                    param: false,
+                    block: b,
+                    stmt: i,
+                    seq: self.seq,
+                });
+                self.name_gens.entry(name.clone()).or_default().push(id);
+                self.blocks[b.0].defs.push(id);
+                cur_gen.insert(name, id);
+            }
+            Effect::Kill { name } => {
+                self.seq += 1;
+                self.blocks[b.0].kills.push((name.clone(), self.seq));
+                cur_gen.remove(&name);
+            }
+            Effect::Write {
+                place,
+                kind,
+                recv_root,
+                path_assign,
+            } => {
+                // A bare-Path assignment to a borrow binding is a
+                // rebind, not a write to its target; the Kill covers
+                // it, so no write is recorded.
+                if !(path_assign && self.borrow_names.contains(&place.root)) {
+                    let through_borrow = recv_root.filter(|r| self.borrow_names.contains(r));
+                    self.blocks[b.0].writes.push(BlockWrite {
+                        place,
+                        kind,
+                        through_borrow,
+                        stmt: i,
+                    });
+                }
+            }
+        }
+    }
+
+    fn apply_tail_effect(&mut self, join: BlockId, effect: Effect) {
+        match effect {
+            Effect::Create {
+                name,
+                mutable,
+                target,
+            } => {
+                let gen = self.next_gen(&name);
+                let id = BorrowId(self.borrows.len());
+                self.seq += 1;
+                let reborrow_of = self.reborrow_of(&target);
+                let def = BorrowDef {
+                    id,
+                    name: name.clone(),
+                    gen,
+                    mutable,
+                    target,
+                    reborrow_of,
+                    param: false,
+                    block: join,
+                    stmt: usize::MAX,
+                    seq: self.seq,
+                };
+                self.borrows.push(def.clone());
+                self.name_gens.entry(name.clone()).or_default().push(id);
+                self.tail_defs.push(def);
+            }
+            Effect::Kill { name } => {
+                self.seq += 1;
+                self.tail_kills.push(name);
+            }
+            Effect::Write {
+                place,
+                kind,
+                recv_root,
+                path_assign,
+            } => {
+                if !(path_assign && self.borrow_names.contains(&place.root)) {
+                    let through_borrow = recv_root.filter(|r| self.borrow_names.contains(r));
+                    self.blocks[join.0].writes.push(BlockWrite {
+                        place,
+                        kind,
+                        through_borrow,
+                        stmt: usize::MAX,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The join block of the control-flow statement in `head`: the
+    /// first block reached by every arm entry (multi-source BFS,
+    /// completion order); the function exit if some arm diverges.
+    fn join_of(&mut self, head: BlockId) -> BlockId {
+        if let Some(&j) = self.join_cache.get(&head) {
+            return j;
+        }
+        let arms: Vec<BlockId> = self
+            .cfg
+            .successors(head)
+            .iter()
+            .map(|(b, _)| *b)
+            .collect();
+        let j = self.first_common_reachable(&arms);
+        self.join_cache.insert(head, j);
+        j
+    }
+
+    fn first_common_reachable(&self, sources: &[BlockId]) -> BlockId {
+        if sources.is_empty() {
+            return self.cfg.exit;
+        }
+        if sources.len() == 1 {
+            return sources[0];
+        }
+        // `reached[b]` = source indices that reach b.
+        let n = self.cfg.blocks.len();
+        let mut reached: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+        let mut queue: VecDeque<(BlockId, usize)> = VecDeque::new();
+        for (i, &s) in sources.iter().enumerate() {
+            if reached[s.0].insert(i) {
+                queue.push_back((s, i));
+            }
+        }
+        while let Some((b, src)) = queue.pop_front() {
+            if reached[b.0].len() == sources.len() {
+                return b;
+            }
+            for (s, _) in self.cfg.successors(b) {
+                if reached[s.0].insert(src) {
+                    queue.push_back((*s, src));
+                }
+            }
+        }
+        self.cfg.exit
+    }
+
+    fn finish(self) -> UseKill {
+        let Self {
+            borrows,
+            name_gens,
+            blocks,
+            tail_defs,
+            tail_kills,
+            ..
+        } = self;
+        let mut out_blocks: Vec<BlockUseKill> = Vec::with_capacity(blocks.len());
+        for raw in blocks {
+            let mut uses = BTreeSet::new();
+            for (name, exact, use_seq) in raw.uses {
+                match exact {
+                    Some(id) => {
+                        uses.insert(id);
+                    }
+                    None => {
+                        // Unknown generation: every generation created
+                        // at or before this statement (sequence <=).
+                        // A generation created inside this same
+                        // statement, or later in walk order, is
+                        // excluded — in valid code a use before a
+                        // creation refers to an outer generation.
+                        if let Some(gens) = name_gens.get(&name) {
+                            for &id in gens {
+                                if borrows[id.0].seq <= use_seq {
+                                    uses.insert(id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut kills = BTreeSet::new();
+            for (name, kill_seq) in raw.kills {
+                // A kill ends every generation created strictly
+                // before it; the generation created by the same
+                // statement's rebind (larger sequence) survives.
+                if let Some(gens) = name_gens.get(&name) {
+                    for &id in gens {
+                        if borrows[id.0].seq < kill_seq {
+                            kills.insert(id);
+                        }
+                    }
+                }
+            }
+            out_blocks.push(BlockUseKill {
+                uses,
+                kills,
+                defs: raw.defs,
+                writes: raw.writes,
+            });
+        }
+        UseKill {
+            borrows,
+            blocks: out_blocks,
+            tail_defs,
+            tail_kills,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_d2 {
+    use super::*;
+    use crate::ast::Item;
+    use crate::parser::parse_source;
+
+    fn usekill_of(src: &str, fname: &str) -> (Cfg, UseKill) {
+        let f = parse_source(src).expect("parse test fn");
+        let item = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f),
+                _ => None,
+            })
+            .expect("fn");
+        let cfg = Cfg::build(&item.body);
+        let params = param_borrows_of(item);
+        let uk = UseKill::analyze(&cfg, &params);
+        (cfg, uk)
+    }
+
+    fn uses_has(uk: &UseKill, block: usize, id: BorrowId) -> bool {
+        uk.blocks[block].uses.contains(&id)
+    }
+
+    #[test]
+    fn shared_borrow_use_in_block() {
+        let (_cfg, uk) = usekill_of("fn main() { let mut x = 0; let r = &x; let y = *r; }", "main");
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let b = &uk.borrows[0];
+        assert_eq!(b.name, "r");
+        assert_eq!(b.gen, 0);
+        assert!(!b.mutable);
+        assert!(!b.param);
+        assert_eq!(b.target.as_ref().map(|t| t.display()), Some("x".to_string()));
+        assert_eq!(b.reborrow_of, None);
+        // 0 exit, 1 [let x, let r, let y].
+        assert_eq!(b.block, BlockId(1));
+        assert!(uses_has(&uk, 1, b.id));
+        assert!(uk.blocks[1].kills.is_empty());
+        assert_eq!(uk.blocks[1].defs, vec![b.id]);
+        assert!(uk.blocks[1].writes.is_empty());
+        assert!(uk.tail_defs.is_empty() && uk.tail_kills.is_empty());
+    }
+
+    #[test]
+    fn rebind_splits_generations() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let mut y = 1; let r = &x; let a = *r; r = &y; let b = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 2, "{}", uk.dump());
+        let (g0, g1) = (uk.borrows[0].id, uk.borrows[1].id);
+        assert_eq!(uk.borrows[0].gen, 0);
+        assert_eq!(uk.borrows[1].gen, 1);
+        assert_eq!(
+            uk.borrows[0].target.as_ref().map(|t| t.display()),
+            Some("x".to_string())
+        );
+        assert_eq!(
+            uk.borrows[1].target.as_ref().map(|t| t.display()),
+            Some("y".to_string())
+        );
+        // One block: both generations used, only gen0 killed (the
+        // rebind's Kill precedes the new generation in sequence).
+        assert!(uses_has(&uk, 1, g0));
+        assert!(uses_has(&uk, 1, g1));
+        assert!(uk.blocks[1].kills.contains(&g0));
+        assert!(!uk.blocks[1].kills.contains(&g1));
+        assert_eq!(uk.blocks[1].defs, vec![g0, g1]);
+    }
+
+    #[test]
+    fn release_kills() {
+        let f = parse_source("fn main() { let mut x = 0; let r = &x; let a = *r; }")
+            .expect("parse test fn");
+        let mut body = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == "main" => Some(f.body.clone()),
+                _ => None,
+            })
+            .expect("main fn");
+        body.push(Stmt::Release("r".to_string()));
+        let cfg = Cfg::build(&body);
+        let uk = UseKill::analyze(&cfg, &[]);
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        assert!(uses_has(&uk, 1, g0));
+        assert!(uk.blocks[1].kills.contains(&g0));
+    }
+
+    #[test]
+    fn branch_uses_in_arms_and_join() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let c = true; let r = &x; if c { let a = *r; } else { let b = *r; } let d = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, if], 2 join [let d], 3 then, 4 else.
+        assert!(uk.blocks[1].uses.is_empty());
+        assert!(uses_has(&uk, 3, g0));
+        assert!(uses_has(&uk, 4, g0));
+        assert!(uses_has(&uk, 2, g0));
+        assert!(uk.blocks.iter().all(|b| b.kills.is_empty()));
+    }
+
+    #[test]
+    fn assign_is_a_write() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; x = 1; let y = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        assert_eq!(uk.blocks[1].writes.len(), 1, "{}", uk.dump());
+        let w = &uk.blocks[1].writes[0];
+        assert_eq!(w.place.display(), "x");
+        assert_eq!(w.kind, WriteKind::Assign);
+        assert_eq!(w.through_borrow, None);
+        assert!(uses_has(&uk, 1, g0));
+    }
+
+    #[test]
+    fn mutating_call_is_a_write() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut v = Vec::new(); let r = &v; v.push(1); let y = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        assert_eq!(uk.blocks[1].writes.len(), 1, "{}", uk.dump());
+        let w = &uk.blocks[1].writes[0];
+        assert_eq!(w.place.display(), "v");
+        assert_eq!(w.kind, WriteKind::Push);
+        assert_eq!(w.through_borrow, None);
+        // The D6 input shape: a use of the borrow after the push.
+        assert!(uses_has(&uk, 1, g0));
+    }
+
+    #[test]
+    fn write_through_mut_borrow() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let m = &mut x; *m = 1; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        assert!(uk.borrows[0].mutable);
+        assert_eq!(uk.blocks[1].writes.len(), 1, "{}", uk.dump());
+        let w = &uk.blocks[1].writes[0];
+        assert_eq!(w.place.display(), "m");
+        assert_eq!(w.kind, WriteKind::Assign);
+        assert_eq!(w.through_borrow.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn param_borrow_live_at_entry() {
+        let (_cfg, uk) = usekill_of("fn f(p: &i32) { let y = *p; }", "f");
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let b = &uk.borrows[0];
+        assert_eq!(b.name, "p");
+        assert_eq!(b.gen, 0);
+        assert!(!b.mutable);
+        assert!(b.param);
+        assert_eq!(b.target, None);
+        // 0 exit, 1 [let y]: the param is used there, not defined there.
+        assert!(uses_has(&uk, 1, b.id));
+        assert!(uk.blocks[1].defs.is_empty());
+    }
+
+    #[test]
+    fn match_tail_use_goes_to_join() {
+        let (cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { *r }, _ => { 2 }, } }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, match], 2 join (both arms are tails).
+        assert_eq!(cfg.blocks.len(), 3, "{}", cfg.dump());
+        assert!(uk.blocks[1].uses.is_empty());
+        assert!(uses_has(&uk, 2, g0));
+    }
+
+    #[test]
+    fn tail_use_with_diverging_arm_goes_to_exit() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; let y = 1; match y { Some(v) => { return; }, _ => { *r }, } }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head, 2 join, 3 return-arm: the only block both
+        // arms reach is the exit, so the tail use lands there.
+        assert!(uk.blocks[1].uses.is_empty());
+        assert!(uses_has(&uk, 0, g0));
+    }
+
+    #[test]
+    fn value_position_if_uses_found() {
+        // NOTE: `parse_if` uses `parse_block` (statements only, no
+        // tail), so value-position `if` branches hold statements, not
+        // bare tail values. The use lives in a branch statement; the
+        // whole `if` stays in block 1 (D1 v1 gap), so the use is
+        // found there.
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; let c = true; let y = if c { let z = *r; } else { let w = 0; }; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        assert!(uses_has(&uk, 1, g0));
+    }
+
+    #[test]
+    fn while_body_use() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; let mut i = 0; while i < 3 { let y = *r; i = i + 1; } }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, while], 2 join, 3 body.
+        assert!(uk.blocks[1].uses.is_empty());
+        assert!(uses_has(&uk, 3, g0));
+        assert!(uk.blocks.iter().all(|b| b.kills.is_empty()));
+    }
+
+    #[test]
+    fn reborrow_records_source() {
+        let (_cfg, uk) = usekill_of(
+            "fn main() { let mut x = 0; let r = &x; let r2 = &*r; let y = *r2; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 2, "{}", uk.dump());
+        let r2 = &uk.borrows[1];
+        assert_eq!(r2.name, "r2");
+        assert_eq!(r2.target.as_ref().map(|t| t.display()), Some("r".to_string()));
+        assert_eq!(r2.reborrow_of.as_deref(), Some("r"));
+        assert!(uses_has(&uk, 1, uk.borrows[0].id));
+        assert!(uses_has(&uk, 1, uk.borrows[1].id));
+    }
+
+    #[test]
+    fn dump_mentions_borrows() {
+        let (_cfg, uk) = usekill_of("fn main() { let mut x = 0; let r = &x; let y = *r; }", "main");
+        assert!(uk.dump().contains("borrow 0: r gen0"));
+        assert!(uk.dump().contains("block 1: uses=[0]"));
+    }
+}

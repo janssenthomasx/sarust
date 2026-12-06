@@ -3094,7 +3094,7 @@ fn effective_place(e: &Expr, live: &HashMap<String, BorrowBind>) -> Option<Place
 
 /// Does expression `e` mention local `name` in a value position
 /// (a use, not a declaration or an assignment target)?
-fn expr_uses_name(e: &Expr, name: &str) -> bool {
+pub(crate) fn expr_uses_name(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Path(n) => n == name,
         Expr::Call { func, args } => {
@@ -3158,7 +3158,7 @@ fn assign_target_uses_name(t: &AssignTarget, name: &str) -> bool {
 }
 
 /// Does statement `s` use local `name` in a value position?
-fn stmt_uses_name(s: &Stmt, name: &str) -> bool {
+pub(crate) fn stmt_uses_name(s: &Stmt, name: &str) -> bool {
     match s {
         Stmt::Let { init, .. } => init
             .as_ref()
