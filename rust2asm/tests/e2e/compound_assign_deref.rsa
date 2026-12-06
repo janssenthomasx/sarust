@@ -1,0 +1,8 @@
+// Compound assignment through a &mut binding: *r += 5.
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &mut x;
+    *r += 5;
+    println!("x={}", x);
+    return 0;
+}

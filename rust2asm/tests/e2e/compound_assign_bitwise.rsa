@@ -1,0 +1,9 @@
+// Compound bitwise assignment: &= |= ^= (binary &, |, ^ already in subset).
+fn main() -> i32 {
+    let mut x = 12;
+    x &= 10;
+    x |= 3;
+    x ^= 5;
+    println!("x={}", x);
+    return 0;
+}

@@ -1,0 +1,9 @@
+// expect: is still live
+// Compound assign to x while &mut borrow r is live and used after.
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &mut x;
+    x += 1;
+    println!("r={}", *r);
+    return 0;
+}

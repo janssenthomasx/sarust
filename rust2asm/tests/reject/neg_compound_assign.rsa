@@ -1,8 +1,0 @@
-// expect: compound assignment '+=' lands after M4
-// Compound assignment lands after M4: use x = x + 1.
-fn main() -> i32 {
-    let mut x = 1;
-    x += 1;
-    println!("{}", x);
-    return 0;
-}

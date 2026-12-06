@@ -1,0 +1,9 @@
+// Compound assign while an unused shared borrow exists (NLL shortening:
+// the borrow dies at once, the write is allowed).
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &x;
+    x += 1;
+    println!("x={}", x);
+    return 0;
+}

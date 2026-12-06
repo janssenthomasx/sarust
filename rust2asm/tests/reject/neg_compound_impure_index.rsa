@@ -1,0 +1,11 @@
+// expect: compound assignment target contains a call
+// Compound assign on v[idx()] cannot desugar: Rust evaluates idx() once,
+// the read-compute-write desugar would evaluate it twice.
+fn idx() -> i32 { return 0; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    v[idx()] += 1;
+    println!("v0={}", v[0]);
+    return 0;
+}

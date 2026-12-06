@@ -1,0 +1,10 @@
+// Shared field borrow used, then released, then compound assign to the field.
+struct Pair { a: i32, b: i32 }
+fn main() -> i32 {
+    let mut p = Pair { a: 7, b: 2 };
+    let ra = &p.a;
+    println!("a={}", *ra);
+    p.a += 1;
+    println!("a={}", p.a);
+    return 0;
+}

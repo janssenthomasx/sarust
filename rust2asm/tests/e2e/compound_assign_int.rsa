@@ -1,0 +1,11 @@
+// Compound assignment on i32 locals: += -= *= /= %=.
+fn main() -> i32 {
+    let mut x = 1;
+    x += 5;
+    x -= 2;
+    x *= 3;
+    x /= 4;
+    x %= 2;
+    println!("x={}", x);
+    return 0;
+}

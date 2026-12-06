@@ -1,0 +1,9 @@
+// expect: cannot assign to a field of immutable local
+// Compound assign to a field of an immutable let (P07 via +=).
+struct Pair { a: i32, b: i32 }
+fn main() -> i32 {
+    let p = Pair { a: 7, b: 2 };
+    p.a += 1;
+    println!("a={}", p.a);
+    return 0;
+}

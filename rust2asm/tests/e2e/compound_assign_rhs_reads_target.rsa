@@ -1,0 +1,7 @@
+// Compound assign whose rhs reads the target: x += x.
+fn main() -> i32 {
+    let mut x = 3;
+    x += x;
+    println!("x={}", x);
+    return 0;
+}

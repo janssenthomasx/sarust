@@ -1,0 +1,9 @@
+// Compound assignment on struct fields: p.a +=, p.b -=.
+struct Pair { a: i32, b: i32 }
+fn main() -> i32 {
+    let mut p = Pair { a: 7, b: 2 };
+    p.a += 10;
+    p.b -= 1;
+    println!("a={} b={}", p.a, p.b);
+    return 0;
+}

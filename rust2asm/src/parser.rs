@@ -68,6 +68,21 @@ const BIN_PREC: &[(&str, u8)] = &[
     ("%", 10),
 ];
 
+/// Compound assignment operators and the binary operator each
+/// desugars to (muse 35709): `x op= rhs` -> `x = x op rhs`.
+const COMPOUND_OPS: &[(&str, &str)] = &[
+    ("+=", "+"),
+    ("-=", "-"),
+    ("*=", "*"),
+    ("/=", "/"),
+    ("%=", "%"),
+    ("&=", "&"),
+    ("|=", "|"),
+    ("^=", "^"),
+    ("<<=", "<<"),
+    (">>=", ">>"),
+];
+
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         Self { toks, pos: 0 }
@@ -940,34 +955,36 @@ impl Parser {
         // anything else is named loudly instead of falling out as a
         // stray `=` error. (P07/P08 mutability checks live in the
         // lowering borrow pass, not in the parser.)
-        if self.at_punct("=") {
+        //
+        // Compound assignment (muse 35709) desugars here to
+        // read-compute-write, `x op= rhs` -> `x = x op rhs`, and rides
+        // the M4 Assign + borrow pass for P07/P08 and live-borrow
+        // conflicts. The desugar reads the target place twice (once
+        // for the read, once for the write); Rust evaluates the place
+        // once, so a target holding a call -- `v[f()] += 1`,
+        // `make_pair().a += 1` -- is loudly rejected instead of
+        // silently evaluating the call twice. Bitwise `&= |= ^=` and
+        // shifts `<<= >>=` ride along because the subset already has
+        // the matching binary operators (m2_cast_ops).
+        let compound_binop = COMPOUND_OPS
+            .iter()
+            .find(|(op, _)| self.at_punct(op))
+            .map(|(_, binop)| *binop);
+        if self.at_punct("=") || compound_binop.is_some() {
+            let op_tok = self.peek().clone();
             self.next();
-            let value = self.parse_expr()?;
+            let rhs = self.parse_expr()?;
             self.expect_punct(";")?;
-            let target = match e {
-                Expr::Path(name) => AssignTarget::Path(name),
-                Expr::Field { recv, name } => AssignTarget::Field { recv, name },
-                Expr::Index { recv, idx } => AssignTarget::Index { recv, idx },
-                Expr::Deref(inner) => AssignTarget::Deref(inner),
-                _ => {
-                    return Err(self.err(
-                        &t,
-                        "cannot assign to this expression in rust2asm v1: assignment targets are a local, a field, an index, or a dereference".to_string(),
-                    ));
+            let target = self.expr_to_assign_target(e, &t)?;
+            let value = match compound_binop {
+                Some(binop) => {
+                    let read = assign_target_to_expr(&target);
+                    self.check_compound_target_pure(&read, &op_tok)?;
+                    Expr::Binary(binop.to_string(), Box::new(read), Box::new(rhs))
                 }
+                None => rhs,
             };
             return Ok(Stmt::Assign { target, value });
-        }
-        // Compound assignment (`x += 1`, ...) lands after M4: name it
-        // instead of reporting a stray operator.
-        for op in ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="] {
-            if self.at_punct(op) {
-                let t = self.peek().clone();
-                return Err(self.err(
-                    &t,
-                    format!("compound assignment '{op}' lands after M4 in rust2asm v1: use 'x = x + ...' instead"),
-                ));
-            }
         }
         match &e {
             Expr::Block(_)
@@ -981,6 +998,35 @@ impl Parser {
                 "expected ';' after expression statement".to_string(),
             )),
         }
+    }
+
+    /// Build an `AssignTarget` from the expression on the left of `=`
+    /// / `op=`; anything else is named loudly.
+    fn expr_to_assign_target(&self, e: Expr, t: &Token) -> RsaResult<AssignTarget> {
+        match e {
+            Expr::Path(name) => Ok(AssignTarget::Path(name)),
+            Expr::Field { recv, name } => Ok(AssignTarget::Field { recv, name }),
+            Expr::Index { recv, idx } => Ok(AssignTarget::Index { recv, idx }),
+            Expr::Deref(inner) => Ok(AssignTarget::Deref(inner)),
+            _ => Err(self.err(
+                t,
+                "cannot assign to this expression in rust2asm v1: assignment targets are a local, a field, an index, or a dereference".to_string(),
+            )),
+        }
+    }
+
+    /// Reject a compound-assignment target that holds a call
+    /// anywhere (`v[f()] += 1`, `make_pair().a += 1`): the
+    /// read-compute-write desugar would evaluate the call twice,
+    /// Rust evaluates it once.
+    fn check_compound_target_pure(&self, read: &Expr, tok: &Token) -> RsaResult<()> {
+        if expr_has_call(read) {
+            return Err(self.err(
+                tok,
+                "compound assignment target contains a call in rust2asm v1: the read-compute-write desugar would evaluate it twice (Rust evaluates the target once); bind the value to a `let` first".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     fn parse_expr(&mut self) -> RsaResult<Expr> {
@@ -1548,6 +1594,72 @@ impl Parser {
     }
 }
 
+/// The expression that reads the place an `AssignTarget` denotes
+/// (the read half of the compound-assignment desugar, muse 35709).
+fn assign_target_to_expr(target: &AssignTarget) -> Expr {
+    match target {
+        AssignTarget::Path(name) => Expr::Path(name.clone()),
+        AssignTarget::Field { recv, name } => Expr::Field {
+            recv: recv.clone(),
+            name: name.clone(),
+        },
+        AssignTarget::Index { recv, idx } => Expr::Index {
+            recv: recv.clone(),
+            idx: idx.clone(),
+        },
+        AssignTarget::Deref(inner) => Expr::Deref(inner.clone()),
+    }
+}
+
+/// Does the expression hold a call anywhere (a call, method call,
+/// or builtin print form)? Such expressions are not pure places:
+/// evaluating them twice is observable.
+fn expr_has_call(e: &Expr) -> bool {
+    match e {
+        // A call node itself is a call: the desugar would evaluate
+        // it twice, so the target is impure no matter what is inside.
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::BuiltinPrint { .. } => true,
+        Expr::Field { recv, .. } => expr_has_call(recv),
+        Expr::Index { recv, idx } => expr_has_call(recv) || expr_has_call(idx),
+        Expr::Ref { inner, .. } => expr_has_call(inner),
+        Expr::Deref(inner) => expr_has_call(inner),
+        Expr::Unary(_, x) | Expr::Try(x) | Expr::Cast(x, _) => expr_has_call(x),
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => expr_has_call(l) || expr_has_call(r),
+        Expr::Block(stmts) => stmts.iter().any(stmt_has_call),
+        Expr::If { cond, then, els } => {
+            expr_has_call(cond)
+                || then.iter().any(stmt_has_call)
+                || els.as_ref().map(|e| expr_has_call(e)).unwrap_or(false)
+        }
+        Expr::Loop(body) => body.iter().any(stmt_has_call),
+        Expr::While { cond, body } => expr_has_call(cond) || body.iter().any(stmt_has_call),
+        Expr::For { iter, body, .. } => expr_has_call(iter) || body.iter().any(stmt_has_call),
+        Expr::Match { scrutinee, arms } => {
+            expr_has_call(scrutinee)
+                || arms.iter().any(|a| {
+                    a.stmts.iter().any(stmt_has_call)
+                        || a.tail.as_ref().map(|t| expr_has_call(t)).unwrap_or(false)
+                })
+        }
+        Expr::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_call(v)),
+        Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().any(expr_has_call),
+        Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => false,
+    }
+}
+
+/// Does the statement hold a call anywhere (for the purity walk)?
+fn stmt_has_call(s: &Stmt) -> bool {
+    match s {
+        Stmt::Let { init, .. } => init.as_ref().map(expr_has_call).unwrap_or(false),
+        Stmt::Return(e) => e.as_ref().map(expr_has_call).unwrap_or(false),
+        Stmt::Expr(e) => expr_has_call(e),
+        Stmt::Assign { target, value } => {
+            expr_has_call(&assign_target_to_expr(target)) || expr_has_call(value)
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Release(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1793,5 +1905,84 @@ mod tests {
     fn rejects_option_redeclaration() {
         let e = parse_source("enum Option { Some(i32), None } fn main() {}").unwrap_err();
         assert!(e.to_string().contains("builtin"), "{e}");
+    }
+
+    #[test]
+    fn compound_assign_desugars_to_read_compute_write() {
+        let f =
+            parse_source("fn main() { let mut x = 1; x += 2; x -= 1; x *= 3; }").unwrap();
+        match &f.items[0] {
+            Item::Fn(fun) => {
+                assert_eq!(fun.body.len(), 4);
+                match &fun.body[1] {
+                    Stmt::Assign { target, value } => {
+                        assert!(matches!(target, AssignTarget::Path(n) if n == "x"));
+                        match value {
+                            Expr::Binary(op, l, r) => {
+                                assert_eq!(op.as_str(), "+");
+                                assert!(matches!(l.as_ref(), Expr::Path(n) if n == "x"));
+                                assert!(matches!(r.as_ref(), Expr::Int(n) if n == "2"));
+                            }
+                            other => panic!("unexpected value: {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+                match &fun.body[2] {
+                    Stmt::Assign {
+                        value: Expr::Binary(op, _, _),
+                        ..
+                    } => assert_eq!(op.as_str(), "-"),
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+                match &fun.body[3] {
+                    Stmt::Assign {
+                        value: Expr::Binary(op, _, _),
+                        ..
+                    } => assert_eq!(op.as_str(), "*"),
+                    other => panic!("unexpected stmt: {other:?}"),
+                }
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compound_assign_shift_desugars() {
+        let f = parse_source("fn main() { let mut x = 3; x <<= 2; x >>= 1; }").unwrap();
+        match &f.items[0] {
+            Item::Fn(fun) => match &fun.body[1] {
+                Stmt::Assign {
+                    value: Expr::Binary(op, _, _),
+                    ..
+                } => assert_eq!(op.as_str(), "<<"),
+                other => panic!("unexpected stmt: {other:?}"),
+            },
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compound_assign_impure_index_rejected() {
+        let e = parse_source(
+            "fn idx() -> i32 { return 0; } fn main() { let mut v: Vec<i32> = Vec::new(); v[idx()] += 1; }",
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("compound assignment target contains a call"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn compound_assign_temp_field_rejected() {
+        let e = parse_source(
+            "struct Pair { a: i32, b: i32 } fn make_pair() -> Pair { return Pair { a: 7, b: 2 }; } fn main() { make_pair().a += 1; }",
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("compound assignment target contains a call"),
+            "{e}"
+        );
     }
 }

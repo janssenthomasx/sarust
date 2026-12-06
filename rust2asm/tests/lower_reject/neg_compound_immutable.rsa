@@ -1,0 +1,8 @@
+// expect: cannot assign to immutable local
+// Compound assign to an immutable let (P07 via +=).
+fn main() -> i32 {
+    let x = 1;
+    x += 1;
+    println!("x={}", x);
+    return 0;
+}

@@ -1,0 +1,10 @@
+// Compound shift assignment: <<= >>= on i32 and u64 (binary <<, >> already in subset).
+fn main() -> i32 {
+    let mut x = 3;
+    x <<= 2;
+    x >>= 2;
+    let mut y: u64 = 48;
+    y >>= 3;
+    println!("x={} y={}", x, y);
+    return 0;
+}

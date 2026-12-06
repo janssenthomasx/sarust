@@ -1,0 +1,9 @@
+// expect: compound assignment target contains a call
+// Compound assign on a temporary field cannot desugar (temporary target).
+struct Pair { a: i32, b: i32 }
+fn make_pair() -> Pair { return Pair { a: 7, b: 2 }; }
+fn main() -> i32 {
+    make_pair().a += 1;
+    println!("done");
+    return 0;
+}

@@ -1,0 +1,9 @@
+// Shared borrow used, then released, then compound assign to its target.
+fn main() -> i32 {
+    let mut x = 1;
+    let r = &x;
+    println!("r={}", *r);
+    x += 1;
+    println!("x={}", x);
+    return 0;
+}

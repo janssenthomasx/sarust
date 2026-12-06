@@ -1,0 +1,8 @@
+// Compound assignment on i64: += *=.
+fn main() -> i32 {
+    let mut x: i64 = 100;
+    x += 23;
+    x *= 2;
+    println!("x={}", x);
+    return 0;
+}

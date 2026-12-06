@@ -41,7 +41,7 @@ impl Token {
 }
 
 const MULTI_PUNCT: &[&str] = &[
-    "...", "..=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>",
+    "...", "..=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<=", ">>=", "<<", ">>",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "..",
 ];
 
@@ -295,5 +295,18 @@ mod tests {
         assert!(toks
             .iter()
             .any(|t| matches!(&t.tok, Tok::FloatLit(s) if s == "1.5")));
+    }
+
+    #[test]
+    fn lexes_shift_assign_ops() {
+        let toks = lex("x <<= 2; y >>= 3; z += 1;").unwrap();
+        let puncts: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match &t.tok {
+                Tok::Punct(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(puncts, vec!["<<=", ";", ">>=", ";", "+=", ";"]);
     }
 }
