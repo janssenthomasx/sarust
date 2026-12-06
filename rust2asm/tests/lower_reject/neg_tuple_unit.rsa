@@ -1,0 +1,6 @@
+// expect: no named fields
+struct S;
+fn main() -> i32 {
+    println!("hi");
+    return 0;
+}

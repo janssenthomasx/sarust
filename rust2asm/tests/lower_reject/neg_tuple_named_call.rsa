@@ -1,0 +1,7 @@
+// expect: named-field struct
+struct Point { x: i32, y: i32 }
+fn main() -> i32 {
+    let p = Point(1, 2);
+    println!("a={}", p.x);
+    return 0;
+}

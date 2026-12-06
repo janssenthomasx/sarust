@@ -414,6 +414,7 @@ impl Parser {
                     self.next();
                     let (name, _, _) = self.expect_ident()?;
                     let mut fields = Vec::new();
+                    let mut tuple = false;
                     if self.at_punct("{") {
                         // Named fields in the M2 first slice; an empty
                         // `{}` keeps fields empty (lowering rejects it).
@@ -438,9 +439,28 @@ impl Parser {
                             break;
                         }
                     } else if self.at_punct("(") {
-                        // Tuple struct: skipped, fields stay empty;
-                        // lowering rejects it loudly.
-                        self.skip_balanced("(", ")")?;
+                        // Tuple struct (desugar batch, muse 35798):
+                        // parse the parenthesized type list into
+                        // synthetic named fields `__tuple_0`, ...;
+                        // lowering emits a normal named-field struct.
+                        // A `pub` on a tuple field is not in this
+                        // batch (parse_type rejects it loudly).
+                        tuple = true;
+                        self.next();
+                        let mut i = 0usize;
+                        loop {
+                            if self.eat_punct(")") {
+                                break;
+                            }
+                            let fty = self.parse_type()?;
+                            fields.push((crate::ast::tuple_field_name(i), fty));
+                            i += 1;
+                            if self.eat_punct(",") {
+                                continue;
+                            }
+                            self.expect_punct(")")?;
+                            break;
+                        }
                         self.expect_punct(";")?;
                     } else {
                         self.expect_punct(";")?;
@@ -448,6 +468,7 @@ impl Parser {
                     Ok(Some(Item::Struct {
                         name,
                         fields,
+                        tuple,
                         vis,
                         attrs,
                     }))
@@ -1127,6 +1148,24 @@ impl Parser {
             }
             if self.at_punct(".") {
                 self.next();
+                // Desugar batch (muse 35798): tuple field access
+                // `s.0` desugars to the synthetic field `s.__tuple_0`
+                // (the lexer already splits `o.0.0` into `0` `.` `0`,
+                // so chains work).
+                if let Tok::IntLit(n) = self.peek().tok.clone() {
+                    let tok = self.next();
+                    let idx: usize = n.parse().map_err(|_| {
+                        self.err(
+                            &tok,
+                            format!("tuple index '{n}' must be a plain non-negative integer"),
+                        )
+                    })?;
+                    e = Expr::Field {
+                        recv: Box::new(e),
+                        name: crate::ast::tuple_field_name(idx),
+                    };
+                    continue;
+                }
                 let (name, _, _) = self.expect_ident()?;
                 if name == "await" {
                     return Err(self.err(

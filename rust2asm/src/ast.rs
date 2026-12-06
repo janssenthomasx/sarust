@@ -37,6 +37,13 @@ pub struct File {
     pub items: Vec<Item>,
 }
 
+/// Desugar batch (muse 35798): synthetic field name for the i-th
+/// tuple-struct field. Compiler-reserved prefix (same family as
+/// `__m4_cell_N`); user code must not spell it.
+pub fn tuple_field_name(i: usize) -> String {
+    format!("__tuple_{i}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Fn(FnItem),
@@ -59,9 +66,14 @@ pub enum Item {
     },
     Struct {
         name: String,
-        /// (field name, type string). Empty for tuple/unit structs, whose
-        /// bodies the parser still skips; lowering rejects those loudly.
+        /// (field name, type string). Empty for unit structs (lowering
+        /// rejects those loudly). For a tuple struct (`tuple` true) the
+        /// parser fills the synthetic `__tuple_N` names.
         fields: Vec<(String, String)>,
+        /// Desugar batch (muse 35798): true when the parser read a
+        /// parenthesized type list; `fields` are then the synthetic
+        /// `__tuple_0`, `__tuple_1`, ... names.
+        tuple: bool,
         vis: Vis,
         /// Collected `#[...]` attributes (muse 35453); erased before lowering.
         attrs: Vec<Attr>,

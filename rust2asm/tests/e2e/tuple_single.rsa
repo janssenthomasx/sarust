@@ -1,0 +1,6 @@
+struct One(i64);
+fn main() -> i32 {
+    let o = One(42);
+    println!("v={}", o.0);
+    return 0;
+}

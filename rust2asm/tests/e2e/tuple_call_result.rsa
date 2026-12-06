@@ -1,0 +1,9 @@
+struct Pair(i32, i32);
+fn mk() -> Pair {
+    return Pair(9, 10);
+}
+fn main() -> i32 {
+    let p = mk();
+    println!("a={} b={}", p.0, p.1);
+    return 0;
+}

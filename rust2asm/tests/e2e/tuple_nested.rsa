@@ -1,0 +1,7 @@
+struct Inner(i32);
+struct Outer(Inner, i32);
+fn main() -> i32 {
+    let o = Outer(Inner(7), 8);
+    println!("a={} b={}", o.0.0, o.1);
+    return 0;
+}

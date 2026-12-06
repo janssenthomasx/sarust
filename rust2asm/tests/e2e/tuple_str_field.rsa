@@ -1,0 +1,6 @@
+struct Msg(i32, String);
+fn main() -> i32 {
+    let m = Msg(1, format!("hi"));
+    println!("n={} s={}", m.0, m.1);
+    return 0;
+}

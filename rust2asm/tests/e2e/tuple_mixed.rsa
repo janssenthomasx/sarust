@@ -1,0 +1,9 @@
+struct Mixed(i32, i64);
+fn get0(p: Mixed) -> i32 {
+    return p.0;
+}
+fn main() -> i32 {
+    let m = Mixed(3, 4);
+    println!("a={} b={}", get0(m), m.1);
+    return 0;
+}

@@ -278,6 +278,9 @@ struct ItemInfo {
     /// muse 35183: struct-literal String->Str view coercion needs
     /// the field types at lowering time).
     field_tys: Vec<String>,
+    /// Desugar batch (muse 35798): true for a tuple struct; its
+    /// `fields` are then the synthetic `__tuple_N` names.
+    tuple: bool,
     /// Enum variants: (variant name, payload types) (enums only;
     /// S06 fix: variant-payload coercion needs the payload types).
     variants: Vec<(String, Vec<String>)>,
@@ -428,12 +431,14 @@ impl Cx {
                             f.params.iter().map(|p| p.ty.clone()).collect(),
                             Vec::new(),
                             Vec::new(),
+                            false,
                             Vec::new(),
                         )?;
                     }
                     Item::Struct {
                         name,
                         fields,
+                        tuple,
                         vis,
                         ..
                     } => {
@@ -446,6 +451,7 @@ impl Cx {
                             Vec::new(),
                             fields.iter().map(|(f, _)| f.clone()).collect(),
                             fields.iter().map(|(_, t)| t.clone()).collect(),
+                            *tuple,
                             Vec::new(),
                         )?;
                     }
@@ -464,6 +470,7 @@ impl Cx {
                             Vec::new(),
                             Vec::new(),
                             Vec::new(),
+                            false,
                             variants
                                 .iter()
                                 .map(|v| (v.name.clone(), v.payload.clone()))
@@ -541,6 +548,7 @@ impl Cx {
         params: Vec<String>,
         fields: Vec<String>,
         field_tys: Vec<String>,
+        tuple: bool,
         variants: Vec<(String, Vec<String>)>,
     ) -> RsaResult<()> {
         if matches!(name, "Some" | "None" | "Ok" | "Err") {
@@ -565,6 +573,7 @@ impl Cx {
                 params,
                 fields,
                 field_tys,
+                tuple,
                 variants,
             },
         );
@@ -1023,6 +1032,24 @@ impl Cx {
                     .zip(info.field_tys.iter().cloned())
                     .collect()
             })
+    }
+
+    /// Kind of an item by mangled name, if it is a registered item.
+    fn item_kind(&self, mangled: &str) -> Option<Kind> {
+        self.items
+            .values()
+            .find(|info| info.mangled == mangled)
+            .map(|info| info.kind)
+    }
+
+    /// Desugar batch (muse 35798): true when `mangled` names a
+    /// tuple struct (its fields are the synthetic `__tuple_N` names).
+    fn is_tuple_struct(&self, mangled: &str) -> bool {
+        self.items
+            .values()
+            .find(|info| info.mangled == mangled && info.kind == Kind::Struct)
+            .map(|info| info.tuple)
+            .unwrap_or(false)
     }
 }
 
@@ -2226,9 +2253,35 @@ fn lower_expr_ret(
                         v,
                         lower_args(args, Some(&payloads), StrSite::Copy, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ))
+                } else if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    // Desugar batch (muse 35798): a tuple struct
+                    // returned from the fn takes the owned copy for
+                    // its string slots (a view of a frame-local temp
+                    // would dangle, S05/S06).
+                    if cx.is_tuple_struct(&mangled) {
+                        lower_tuple_struct_call(
+                            p, &mangled, args, StrSite::Copy, in_main, fname, ret_ty, cur,
+                            locals, local_strs, cx,
+                        )
+                    } else {
+                        lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+                    }
                 } else {
                     lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
                 }
+            }
+            Expr::Path(p) => {
+                // Desugar batch (muse 35798): same Copy-site routing
+                // as the `::` branch above.
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if cx.is_tuple_struct(&mangled) {
+                        return lower_tuple_struct_call(
+                            p, &mangled, args, StrSite::Copy, in_main, fname, ret_ty, cur,
+                            locals, local_strs, cx,
+                        );
+                    }
+                }
+                lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
             }
             _ => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
         },
@@ -2630,7 +2683,31 @@ fn hoist_expr(
                             }
                         }
                     } else if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
-                        if let Some(params) = cx.fn_params(&mangled) {
+                        if cx.is_tuple_struct(&mangled) {
+                            // Desugar batch (muse 35798): a tuple-struct
+                            // call hoists non-trivial proven-string
+                            // values at string-typed field positions,
+                            // the same way a struct literal does (S06).
+                            if let Some(field_tys) = cx.struct_field_tys(&mangled) {
+                                for (i, a) in args.iter_mut().enumerate() {
+                                    let wants_str = field_tys
+                                        .get(i)
+                                        .map(|(_, t)| ty_is_str(t))
+                                        .unwrap_or(false);
+                                    if wants_str && needs_str_temp(a, kinds, cur, cx) {
+                                        let name = fresh_view_temp(taken, next);
+                                        let orig =
+                                            std::mem::replace(a, Expr::Path(name.clone()));
+                                        sink.push(Stmt::Let {
+                                            name,
+                                            mutable: false,
+                                            ty: None,
+                                            init: Some(orig),
+                                        });
+                                    }
+                                }
+                            }
+                        } else if let Some(params) = cx.fn_params(&mangled) {
                             for (i, a) in args.iter_mut().enumerate() {
                                 let wants_str =
                                     params.get(i).map(|t| ty_is_str(t)).unwrap_or(false);
@@ -5284,6 +5361,21 @@ fn lower_expr(
                         lower_args(args, Some(&payloads), StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
                     ));
                 }
+                // Desugar batch (muse 35798): same tuple-struct
+                // construction through a module path.
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if cx.item_kind(&mangled) == Some(Kind::Struct) {
+                        if cx.is_tuple_struct(&mangled) {
+                            return lower_tuple_struct_call(
+                                p, &mangled, args, StrSite::View, in_main, fname, ret_ty, cur,
+                                locals, local_strs, cx,
+                            );
+                        }
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': '{p}' is a named-field struct; use the struct literal form `{p} {{ ... }}` (only tuple structs use the call form)"
+                        )));
+                    }
+                }
                 match cx.resolve_name(cur, p) {
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
@@ -5327,6 +5419,22 @@ fn lower_expr(
                 // Call position: a local can never be called (no fn
                 // pointers / closures in the subset), so a bare call
                 // name must resolve to a fn item — or be loud.
+                // Desugar batch (muse 35798): a struct name in call
+                // position constructs it when it is a tuple struct;
+                // a named-field struct is loud (use the literal form).
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if cx.item_kind(&mangled) == Some(Kind::Struct) {
+                        if cx.is_tuple_struct(&mangled) {
+                            return lower_tuple_struct_call(
+                                p, &mangled, args, StrSite::View, in_main, fname, ret_ty, cur,
+                                locals, local_strs, cx,
+                            );
+                        }
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': '{p}' is a named-field struct; use the struct literal form `{p} {{ ... }}` (only tuple structs use the call form)"
+                        )));
+                    }
+                }
                 match cx.resolve_name(cur, p) {
                     Ok(Resolved::Local(mangled)) => Ok(format!(
                         "{}({})",
@@ -5686,6 +5794,48 @@ fn lower_try(
 /// Lower a struct literal, checking field names against the declaration
 /// (unknown / repeated / missing fields are all loud errors).
 #[allow(clippy::too_many_arguments)]
+/// Desugar batch (muse 35798): lower a tuple-struct construction
+/// `S(a, b, ...)` as a struct literal with the synthetic `__tuple_N`
+/// field names. `site` is View for a value position and Copy for a
+/// return position (a returned struct's string fields must own their
+/// bytes, S05/S06). Arity is checked loudly; a call on a named-field
+/// struct is rejected by the caller.
+#[allow(clippy::too_many_arguments)]
+fn lower_tuple_struct_call(
+    name: &str,
+    mangled: &str,
+    args: &[Expr],
+    site: StrSite,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let declared = cx.struct_field_tys(mangled).ok_or_else(|| {
+        RsaError::lower(format!(
+            "in fn '{fname}': tuple struct '{name}' has no struct declaration in scope"
+        ))
+    })?;
+    if args.len() != declared.len() {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': tuple struct '{name}' takes exactly {} arguments, got {}",
+            declared.len(),
+            args.len()
+        )));
+    }
+    let fields: Vec<(String, Expr)> = declared
+        .iter()
+        .zip(args.iter())
+        .map(|((fname2, _), a)| (fname2.clone(), a.clone()))
+        .collect();
+    lower_struct_lit(
+        name, &fields, site, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+    )
+}
+
 fn lower_struct_lit(
     name: &str,
     fields: &[(String, Expr)],
@@ -6006,10 +6156,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_tuple_struct() {
-        let f = parse_source("struct P(i32); fn main() {}").unwrap();
+    fn tuple_struct_desugars_to_named_fields() {
+        // Desugar batch (muse 35798): `struct P(i32)` is a tuple
+        // struct; construction `P(1)` and access `p.0` desugar to
+        // the synthetic `__tuple_0` field.
+        let f = parse_source(
+            "struct P(i32); fn main() { let p = P(1); println!(\"{}\", p.0); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("__tuple_0: i32"), "{sla}");
+        assert!(sla.contains("P { __tuple_0: 1 }"), "{sla}");
+        assert!(sla.contains("p.__tuple_0"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_tuple_struct_arity() {
+        let f = parse_source("struct P(i32, i32); fn main() { let p = P(1); }").unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("no named fields"), "{e}");
+        assert!(e.to_string().contains("takes exactly 2 arguments"), "{e}");
     }
 
     #[test]

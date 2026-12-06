@@ -184,7 +184,14 @@ pub fn lex(src: &str) -> RsaResult<Vec<Token>> {
                     i += 1;
                 }
                 let mut is_float = false;
-                if i < chars.len()
+                // Desugar batch (muse 35798): a number directly after
+                // a `.` punct is a tuple field index (`s.0`, `o.0.0`),
+                // never a float literal -- the `.` already belongs to
+                // the field access, so `0.0` must lex as `0` `.` `0`.
+                let after_dot =
+                    matches!(toks.last(), Some(t) if matches!(&t.tok, Tok::Punct(s) if s == "."));
+                if !after_dot
+                    && i < chars.len()
                     && chars[i] == '.'
                     && i + 1 < chars.len()
                     && chars[i + 1].is_ascii_digit()
@@ -292,6 +299,25 @@ mod tests {
     fn lexes_lifetime_and_float_distinctly() {
         let toks = lex("fn f<'a>(x: i32) { let y = 1.5; }").unwrap();
         assert!(toks.iter().any(|t| matches!(&t.tok, Tok::Lifetime(s) if s == "a")));
+        assert!(toks
+            .iter()
+            .any(|t| matches!(&t.tok, Tok::FloatLit(s) if s == "1.5")));
+    }
+
+    #[test]
+    fn lexes_tuple_index_after_dot_as_int() {
+        // Desugar batch (muse 35798): `o.0.0` lexes as `o` `.` `0`
+        // `.` `0` (tuple field chain), while a standalone `1.5` is
+        // still one float literal.
+        let toks = lex("let a = o.0.0; let b = 1.5;").unwrap();
+        let ints: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match &t.tok {
+                Tok::IntLit(s) if s == "0" => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ints.len(), 2, "{toks:?}");
         assert!(toks
             .iter()
             .any(|t| matches!(&t.tok, Tok::FloatLit(s) if s == "1.5")));
