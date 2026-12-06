@@ -3253,6 +3253,14 @@ struct BorrowPass<'a> {
     /// rule as `seen_shared`; the check exempts calls made
     /// through a borrow itself (`m.push(..)` stays legal).
     seen_mut: Vec<(String, Place)>,
+    /// D6 (G5 gate, muse 37225): places of `&` / `&mut` references
+    /// that may escape the function as a borrow (see
+    /// `DsegTable::escaping_ref_places`). A push on a place
+    /// overlapped by one of these must NOT be relaxed — the callee
+    /// may return an alias the pass never tracks (call-result
+    /// borrows are not in `live` / `seen_*`; P-M2 lowers today, D8
+    /// input). Computed once per function in `desugar_borrows`.
+    escape_ref_places: Vec<Place>,
     /// D4 per-function liveness table (`dseg::analyze` once per fn
     /// in `desugar_borrows`); `None` when the pass runs without it.
     /// `last_use_of` / `is_live_at` consult it instead of
@@ -4693,12 +4701,15 @@ impl<'a> BorrowPass<'a> {
     /// DEF-RSA-PUSH-WHILE-SHARED-LIVE (muse 36344): a `&mut`
     /// method call (push / pop / remove) on a container while a
     /// shared borrow of it is in scope is loudly rejected. The
-    /// check is deliberately conservative: it consults every
-    /// shared borrow created earlier in this statement list
-    /// (`seen_shared`), NOT last use, so a borrow whose last use
-    /// precedes the call is still rejected (known over-rejection,
-    /// registered in the segment REPORT; the D segment's last-use
-    /// analysis will relax this to the precise scope). The
+    /// check consults every shared borrow created earlier in
+    /// this statement list (`seen_shared`) — but D6 relaxes it to
+    /// precise NLL scope (muse 37225): a borrow whose last use
+    /// precedes the call is let through when the dseg liveness
+    /// proves it dead at the call on every path (`push_relaxed`)
+    /// and the G5 gate holds (no possibly-escaping `&` of the
+    /// place). The two registered over-rejections
+    /// (`push_after_dead_shared_borrow`, `push_after_dead_mut_borrow`)
+    /// are closed by this relaxation. The
     /// through-a-borrow shape (`r.push(..)` where `r: &Vec`) is
     /// already rejected by the P08 check in check_temps; this one
     /// covers the call on the borrowed container itself
@@ -4714,6 +4725,8 @@ impl<'a> BorrowPass<'a> {
     fn check_mutating_method(
         &self,
         stmt: &Stmt,
+        i: usize,
+        stmts: &[Stmt],
         live: &HashMap<String, BorrowBind>,
     ) -> RsaResult<()> {
         let Stmt::Expr(Expr::MethodCall { recv, name, .. }) = stmt else {
@@ -4727,6 +4740,11 @@ impl<'a> BorrowPass<'a> {
         };
         for (bname, target) in &self.seen_shared {
             if !target.overlaps(&place) {
+                continue;
+            }
+            // D6: precise NLL — a borrow dead at the push is let
+            // through (same calibre for `seen_mut` below).
+            if self.push_relaxed(i, stmts, bname, target) {
                 continue;
             }
             return Err(self.lower_err(format!(
@@ -4748,6 +4766,10 @@ impl<'a> BorrowPass<'a> {
                 if !target.overlaps(&place) {
                     continue;
                 }
+                // D6: same calibre as `seen_shared` above.
+                if self.push_relaxed(i, stmts, bname, target) {
+                    continue;
+                }
                 return Err(self.lower_err(format!(
                     "in fn '{}': cannot call mutating method `{name}` on `{}` while mutable borrow `{bname}` is still in scope (DEF-RSA-PUSH-WHILE-MUT-LIVE: a mutable borrow of the container is live across a push / pop / remove)",
                     self.fname,
@@ -4756,6 +4778,42 @@ impl<'a> BorrowPass<'a> {
             }
         }
         Ok(())
+    }
+
+    /// D6: may the mutating call at statement `i` of `stmts` be let
+    /// through for borrow `bname` (target place `target`)? True iff
+    /// the borrow is dead at the call on every path — the dseg
+    /// point-liveness query says no generation is live just before
+    /// the statement, AND the list-level last use (which counts tail
+    /// uses at their head statement) is before `i` or absent — and
+    /// the G5 gate holds (no possibly-escaping `&` of the place).
+    /// Without the dseg table (unmapped list, D1 v1 gap) there is no
+    /// relaxation: cross-list deadness cannot be proven there.
+    /// Uses after a rebind of the same name belong to the next
+    /// generation, so the list query is capped at the first rebind
+    /// after `i` (uses of the old generation after the rebind are
+    /// impossible — the rebind kills it).
+    fn push_relaxed(&self, i: usize, stmts: &[Stmt], bname: &str, target: &Place) -> bool {
+        let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) else {
+            return false;
+        };
+        if dseg.is_live_at_point(list, i, bname) {
+            return false;
+        }
+        let to = rebind_indices(stmts, bname)
+            .iter()
+            .find(|&&j| j > i)
+            .copied()
+            .unwrap_or(stmts.len());
+        if let Some(j) = dseg.last_use_in_list(list, bname, 0, to) {
+            if j >= i {
+                return false;
+            }
+        }
+        if self.escape_ref_places.iter().any(|p| p.overlaps(target)) {
+            return false;
+        }
+        true
     }
 
     /// Loop / branch conflict checks: a borrow live across a nested
@@ -5107,7 +5165,7 @@ impl<'a> BorrowPass<'a> {
             }
         }
         self.check_temps(stmt, i, stmts, live)?;
-        self.check_mutating_method(stmt, live)?;
+        self.check_mutating_method(stmt, i, stmts, live)?;
         self.check_nested(stmt, i, stmts, live)?;
         if let Stmt::Return(Some(e)) = stmt {
             self.check_return(e, live)?;
@@ -5794,6 +5852,24 @@ fn desugar_borrows(
         param_borrows.iter().map(|(n, m)| (n.clone(), *m)).collect();
     dseg_params.sort();
     let dseg_table = crate::dseg::DsegTable::analyze(&f.body, &dseg_params);
+    // D6 (G5 gate, muse 37225): places of possibly-escaping `&`s in
+    // this function, converted to the pass's `Place` (same overlap
+    // rule as `seen_*`). Computed once, before the pass mutates the body.
+    let escape_ref_places: Vec<Place> = dseg_table
+        .escaping_ref_places(&f.body)
+        .iter()
+        .map(|p| Place {
+            root: p.root.clone(),
+            segs: p
+                .segs
+                .iter()
+                .map(|s| match s {
+                    crate::dseg::UseSeg::Field(f) => PlaceSeg::Field(f.clone()),
+                    crate::dseg::UseSeg::Index => PlaceSeg::Index,
+                })
+                .collect(),
+        })
+        .collect();
     let mut pass = BorrowPass {
         fname: mangled,
         cur,
@@ -5807,6 +5883,7 @@ fn desugar_borrows(
         borrow_names: HashSet::new(),
         seen_shared: Vec::new(),
         seen_mut: Vec::new(),
+        escape_ref_places,
         dseg: Some(dseg_table),
         cur_list: None,
         // D5: loop-entry stack, per-arm approval, current approval
@@ -7320,17 +7397,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_push_after_dead_shared_borrow() {
-        // Known over-rejection (conservative form, muse 36344):
-        // the borrow\'s last use precedes the push, so this is
-        // NLL-legal Rust; the D segment\'s last-use analysis
-        // will relax it. Registered, not silently worked around.
+    fn push_after_dead_shared_borrow_lowers() {
+        // D6 (muse 37225): the borrow's last use precedes the push,
+        // so this is NLL-legal Rust; the precise-NLL relaxation lets
+        // it through. Was `rejects_push_after_dead_shared_borrow`
+        // (known over-rejection, conservative form, muse 36344).
         let f = parse_source(
             "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; println!(\"{}\", r[0]); v.push(30); }",
         )
         .unwrap();
-        let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"), "{e}");
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("push(30)"), "{sla}");
     }
 
     #[test]
@@ -7370,17 +7447,86 @@ mod tests {
     }
 
     #[test]
-    fn rejects_push_after_dead_mut_borrow() {
-        // Known over-rejection (conservative form, muse 36408):
-        // the borrow's last use precedes the push, so this is
-        // NLL-legal Rust; the D segment's last-use analysis
-        // will relax it. Registered, not silently worked around.
+    fn push_after_dead_mut_borrow_lowers() {
+        // D6 (muse 37225): same relaxation as the shared case, same
+        // calibre for `seen_mut`. Was `rejects_push_after_dead_mut_borrow`
+        // (known over-rejection, conservative form, muse 36408).
         let f = parse_source(
             "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m = &mut v; println!(\"{}\", m[0]); v.push(30); }",
         )
         .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("push(30)"), "{sla}");
+    }
+
+    #[test]
+    fn pop_after_dead_shared_borrow_lowers() {
+        // D6: the relaxation covers every MUTATING_METHODS name, not
+        // just `push`.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; println!(\"{}\", r[0]); v.pop(); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("pop()"), "{sla}");
+    }
+
+    #[test]
+    fn push_after_if_arm_use_lowers() {
+        // D6 (probe P-F): the borrow is used in the `if` arm, then
+        // the push runs at the join — dead at the push, let through.
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; if true { println!(\"{}\", r[0]); } v.push(30); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("push(30)"), "{sla}");
+    }
+
+    #[test]
+    fn push_after_body_created_borrow_use_lowers() {
+        // D6: borrow created inside the loop body, used, then pushed
+        // in the same body — the D5 in-body release fires after the
+        // use and the push is let through (next iteration re-borrows).
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let mut i = 0; while i < 3 { let r = &v; println!(\"{}\", r[0]); v.push(30); i = i + 1; } }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("push(30)"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_push_before_match_tail_use() {
+        // D6: a match-arm TAIL use after the push is a use after the
+        // push — the list-level query counts it at its head statement
+        // and the relaxation stays off (the block-level query alone
+        // would miss it: tail uses are edge-uses).
+        let f = parse_source(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(30); let y = match Some(1) { Some(n) => *r, None => 0, }; }",
+        )
+        .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-MUT-LIVE"), "{e}");
+        assert!(
+            e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_push_after_escaping_call_result() {
+        // D6 (G5 gate, probe P-M): `m2 = f(&mut v[0])` may return an
+        // alias the pass never tracks; the gate keeps the push rejected
+        // even though `r` itself is dead at the push.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; let m2 = f(&mut v[0]); v.push(30); println!(\"{}\", *m2); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -1,0 +1,12 @@
+// expect: DEF-RSA-PUSH-WHILE-SHARED-LIVE
+// D6 (muse 37225): reborrow alias s = &*r is itself a live shared borrow of v at the push — stays rejected.
+// The per-borrow check rejects on s even though r alone is dead at the push (probe P-D).
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let r = &v;
+    let s = &*r;
+    v.push(30);
+    println!("{}", s[0]);
+    return 0;
+}

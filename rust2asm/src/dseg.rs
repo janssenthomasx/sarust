@@ -2613,6 +2613,46 @@ impl DsegTable {
         self.dead_after(list, idx, name, &gens)
     }
 
+    /// D6: is any generation of borrow `name` live at the point just
+    /// before statement `(list, idx)`? True iff some generation has
+    /// a use in the same block at or after the statement's position,
+    /// or is live-out of that block (used in a successor block, or
+    /// again via a back edge). Tail uses are NOT covered here (they
+    /// are edge-uses, never block uses) — the caller must also
+    /// consult `last_use_in_list`, which counts them at their head
+    /// statement. The two queries are a conjunction; each covers the
+    /// other's hole. Conservative on every unknown: an unmapped
+    /// statement, or a name with no generations in the table, counts
+    /// as live. The D5 `def_before_uses_in_block` shortcut applies
+    /// (a generation created in this block whose uses all precede the
+    /// point is dead here despite live-out via the back edge — D5 bug
+    /// 1, the l_d fix): "dead before statement `stmt`" is "dead after
+    /// statement `stmt - 1`".
+    pub fn is_live_at_point(&self, list: ListId, idx: usize, name: &str) -> bool {
+        let Some(&(block, stmt)) = self.cfg.stmt_loc.get(&(list, idx)) else {
+            return true;
+        };
+        let gens = self.uk.gens_of(name);
+        if gens.is_empty() {
+            return true;
+        }
+        for id in gens {
+            if self.uk.use_points[id.0]
+                .iter()
+                .any(|&(b, s)| b == block && s >= stmt)
+            {
+                return true;
+            }
+            if self.live.is_live_out(block, id) {
+                if stmt > 0 && self.def_before_uses_in_block(id, block, stmt - 1) {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// D5 (m4_mut_rebind fix): generations of `name` with a use
     /// point mapping into this list inside `[from, to)` — the
     /// generations active in the release window. A later generation
@@ -2721,6 +2761,205 @@ impl DsegTable {
             .iter()
             .all(|&(b2, s2)| b2 == block && d < s2 && s2 <= s)
     }
+
+    /// D6 (G5 gate, muse 37225): places of `&` / `&mut` references
+    /// that may escape the function as a borrow. A reference counts
+    /// iff its VALUE may leave its statement bound, returned, or
+    /// passed to a call that may return it — the callee may return an
+    /// alias the pass never tracks (call-result borrows are not in
+    /// `live` / `seen_*`; P-M2 lowers today, D8 input). Direct `Ref`
+    /// creations (`let r = &v;`, `r = &v;`) do NOT count: the borrow
+    /// is tracked by the pass itself. A `Ref` under a `Deref` does
+    /// not count either (consumed immediately, `*&mut v[0]`). The
+    /// gate is deliberately broad — it does not resolve callee return
+    /// types (D8 owns cross-function summaries), so a call returning
+    /// `i32` whose `&mut` argument is bound still blocks relaxation
+    /// (D6-L2) — and function-wide, not ordered (D6-L3). Computed
+    /// once per function in `desugar_borrows` (static scan, no `live`).
+    pub fn escaping_ref_places(&self, stmts: &[Stmt]) -> Vec<UsePlace> {
+        let mut out: Vec<UsePlace> = Vec::new();
+        collect_escaping_refs_stmts(stmts, &self.uk, &mut out);
+        out
+    }
+}
+
+// ---------- D6: G5 gate walk (muse 37225) ----------
+//
+// Collect the places of `&` / `&mut` references whose value may escape
+// the function as a borrow (see `DsegTable::escaping_ref_places`).
+// `escapes` = the value of the expression may be bound, returned, or
+// passed to a call that may return it. Direct `Ref` creations in
+// `let` / rebind position are tracked creations and never count.
+
+fn collect_escaping_refs_stmts(stmts: &[Stmt], uk: &UseKill, out: &mut Vec<UsePlace>) {
+    for s in stmts {
+        collect_escaping_refs_stmt(s, uk, out);
+    }
+}
+
+fn collect_escaping_refs_stmt(s: &Stmt, uk: &UseKill, out: &mut Vec<UsePlace>) {
+    match s {
+        Stmt::Let {
+            init: Some(init), ..
+        } => {
+            if let Expr::Ref { inner, .. } = init {
+                // Tracked creation (`let r = &v;`): the borrow itself
+                // is in `live` / `seen_*`; the inner is a place.
+                collect_escaping_refs_expr(inner, false, uk, out);
+            } else {
+                collect_escaping_refs_expr(init, true, uk, out);
+            }
+        }
+        Stmt::Let { init: None, .. } => {}
+        Stmt::Assign { target, value } => {
+            match target {
+                AssignTarget::Field { recv, .. } => {
+                    collect_escaping_refs_expr(recv, false, uk, out)
+                }
+                AssignTarget::Index { recv, idx } => {
+                    collect_escaping_refs_expr(recv, false, uk, out);
+                    collect_escaping_refs_expr(idx, false, uk, out);
+                }
+                AssignTarget::Deref(inner) => collect_escaping_refs_expr(inner, false, uk, out),
+                AssignTarget::Path(_) => {}
+            }
+            if let Expr::Ref { inner, .. } = value {
+                // Tracked rebind (`r = &v;`).
+                collect_escaping_refs_expr(inner, false, uk, out);
+            } else {
+                collect_escaping_refs_expr(value, true, uk, out);
+            }
+        }
+        Stmt::Return(Some(e)) => collect_escaping_refs_expr(e, true, uk, out),
+        Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+        // Bare statement: the value is discarded, so nothing escapes.
+        Stmt::Expr(e) => collect_escaping_refs_expr(e, false, uk, out),
+    }
+}
+
+fn collect_escaping_refs_expr(e: &Expr, escapes: bool, uk: &UseKill, out: &mut Vec<UsePlace>) {
+    match e {
+        Expr::Ref { inner, .. } => {
+            if escapes {
+                for p in resolve_ref_places(inner, uk) {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        // The reference is consumed immediately by the deref.
+        Expr::Deref(inner) => collect_escaping_refs_expr(inner, false, uk, out),
+        Expr::Call { func, args } => {
+            collect_escaping_refs_expr(func, false, uk, out);
+            for a in args {
+                collect_escaping_refs_expr(a, escapes, uk, out);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            collect_escaping_refs_expr(recv, escapes, uk, out);
+            for a in args {
+                collect_escaping_refs_expr(a, escapes, uk, out);
+            }
+        }
+        // Field / index access consumes the receiver; the accessed
+        // value escaping does not carry the reference itself.
+        Expr::Field { recv, .. } => collect_escaping_refs_expr(recv, false, uk, out),
+        Expr::Index { recv, idx } => {
+            collect_escaping_refs_expr(recv, false, uk, out);
+            collect_escaping_refs_expr(idx, false, uk, out);
+        }
+        // Operands are consumed by the operator; the value flows
+        // through Try / Cast unchanged.
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            collect_escaping_refs_expr(l, false, uk, out);
+            collect_escaping_refs_expr(r, false, uk, out);
+        }
+        Expr::Unary(_, x) => collect_escaping_refs_expr(x, false, uk, out),
+        Expr::Try(x) | Expr::Cast(x, _) => collect_escaping_refs_expr(x, escapes, uk, out),
+        Expr::Tuple(xs) | Expr::Array(xs) => {
+            for x in xs {
+                collect_escaping_refs_expr(x, escapes, uk, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_escaping_refs_expr(v, escapes, uk, out);
+            }
+        }
+        Expr::Block(stmts) => collect_escaping_refs_stmts(stmts, uk, out),
+        Expr::If { cond, then, els } => {
+            collect_escaping_refs_expr(cond, false, uk, out);
+            collect_escaping_refs_stmts(then, uk, out);
+            if let Some(els) = els {
+                collect_escaping_refs_expr(els, escapes, uk, out);
+            }
+        }
+        Expr::Loop(body) => collect_escaping_refs_stmts(body, uk, out),
+        Expr::While { cond, body } => {
+            collect_escaping_refs_expr(cond, false, uk, out);
+            collect_escaping_refs_stmts(body, uk, out);
+        }
+        Expr::For { iter, body, .. } => {
+            collect_escaping_refs_expr(iter, false, uk, out);
+            collect_escaping_refs_stmts(body, uk, out);
+        }
+        Expr::Match { scrutinee, arms } => {
+            collect_escaping_refs_expr(scrutinee, false, uk, out);
+            for arm in arms {
+                collect_escaping_refs_stmts(&arm.stmts, uk, out);
+                if let Some(t) = &arm.tail {
+                    collect_escaping_refs_expr(t, escapes, uk, out);
+                }
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                collect_escaping_refs_expr(a, false, uk, out);
+            }
+        }
+        Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => {}
+    }
+}
+
+/// Resolve a `&` inner expression to places: the direct place, plus
+/// — when the root names a borrow — every generation target of that
+/// name, following `reborrow_of` transitively (so `f(&mut *r)` counts
+/// against `r`'s target). Union over generations: over-approximation,
+/// sound. A root that is a borrow param (target `None`) contributes
+/// only the unresolved place itself: a param's target lives in the
+/// caller and cannot be a local push target.
+fn resolve_ref_places(inner: &Expr, uk: &UseKill) -> Vec<UsePlace> {
+    let Some((place, _)) = place_of_expr(inner) else {
+        return Vec::new();
+    };
+    // When the root resolves through a borrow, only the resolved
+    // places are returned (the unresolved root names a borrow, never
+    // a push target). When nothing resolves (e.g. a borrow param,
+    // whose target lives in the caller), keep the raw place: it is
+    // conservative and can only overlap a push on the same root.
+    let mut out: Vec<UsePlace> = Vec::new();
+    let mut visited: std::collections::HashSet<UsePlace> = std::collections::HashSet::new();
+    let mut stack = vec![place.clone()];
+    while let Some(p) = stack.pop() {
+        if !visited.insert(p.clone()) {
+            continue;
+        }
+        for b in uk.borrows.iter().filter(|b| b.name == p.root) {
+            if let Some(t) = &b.target {
+                let mut resolved = t.clone();
+                resolved.segs.extend(p.segs.iter().cloned());
+                if !out.contains(&resolved) {
+                    out.push(resolved.clone());
+                }
+                stack.push(resolved);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(place);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3778,5 +4017,237 @@ mod tests_d5 {
         assert!(table.is_release_point(then_id, 0, "r", 0, 1));
         assert!(table.is_release_point(else_id, 0, "r", 0, 1));
         assert!(table.is_release_point(ListId(0), 2, "r", 1, 4));
+    }
+}
+
+#[cfg(test)]
+mod tests_d6 {
+    use super::*;
+    use crate::ast::{FnItem, Item};
+    use crate::parser::parse_source;
+
+    fn table_of(src: &str, fname: &str) -> (FnItem, DsegTable) {
+        let parsed = parse_source(src).expect("parse test fn");
+        let item = parsed
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f.clone()),
+                _ => None,
+            })
+            .expect("fn");
+        let params = param_borrows_of(&item);
+        let table = DsegTable::analyze(&item.body, &params);
+        (item, table)
+    }
+
+    fn list_id_of(table: &DsegTable, list: &[Stmt]) -> Option<ListId> {
+        table.list_id_of(list.as_ptr())
+    }
+
+    fn while_body<'a>(body: &'a [Stmt], idx: usize) -> &'a [Stmt] {
+        match &body[idx] {
+            Stmt::Expr(Expr::While { body, .. }) => body,
+            _ => panic!("body[{idx}] is not a while"),
+        }
+    }
+
+    fn escaping_displays(table: &DsegTable, body: &[Stmt]) -> Vec<String> {
+        table
+            .escaping_ref_places(body)
+            .iter()
+            .map(|p| p.display())
+            .collect()
+    }
+
+    #[test]
+    fn live_at_point_unused_borrow_l_c2() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &v; v.push(30); return 0; }",
+            "main",
+        );
+        // Body: [let v, let r, push, return]. `r` is never used, so
+        // it is dead at the push (index 2).
+        assert!(!table.is_live_at_point(ListId(0), 2, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 4), None);
+    }
+
+    #[test]
+    fn live_at_point_used_after_push() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(30); println!(\"{}\", r[0]); return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, push, println, return]. The use
+        // at 4 keeps `r` live at the push (index 3).
+        assert!(table.is_live_at_point(ListId(0), 3, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 6), Some(4));
+    }
+
+    #[test]
+    fn live_at_point_loop_body_use_stays_live() {
+        let (item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; let mut i = 0; while i < 3 { v.push(30); println!(\"{}\", r[0]); i = i + 1; } return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, let i, while, return]. Loop body:
+        // [push, println, i=i+1]. The use at body 1 — and the back
+        // edge to it — keeps `r` live at the in-body push (D0 L-c).
+        let body = while_body(&item.body, 4);
+        let body_id = list_id_of(&table, body).expect("loop body mapped");
+        assert!(table.is_live_at_point(body_id, 0, "r"));
+    }
+
+    #[test]
+    fn live_at_point_if_arm_use_then_push() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; if true { println!(\"{}\", r[0]); } v.push(30); return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, if, push, return]. The push sits
+        // in the join block; the arm use maps to the `if` (index 3),
+        // before the push, so `r` is dead at the push (index 4).
+        assert!(!table.is_live_at_point(ListId(0), 4, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 6), Some(3));
+    }
+
+    #[test]
+    fn live_at_point_push_in_loop_unused() {
+        let (item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &v; let mut i = 0; while i < 3 { v.push(30); i = i + 1; } return 0; }",
+            "main",
+        );
+        // Body: [let v, let r, let i, while, return]. Loop body:
+        // [push, i=i+1]. `r` is never used: dead at the in-body push.
+        let body = while_body(&item.body, 3);
+        let body_id = list_id_of(&table, body).expect("loop body mapped");
+        assert!(!table.is_live_at_point(body_id, 0, "r"));
+    }
+
+    #[test]
+    fn live_at_point_body_created_borrow_shortcut() {
+        let (item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let mut i = 0; while i < 3 { let r = &v; println!(\"{}\", r[0]); v.push(30); i = i + 1; } return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let i, while, return]. Loop body:
+        // [let r, println, push, i=i+1]. `r` is created in the body
+        // and its only use (body 1) precedes the push (body 2): the
+        // D5 `def_before_uses_in_block` shortcut says dead despite
+        // live-out via the back edge. At the `let` itself (body 0)
+        // it is live (the use follows).
+        let body = while_body(&item.body, 3);
+        let body_id = list_id_of(&table, body).expect("loop body mapped");
+        assert!(table.is_live_at_point(body_id, 0, "r"));
+        assert!(!table.is_live_at_point(body_id, 2, "r"));
+    }
+
+    #[test]
+    fn live_at_point_same_statement_use() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(*r); return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, push(*r), return]. A use in the
+        // push statement itself counts as live (matches Rust).
+        assert!(table.is_live_at_point(ListId(0), 3, "r"));
+    }
+
+    #[test]
+    fn live_at_point_use_in_later_arm() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(30); if true { println!(\"{}\", r[0]); } return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, push, if, return]. The arm use
+        // (index 4) keeps `r` live-out of the push's block, so the
+        // push (index 3) is live.
+        assert!(table.is_live_at_point(ListId(0), 3, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 6), Some(4));
+    }
+
+    #[test]
+    fn live_at_point_value_match_tail_use() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(30); let y = match Some(1) { Some(n) => *r, None => 0, }; return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, push, let y, return]. The only
+        // use of `r` is a match-arm tail use — but the match is in
+        // VALUE position, so D1 does not split it (v1 gap): the whole
+        // `let` stays in one block and the tail use is recorded as a
+        // plain BLOCK use (verified by dump: block 1 uses=[0]). The
+        // block query sees it via the intra-block clause, and the list
+        // query counts it at its head statement (index 4).
+        assert!(table.is_live_at_point(ListId(0), 3, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 6), Some(4));
+    }
+
+    #[test]
+    fn live_at_point_stmt_match_tail_use() {
+        let (_item, table) = table_of(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; v.push(30); match Some(1) { Some(n) => *r, None => 0, } return 0; }",
+            "main",
+        );
+        // Body: [let v, push, let r, push, match, return]. The use
+        // of `r` is a REAL tail use (statement-position match): an
+        // edge-use on the arm -> join edges. The block query still
+        // sees it: the D3 edge rule puts the generation in the arm
+        // blocks' live_in, hence in the push block's live_out. The
+        // list query counts it at its head statement (index 4).
+        assert!(table.is_live_at_point(ListId(0), 3, "r"));
+        assert_eq!(table.last_use_in_list(ListId(0), "r", 0, 6), Some(4));
+    }
+
+    #[test]
+    fn gate_escaping_call_arg_blocks() {
+        let (item, table) = table_of(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); let m2 = f(&mut v); }",
+            "main",
+        );
+        // `&mut v` passed to a call whose value is bound: the borrow
+        // may escape as the call's result (P-M shape).
+        assert_eq!(escaping_displays(&table, &item.body), vec!["v".to_string()]);
+    }
+
+    #[test]
+    fn gate_let_init_ref_does_not_count() {
+        let (item, table) = table_of(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); let r = &v; }",
+            "main",
+        );
+        // Tracked creation: the pass itself owns this borrow.
+        assert!(escaping_displays(&table, &item.body).is_empty());
+    }
+
+    #[test]
+    fn gate_bare_call_arg_does_not_count() {
+        let (item, table) = table_of(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); f(&mut v); }",
+            "main",
+        );
+        // Bare statement: the call's value is discarded, so the
+        // `&mut` cannot escape as a bound alias.
+        assert!(escaping_displays(&table, &item.body).is_empty());
+    }
+
+    #[test]
+    fn gate_ref_under_deref_does_not_count() {
+        let (item, table) = table_of(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); let x = *(&mut v[0]); }",
+            "main",
+        );
+        // The `&mut` is consumed immediately by the deref.
+        assert!(escaping_displays(&table, &item.body).is_empty());
+    }
+
+    #[test]
+    fn gate_reborrow_through_borrow_resolves() {
+        let (item, table) = table_of(
+            "fn main() { let mut v: Vec<i32> = Vec::new(); let r = &v; let m2 = f(&mut *r); }",
+            "main",
+        );
+        // `&mut *r` resolves through `r`'s target: the gate sees `v`.
+        assert_eq!(escaping_displays(&table, &item.body), vec!["v".to_string()]);
     }
 }

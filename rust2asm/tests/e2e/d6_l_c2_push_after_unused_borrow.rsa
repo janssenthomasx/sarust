@@ -1,0 +1,8 @@
+// D6 l_c2 (ANALYSIS-D §5, muse 37225): DEF-RSA-PUSH-WHILE-SHARED-LIVE simplest form — r never used; Rust-NLL-legal.
+// D5: rsa reject (conservative reject, muse 36344). D6: accept — r last-use is none/at let; release !r; before v.push.
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    let r = &v;
+    v.push(30);
+    return 0;
+}

@@ -1,0 +1,13 @@
+// expect: DEF-RSA-PUSH-WHILE-SHARED-LIVE
+// D6 G5 gate (muse 37225, probe P-M): m2 = f(&mut v[0]) may return an alias the pass never tracks;
+// the gate keeps the push rejected even though r itself is dead at the push.
+fn f(m: &mut i32) -> &mut i32 { return m; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let r = &v;
+    let m2 = f(&mut v[0]);
+    v.push(30);
+    println!("{}", *m2);
+    return 0;
+}
