@@ -1,0 +1,9 @@
+// expect: closures
+// D0 C-a (ANALYSIS-D §5, muse 36479): closure literal — rsa has no closures, independent of D.
+// TODAY: rsa parse reject ("closures are rejected in rust2asm v1", parser.rs:1343-1346; cf. tests/reject/closure.rsa).
+// AFTER-D: reject.
+fn main() -> i32 {
+    let mut x = 0;
+    let f = |y| y + x;
+    return 0;
+}

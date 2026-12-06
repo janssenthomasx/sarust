@@ -1,0 +1,16 @@
+// expect: cannot write `x` inside a loop / branch
+// D0 B-c (ANALYSIS-D §5, muse 36479): write in one arm; borrow used after the join.
+// TODAY: rsa reject (check_nested, check_assign; cf. neg_assign_while_borrowed) — §5 [TODAY reject]
+// AFTER-D: reject.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        x = 1;
+    }
+    println!("{}", *r);
+    return 0;
+}
+fn main() -> i32 {
+    return f(true);
+}

@@ -1,0 +1,16 @@
+// expect: DEF-RSA-PUSH-WHILE-SHARED-LIVE
+// D0 L-c (ANALYSIS-D §5, muse 36479): DEF-RSA-PUSH-WHILE-SHARED-LIVE loop form — v.push(30) inside while body while r=&v is used in the body.
+// TODAY: rsa LOUDLY rejects — measured 2026-12-06: "cannot call mutating method `push` on `v` while shared borrow `r` is still in scope
+// (DEF-RSA-PUSH-WHILE-SHARED-LIVE...)". §5's "silently accepted in some positions" is stale: the (cxiv) conservative reject covers loop bodies.
+// AFTER-D: reject — r is used inside the body, so the push conflicts with a live-across borrow.
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    let r = &v;
+    let mut i = 0;
+    while i < 3 {
+        v.push(30);
+        println!("{}", *r);
+        i = i + 1;
+    }
+    return 0;
+}

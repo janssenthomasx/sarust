@@ -1,0 +1,14 @@
+// expect: reborrowing a borrow parameter
+// D0 R-d (ANALYSIS-D §5, muse 36479): reborrow of a &mut parameter — target lives in the caller.
+// TODAY: rsa reject (lower.rs:3286-3291; cf. neg_reborrow_param) — §5 [TODAY reject]
+// AFTER-D: reject — cross-function (Q4); SLA ret_borrow_origin / param checks are separate.
+fn f(r: &mut i32) -> i32 {
+    let s = &mut *r;
+    *s = 9;
+    return *s;
+}
+fn main() -> i32 {
+    let mut x = 42;
+    println!("v={}", f(&mut x));
+    return 0;
+}

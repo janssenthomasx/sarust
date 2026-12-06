@@ -1,0 +1,12 @@
+// D0 R-b (ANALYSIS-D §5, muse 36479): &*r shared reborrow of a &mut borrow; s read, then r read.
+// TODAY: rsa ACCEPTS already — measured 2026-12-06: lowers OK, builds OK, runs rc=0 out=[s=5|r=5|].
+// §5's TODAY (reject, citing neg_reborrow_conflict) is WRONG for this read-only shape.
+// AFTER-D: accept per liveness — s last-used before the read of r (NLL-legal); cell-backed &mut-field reborrow stays rejected (lower.rs:3305-3310), not this shape.
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &*r;
+    println!("s={}", *s);
+    println!("r={}", *r);
+    return 0;
+}

@@ -1,0 +1,18 @@
+// expect: cannot write `x` inside a loop / branch
+// D0 L-j (ANALYSIS-D §5, muse 36479): break/continue edges — x=1 on the non-break path inside the body while r is live-across.
+// TODAY: rsa reject (check_nested) — §5 [TODAY reject]
+// AFTER-D: reject — D must model break/continue edges (§3.2).
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    let mut i = 0;
+    while i < 3 {
+        println!("{}", *r);
+        if i == 1 {
+            break;
+        }
+        x = 1;
+        i = i + 1;
+    }
+    return 0;
+}

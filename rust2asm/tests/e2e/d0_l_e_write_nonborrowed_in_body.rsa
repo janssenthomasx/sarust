@@ -1,0 +1,17 @@
+// D0 L-e (ANALYSIS-D §5, muse 36479): write inside body to a NON-borrowed target y while r=&x is read in the body.
+// TODAY: rsa accept — §5 [TODAY accept]
+// AFTER-D: accept — y is not r's target.
+fn main() -> i32 {
+    let mut x = 0;
+    let mut y = 0;
+    let r = &x;
+    let mut i = 0;
+    while i < 3 {
+        y = 1;
+        println!("{}", *r);
+        i = i + 1;
+    }
+    x = 1;
+    println!("x={} y={}", x, y);
+    return 0;
+}

@@ -1,0 +1,9 @@
+// expect: move' closures
+// D0 C-b (ANALYSIS-D §5, muse 36479): move closure literal — rsa has no closures, independent of D.
+// TODAY: rsa parse reject ("'move' closures are rejected in rust2asm v1", parser.rs:1411-1414).
+// AFTER-D: reject.
+fn main() -> i32 {
+    let mut x = 0;
+    let f = move || x + 1;
+    return 0;
+}

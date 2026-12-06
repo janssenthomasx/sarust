@@ -1,0 +1,18 @@
+// expect: cannot write `x` inside a loop / branch
+// D0 B-e (ANALYSIS-D §5, muse 36479): both arms write; borrow read after the join.
+// TODAY: rsa reject — §5 [TODAY reject]
+// AFTER-D: reject.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        x = 1;
+    } else {
+        x = 2;
+    }
+    println!("{}", *r);
+    return 0;
+}
+fn main() -> i32 {
+    return f(true);
+}

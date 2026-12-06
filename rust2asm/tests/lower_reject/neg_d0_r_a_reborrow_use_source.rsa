@@ -1,0 +1,13 @@
+// expect: cannot assign to `x` while borrow `r` is still live
+// D0 R-a (ANALYSIS-D §5, muse 36479): reborrow then use the source — s=&mut *r live, then *r=1.
+// TODAY: rsa reject (check_assign / check_borrow_creation; cf. neg_reborrow_conflict) — §5 [TODAY reject *r=1 while s live]
+// AFTER-D: reject — s is still live at *r=1. (Accept only if s is last-used before *r=1; see r_a2.)
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}

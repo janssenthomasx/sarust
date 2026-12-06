@@ -1,0 +1,16 @@
+// D0 B-b (ANALYSIS-D §5, muse 36479): one-sided use then write after merge — legal contrast.
+// TODAY: rsa accepted (inference per §5); release !r; after the if, then x=1 (emit_releases, check_assign).
+// AFTER-D: accept.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        println!("{}", *r);
+    }
+    x = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    return f(true);
+}

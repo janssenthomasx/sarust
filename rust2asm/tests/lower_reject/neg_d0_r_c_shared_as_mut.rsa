@@ -1,0 +1,11 @@
+// expect: cannot reborrow a shared borrow
+// D0 R-c (ANALYSIS-D §5, muse 36479): shared -> &mut reborrow — cannot upgrade & to &mut.
+// TODAY: rsa reject (lower.rs:3299-3304; cf. neg_reborrow_shared_as_mut) — §5 [TODAY reject]
+// AFTER-D: reject always (cannot upgrade shared -> &mut).
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &x;
+    let s = &mut *r;
+    println!("s={}", *s);
+    return 0;
+}

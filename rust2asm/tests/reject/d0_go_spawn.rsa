@@ -1,0 +1,12 @@
+// expect: expected ';' but found identifier 'worker'
+// D0 C-c/go (ANALYSIS-D §5, muse 36479): go spawn — rsa has no go/spawn token in the subset.
+// TODAY: rsa parse reject — VERIFY empirically (exact message TBD from probe run).
+// AFTER-D: reject.
+fn worker(x: i32) -> i32 {
+    return x;
+}
+fn main() -> i32 {
+    let x = 1;
+    let h = go worker(x);
+    return 0;
+}

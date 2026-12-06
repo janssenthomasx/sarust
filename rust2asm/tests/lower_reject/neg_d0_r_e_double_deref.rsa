@@ -1,0 +1,11 @@
+// expect: reborrow
+// D0 R-e (ANALYSIS-D §5, muse 36479): double-deref reborrow &**r.
+// TODAY: rsa reject (lower.rs:3313-3317; cf. neg_reborrow_double) — §5 [TODAY reject]
+// AFTER-D: reject.
+fn main() -> i32 {
+    let x = 5;
+    let r = &x;
+    let s = &**r;
+    println!("s={}", *s);
+    return 0;
+}

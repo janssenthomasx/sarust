@@ -1,0 +1,13 @@
+// expect: cannot write `x` inside a loop / branch
+// D0 B-g (ANALYSIS-D §5, muse 36479): scope nesting / inner block — write inside a nested Expr::Block while the borrow is read after.
+// TODAY: rsa reject (check_nested) — §5 [TODAY reject]
+// AFTER-D: reject.
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    {
+        x = 1;
+    }
+    println!("{}", *r);
+    return 0;
+}

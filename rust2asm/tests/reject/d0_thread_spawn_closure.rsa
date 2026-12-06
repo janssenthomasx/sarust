@@ -1,0 +1,9 @@
+// expect: move' closures
+// D0 C-c/spawn (ANALYSIS-D §5, muse 36479): thread::spawn with a move closure — rsa has no thread/spawn/closure in the subset.
+// TODAY: rsa parse reject at the move closure ("'move' closures are rejected in rust2asm v1", parser.rs:1411-1414) — VERIFY empirically.
+// AFTER-D: reject.
+fn main() -> i32 {
+    let mut x = 0;
+    let h = thread::spawn(move || x + 1);
+    return 0;
+}

@@ -1,0 +1,13 @@
+// expect: while borrow `a` is still live
+// D0 R-f (ANALYSIS-D §5, muse 36479): two live &mut aliases of the same place.
+// TODAY: rsa reject (lower.rs:4440-4458, 4374-4419, 4488-4517; cf. neg_two_live_mut) — §5 [TODAY reject]
+// AFTER-D: reject — SLA liveFieldBorrowConflict agrees (type_checker.zig:9482, 9501).
+fn main() -> i32 {
+    let mut n = 0;
+    let a = &mut n;
+    let b = &mut n;
+    *a = 1;
+    *b = 2;
+    println!("n={}", n);
+    return 0;
+}

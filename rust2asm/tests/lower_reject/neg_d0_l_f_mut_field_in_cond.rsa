@@ -1,0 +1,13 @@
+// expect: in a loop condition lands after M4
+// D0 L-f (ANALYSIS-D §5, muse 36479): &mut field borrow in the loop condition.
+// NOTE: the §5 block-condition form `while { let _ = &mut p.0; true }` does NOT parse in rsa
+// (blocks take no trailing value expression: "expected ';' after expression statement" at the
+// closing brace). Per §5's own note, this equivalent temp form is used: *(&mut p.0) in the cond.
+// TODAY: rsa reject ("`&mut <field>` in a loop condition lands after M4", lower.rs:3749-3762) — measured.
+// AFTER-D: reject — &mut in loop condition stays rejected.
+fn main() -> i32 {
+    let mut p = (1, 2);
+    while *(&mut p.0) == 1 {
+    }
+    return 0;
+}

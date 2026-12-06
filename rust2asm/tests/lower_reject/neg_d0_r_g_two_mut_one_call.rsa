@@ -1,0 +1,13 @@
+// expect: cannot borrow `n` twice as `&mut` in one call
+// D0 R-g (ANALYSIS-D §5, muse 36479): &mut in the same call — f(&mut x, &mut x).
+// TODAY: rsa reject (lower.rs:4474-4487, 4518-4544; cf. neg_two_mut_call_temps) — §5 [TODAY reject]
+// AFTER-D: reject — paramMayBeWritten read-only exception (type_checker.zig:2752-2758) relaxes only SLA identical-place overlap, not &mut.
+fn h(a: &mut i32, b: &mut i32) -> i32 {
+    return 0;
+}
+fn main() -> i32 {
+    let mut n = 41;
+    h(&mut n, &mut n);
+    println!("n={}", n);
+    return 0;
+}

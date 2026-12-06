@@ -1,0 +1,30 @@
+// expect: cannot write `x` inside a loop / branch
+// D0 B-f (ANALYSIS-D §5, muse 36479): match arm — borrow used in the Some arm and after the match; write in the None arm.
+// NOTE: a bare assignment `x = 1;` does NOT parse inside a match-arm block (parse_block_tail only
+// takes let/return/expr-statements; "expected ';' after expression statement"). The write is wrapped
+// in `if true { ... }` (a block-like expr statement), staying textually inside the None arm.
+// TODAY: rsa reject (check_nested) — measured: "cannot write `x` inside a loop / branch while borrow `r` is live across it".
+// AFTER-D: reject per liveness — r is used after the match, so it is live across the join and the write in the None arm conflicts.
+fn pick(flag: i32) -> Option<i32> {
+    if flag == 0 {
+        return None;
+    } else {
+        return Some(flag);
+    }
+}
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    match pick(1) {
+        Some(v) => {
+            println!("v={} r={}", v, *r);
+        },
+        None => {
+            if true {
+                x = 1;
+            }
+        },
+    }
+    println!("{}", *r);
+    return 0;
+}
