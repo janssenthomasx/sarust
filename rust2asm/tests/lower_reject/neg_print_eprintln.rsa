@@ -1,0 +1,5 @@
+// expect: has no verified SLA form
+fn main() -> i32 {
+    eprintln!("x");
+    return 0;
+}

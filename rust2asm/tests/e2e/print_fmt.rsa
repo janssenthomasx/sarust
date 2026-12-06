@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    print!("x={}", 42);
+    print!("y={}", 7);
+    println!("!");
+    return 0;
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    print!("a");
+    print!("b");
+    println!("c");
+    return 0;
+}

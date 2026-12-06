@@ -1545,6 +1545,15 @@ impl Cx {
                 if name == "format" {
                     self.uses_format = true;
                 }
+                // Desugar batch (muse 35798): print! lowers to
+                // format! + str_print, so it needs the print/fmt
+                // imports, str.sla (str_print) and string.sa
+                // (STR_PTR/STR_LEN macros for the Str view).
+                if name == "print" {
+                    self.uses_print = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                }
                 for a in args {
                     self.scan_expr(a);
                 }
@@ -2580,7 +2589,39 @@ fn hoist_stmts(
                     }
                 }
             }
-            Stmt::Expr(e) => hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next),
+            Stmt::Expr(e) => {
+                // Desugar batch (muse 35798): `print!("fmt", args)`
+                // desugars to a temp-bound format! plus an internal
+                // `print_str!` that lowers to str_print of the view.
+                // The format! result must be bound exactly once (a
+                // direct view would evaluate it twice, S05).
+                if let Expr::BuiltinPrint { name, args } = e {
+                    if name.as_str() == "print" {
+                        for a in args.iter_mut() {
+                            hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                        }
+                        let tname = fresh_view_temp(taken, next);
+                        let fmt_args = std::mem::take(args);
+                        sink.push(Stmt::Let {
+                            name: tname.clone(),
+                            mutable: false,
+                            ty: None,
+                            init: Some(Expr::BuiltinPrint {
+                                name: "format".to_string(),
+                                args: fmt_args,
+                            }),
+                        });
+                        *e = Expr::BuiltinPrint {
+                            name: "print_str".to_string(),
+                            args: vec![Expr::Path(tname)],
+                        };
+                    } else {
+                        hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                    }
+                } else {
+                    hoist_expr(e, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
+                }
+            }
             Stmt::Assign { target, value } => {
                 // H-let analogue: a format! value flowing into a Str
                 // local is hoisted so the assignment site can take the
@@ -6068,8 +6109,46 @@ fn lower_builtin_print(
             s.push(')');
             Ok(s)
         }
-        "print" | "eprintln" => Err(RsaError::lower(format!(
-            "in fn '{fname}': `{name}!` has no verified SLA form in v1; use println!"
+        // Desugar batch (muse 35798): the hoist pass rewrites a
+        // statement-level `print!` into `print_str!` of a temp-bound
+        // format! result; it lowers to str_print of the Str view
+        // (no trailing newline, S05 machinery).
+        "print_str" => {
+            if args.len() != 1 {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': internal `print_str!` takes exactly one argument"
+                )));
+            }
+            // Desugar batch (muse 35798): the hoisted temp is
+            // always a format! result -- a String buffer, not a
+            // slice -- so the view must go through STRING_BUF_AS_STR
+            // (the form the SLA codegen itself uses for String
+            // values, println.rs emit_print_string_value). Probed:
+            // STR_LEN on a format!-with-args result reads the buffer
+            // length (28), not the content length, so the direct
+            // form prints trailing NULs; the nested form prints
+            // exactly. A string literal takes the direct form
+            // (BUF_AS_STR on a literal reads one byte too many).
+            // The temp is a bare local, so expanding the macro twice
+            // (once per field) evaluates nothing twice (S05 rule).
+            let v = if matches!(&args[0], Expr::Path(_)) {
+                let lowered =
+                    lower_expr(&args[0], in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                format!(
+                    "Str {{ ptr: STR_PTR(STRING_BUF_AS_STR({lowered})) as u64, len: STR_LEN(STRING_BUF_AS_STR({lowered})) }}"
+                )
+            } else {
+                lower_str_view_arg(
+                    &args[0], in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?
+            };
+            Ok(format!("str_print({v})"))
+        }
+        "print" => Err(RsaError::lower(format!(
+            "in fn '{fname}': `print!` is only supported as a statement in v1 (a `print!` in value position has no verified SLA form); use println!"
+        ))),
+        "eprintln" => Err(RsaError::lower(format!(
+            "in fn '{fname}': `eprintln!` has no verified SLA form in v1; use println!"
         ))),
         _ => Err(RsaError::lower(format!(
             "in fn '{fname}': builtin `{name}!` is not handled by lowering"
@@ -6385,10 +6464,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_print_bang() {
-        let f = parse_source("fn main() { print!(\"x\"); }").unwrap();
+    fn print_bang_lowers_to_str_print() {
+        // Desugar batch (muse 35798): statement-level `print!`
+        // lowers to str_print of a temp-bound format! result.
+        let f = parse_source("fn main() { print!(\"ab\"); println!(\"c\"); }").unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("str_print("), "{sla}");
+        assert!(sla.contains("format(\"ab\")"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_eprintln_bang() {
+        let f = parse_source("fn main() { eprintln!(\"x\"); }").unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("`print!`"), "{e}");
+        assert!(e.to_string().contains("`eprintln!`"), "{e}");
     }
 
     #[test]

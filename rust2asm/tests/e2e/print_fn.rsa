@@ -1,0 +1,9 @@
+fn hi() {
+    print!("h");
+    print!("i");
+}
+fn main() -> i32 {
+    hi();
+    println!("!");
+    return 0;
+}

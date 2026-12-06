@@ -1,0 +1,6 @@
+// expect: first argument must be a string literal
+fn main() -> i32 {
+    let x = "hi";
+    print!(x);
+    return 0;
+}
