@@ -1742,6 +1742,289 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+// ---------- D3: backward liveness fixpoint + last-use ----------
+// (muse 36674; ANALYSIS-D §7 D3 row, deps D2; §2.1, §3 option L2.)
+//
+// For one function body (D1 `Cfg` + D2 `UseKill`), compute may-liveness
+// per borrow *generation* to a least fixpoint, and derive each
+// generation's last-use blocks from it. Read-only: nothing here feeds
+// back into lowering yet (D4 hooks it into `desugar_borrows`); D5
+// places releases from `last_uses`, D6 reads `live_out` for the
+// push-while-shared-live check.
+//
+// Equations (standard backward may-liveness, block granularity):
+// * `live_out[b] = (∪ live_in[s] for s in succs[b]) ∩ def_out[b]`
+// * `live_in[b]  = (uses[b] ∪ (live_out[b] − kills[b])) ∩ def_in[b]`
+// * `def_out[b]  = def_in[b] ∪ defs[b]`
+// * `def_in[b]   = seeds[b] ∪ ∪ def_out[p] for p in preds[b]`,
+//   where `seeds[b]` is the borrow-typed params (at the entry block)
+//   plus the `tail_defs` whose join is `b`.
+//
+// The `∩ def_in/def_out` is the D2-G4 contract (muse 36674): liveness
+// must be intersected with def-reachability. D2 attributes a use to
+// every generation created earlier in walk order, so a use may name a
+// generation on a path where its creation has not run (join-before-arm
+// walk order: a post-join use is walked before the arm that creates
+// the generation). Without the intersection, backward propagation
+// through the arm would report the generation live *before* its
+// creation (e.g. live at the `if` head). With it, a generation is live
+// at a point only if it may have been defined on some path reaching
+// that point. The intersection is sound in the other direction too:
+// def-reachability is a *may* analysis (union over predecessors, so a
+// generation defined on any path reaching the block counts), and the
+// backward fixpoint is the least fixpoint of the intersected
+// equations, so no live generation is ever dropped — only generations
+// that cannot exist at the point are removed. (A generation defined
+// in a loop body is may-defined at the loop head via the back-edge,
+// so loop-carried liveness still flows — see the loop tests.)
+//
+// D2-G3 contract: `tail_kills` are NOT kills — they are ignored
+// entirely (a borrow rebound/released in a value tail stays live; the
+// rebind is scoped to the arm and the outer generation survives). A
+// `tail_def` is may-defined at its join block: it seeds `def_in` of
+// the join (it executes in an arm, before the join, so on the arm's
+// path it exists at the join's entry).
+//
+// Registered gaps / D4-D5 contracts:
+// * D3-G1 (block granularity): a generation defined and used in the
+//   same block counts as live at the block's entry when it is also
+//   may-defined there (loop back-edge, or a redefinition). The
+//   standard block-level equation cannot order statements inside a
+//   block, so liveness is over-approximate within a block — sound,
+//   less precise. Per-statement liveness would sharpen it; D5 must
+//   not release before a block whose entry the table calls live.
+// * D3-G2 (carried from D2-G2): a same-statement use+kill (only via a
+//   `Block`-expression rebind, which SLA rejects) makes the block a
+//   last-use of the killed generation; D5 must never emit a release
+//   after such a statement for the killed generation (the kill — the
+//   rebind — already ends it; a `!r;` there would release the *new*
+//   generation).
+// * D3-G3 (carried from D2-G4): a post-join use attributes to the
+//   pre-rebind generation only (the arm-created generation is walked
+//   later), so the old generation stays live out of the rebind arm
+//   into the join. Sound over-approximation; D5 releases the old
+//   generation after the join, never inside the arm.
+// * D3-G4 (carried from D2-G1): a kill does not end a generation
+//   created later in walk order (loop-carried); the generation stays
+//   live across the back-edge. Sound, less precise.
+// * D3-G5: `writes` (D2 `BlockWrite`s) do not enter the liveness
+//   equations — liveness is uses/kills/defs only. Conflict checks
+//   (D4/D6) combine `live_out` with `writes` themselves.
+// * D3-G6 (carried from D1 v1 gap): value-position control flow is
+//   not split, so all its uses/kills land in the enclosing block;
+//   liveness loses precision there, never soundness.
+
+/// Backward may-liveness over the D1 `Cfg` with the D2 `UseKill` sets,
+/// per borrow generation. All sets are block-granular; see the section
+/// docs for the equations and the D2-G3/D2-G4 contracts.
+#[derive(Debug, Clone, Default)]
+pub struct Liveness {
+    /// Generations live at each block's entry (may-live, intersected
+    /// with def-reachability).
+    pub live_in: Vec<BTreeSet<BorrowId>>,
+    /// Generations live at each block's exit.
+    pub live_out: Vec<BTreeSet<BorrowId>>,
+    /// Generations that may have been defined on some path reaching
+    /// each block's entry (params at entry; tail defs at their join).
+    pub def_in: Vec<BTreeSet<BorrowId>>,
+    /// Generations that may have been defined on some path reaching
+    /// each block's exit.
+    pub def_out: Vec<BTreeSet<BorrowId>>,
+    /// Per borrow generation (index = `BorrowId.0`): blocks where the
+    /// generation is used and not live after the block — its last-use
+    /// points. A generation with no use has no last uses.
+    pub last_uses: Vec<Vec<BlockId>>,
+}
+
+impl Liveness {
+    /// Analyze `cfg`/`uk` for one function body: forward may-def
+    /// fixpoint first (G4), then the backward liveness fixpoint, then
+    /// last-use derivation. Both fixpoints start from empty sets and
+    /// grow monotonically to the least fixpoint; the iteration caps
+    /// are the total number of (block, borrow) pairs that can be
+    /// added, so a breach means a bug, not a slow convergence.
+    pub fn analyze(cfg: &Cfg, uk: &UseKill) -> Liveness {
+        debug_assert_eq!(
+            uk.blocks.len(),
+            cfg.blocks.len(),
+            "D3: UseKill blocks must match Cfg blocks"
+        );
+        let n = cfg.blocks.len();
+        let nb = uk.borrows.len();
+
+        // Predecessors, built once from successors (O(N + E)).
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for b in &cfg.blocks {
+            for (s, _) in &b.succs {
+                preds[s.0].push(b.id);
+            }
+        }
+
+        // Defs per block: the block's own defs. Tail defs do NOT go
+        // here — they seed `def_in` of their join block instead (G3).
+        let mut defs: Vec<BTreeSet<BorrowId>> = vec![BTreeSet::new(); n];
+        for (i, blk) in uk.blocks.iter().enumerate() {
+            defs[i].extend(blk.defs.iter().copied());
+        }
+        // Seeds for `def_in`: borrow-typed params at the entry block,
+        // tail defs at their join block (may-defined at the join).
+        let mut def_seed: Vec<BTreeSet<BorrowId>> = vec![BTreeSet::new(); n];
+        for b in &uk.borrows {
+            if b.param {
+                def_seed[cfg.entry.0].insert(b.id);
+            }
+        }
+        for td in &uk.tail_defs {
+            def_seed[td.block.0].insert(td.id);
+        }
+
+        // Forward may-def fixpoint: def_in[b] = seeds[b] ∪ ∪ def_out[p]
+        // over predecessors; def_out[b] = def_in[b] ∪ defs[b].
+        let mut def_in = vec![BTreeSet::new(); n];
+        let mut def_out = vec![BTreeSet::new(); n];
+        let mut iter = 0usize;
+        loop {
+            let mut changed = false;
+            for b in 0..n {
+                let mut new_in = def_seed[b].clone();
+                for &p in &preds[b] {
+                    new_in.extend(def_out[p.0].iter().copied());
+                }
+                if new_in != def_in[b] {
+                    def_in[b] = new_in;
+                    changed = true;
+                }
+                let mut new_out = def_in[b].clone();
+                new_out.extend(defs[b].iter().copied());
+                if new_out != def_out[b] {
+                    def_out[b] = new_out;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            iter += 1;
+            assert!(
+                iter <= 2 * n * nb + 2,
+                "D3: def-reachability fixpoint did not converge"
+            );
+        }
+
+        // Backward liveness fixpoint (least fixpoint from empty sets),
+        // intersected with def-reachability at both ends (G4).
+        let mut live_in = vec![BTreeSet::new(); n];
+        let mut live_out = vec![BTreeSet::new(); n];
+        let mut iter = 0usize;
+        loop {
+            let mut changed = false;
+            for b in (0..n).rev() {
+                let mut new_out = BTreeSet::new();
+                for (s, _) in cfg.successors(BlockId(b)) {
+                    new_out.extend(live_in[s.0].iter().copied());
+                }
+                new_out.retain(|id| def_out[b].contains(id));
+                if new_out != live_out[b] {
+                    live_out[b] = new_out;
+                    changed = true;
+                }
+                let mut new_in: BTreeSet<BorrowId> = uk.blocks[b].uses.clone();
+                for id in live_out[b].iter() {
+                    if !uk.blocks[b].kills.contains(id) {
+                        new_in.insert(*id);
+                    }
+                }
+                new_in.retain(|id| def_in[b].contains(id));
+                if new_in != live_in[b] {
+                    live_in[b] = new_in;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            iter += 1;
+            assert!(
+                iter <= 2 * n * nb + 2,
+                "D3: liveness fixpoint did not converge"
+            );
+        }
+
+        // Last uses: a block where the generation is used and not live
+        // after the block. `tail_kills` play no part here — a use in a
+        // block after a (tail) kill still counts (G3).
+        let mut last_uses: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
+        for (b, blk) in uk.blocks.iter().enumerate() {
+            for &id in &blk.uses {
+                if !live_out[b].contains(&id) {
+                    last_uses[id.0].push(BlockId(b));
+                }
+            }
+        }
+
+        Liveness {
+            live_in,
+            live_out,
+            def_in,
+            def_out,
+            last_uses,
+        }
+    }
+
+    /// Live at the block's entry.
+    pub fn is_live_in(&self, block: BlockId, id: BorrowId) -> bool {
+        self.live_in[block.0].contains(&id)
+    }
+
+    /// Live at the block's exit (live after the block).
+    pub fn is_live_out(&self, block: BlockId, id: BorrowId) -> bool {
+        self.live_out[block.0].contains(&id)
+    }
+
+    /// Alias of `is_live_out`: live after the block.
+    pub fn is_live_after(&self, block: BlockId, id: BorrowId) -> bool {
+        self.is_live_out(block, id)
+    }
+
+    /// Alias of `is_live_in`: live at the block's entry.
+    pub fn is_live_at(&self, block: BlockId, id: BorrowId) -> bool {
+        self.is_live_in(block, id)
+    }
+
+    /// Last-use blocks of a generation: blocks where it is used and
+    /// not live after. Empty for a generation with no use.
+    pub fn last_uses_of(&self, id: BorrowId) -> &[BlockId] {
+        &self.last_uses[id.0]
+    }
+
+    /// One line per block (live/def sets) plus last uses, for
+    /// debugging and tests.
+    pub fn dump(&self) -> String {
+        fn fmt(s: &BTreeSet<BorrowId>) -> String {
+            s.iter()
+                .map(|id| id.0.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+        let mut out = String::new();
+        for i in 0..self.live_in.len() {
+            out.push_str(&format!(
+                "block {}: live_in=[{}] live_out=[{}] def_in=[{}] def_out=[{}]\n",
+                i,
+                fmt(&self.live_in[i]),
+                fmt(&self.live_out[i]),
+                fmt(&self.def_in[i]),
+                fmt(&self.def_out[i]),
+            ));
+        }
+        for (id, lus) in self.last_uses.iter().enumerate() {
+            let blocks: Vec<String> = lus.iter().map(|b| b.0.to_string()).collect();
+            out.push_str(&format!("last_uses: {}->[{}]\n", id, blocks.join(",")));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests_d2 {
     use super::*;
@@ -1993,5 +2276,272 @@ mod tests_d2 {
         let (_cfg, uk) = usekill_of("fn main() { let mut x = 0; let r = &x; let y = *r; }", "main");
         assert!(uk.dump().contains("borrow 0: r gen0"));
         assert!(uk.dump().contains("block 1: uses=[0]"));
+    }
+}
+
+#[cfg(test)]
+mod tests_d3 {
+    use super::*;
+    use crate::ast::Item;
+    use crate::parser::parse_source;
+
+    fn liveness_of(src: &str, fname: &str) -> (Cfg, UseKill, Liveness) {
+        let f = parse_source(src).expect("parse test fn");
+        let item = f
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f),
+                _ => None,
+            })
+            .expect("fn");
+        let cfg = Cfg::build(&item.body);
+        let params = param_borrows_of(item);
+        let uk = UseKill::analyze(&cfg, &params);
+        let lv = Liveness::analyze(&cfg, &uk);
+        (cfg, uk, lv)
+    }
+
+    fn live_in(lv: &Liveness, block: usize, id: BorrowId) -> bool {
+        lv.is_live_in(BlockId(block), id)
+    }
+
+    fn live_out(lv: &Liveness, block: usize, id: BorrowId) -> bool {
+        lv.is_live_out(BlockId(block), id)
+    }
+
+    #[test]
+    fn straight_line_last_use() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let y = *r; let z = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 [lets]: the generation is not defined at the
+        // block's entry, so it is not live_in; it is used in the block
+        // and not live after it, so the block is its only last use.
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_out(&lv, 1, g0), "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(1)], "{}", lv.dump());
+        assert!(!lv.is_live_at(BlockId(1), g0));
+        assert!(!lv.is_live_after(BlockId(1), g0));
+    }
+
+    #[test]
+    fn param_live_from_entry_to_last_use() {
+        let (_cfg, uk, lv) = liveness_of("fn f(p: &i32) { let y = *p; let z = 0; }", "f");
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        assert!(uk.borrows[0].param);
+        // 0 exit, 1 [lets]: a borrow-typed param is may-defined at the
+        // entry, so it is live_in at the entry block and its last use
+        // is that block.
+        assert!(live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_out(&lv, 1, g0), "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(1)], "{}", lv.dump());
+    }
+
+    #[test]
+    fn branch_join_last_use_is_join() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let c = true; let r = &x; if c { let a = *r; } else { let b = *r; } let d = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, if], 2 join [let d], 3 then, 4 else.
+        // Used in both arms and after the join: the only last use is
+        // the join; the borrow is live out of both arms and out of the
+        // head, but not live at the head's entry (defined there).
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 4, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 2, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn branch_one_sided_use_last_use_in_arm() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let c = true; let r = &x; if c { let a = *r; } else { let b = 0; } let d = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head, 2 join [let d], 3 then [let a], 4 else.
+        // Used only in the then-arm: the last use is the arm; the
+        // borrow is not live in the join or out of the else-arm, but
+        // it is live out of the head (via the then-arm).
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(3)], "{}", lv.dump());
+        assert!(!live_in(&lv, 2, g0), "{}", lv.dump());
+        assert!(!live_out(&lv, 4, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn loop_back_edge_keeps_borrow_live() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let mut i = 0; while i < 3 { let y = *r; i = i + 1; } let z = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, while], 2 join [let z], 3 body.
+        // The §3.1 soundness fact: the borrow is used in the body and
+        // after the loop, so it is live across the back-edge — the body
+        // is NOT a last use; only the join is. The def reaches the head
+        // via the back-edge, so it is live at the head's entry too.
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 2, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn loop_body_write_does_not_end_liveness() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let mut i = 0; while i < 3 { let y = *r; x = 1; i = i + 1; } let z = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head, 2 join, 3 body [let y, x = 1, i = i+1].
+        // The ANALYSIS-D §3.1 hazard shape (use-then-write in the
+        // body): the borrow stays live out of the body across the
+        // back-edge. D3 does not judge the conflict — D6 reads this
+        // live_out fact — but the liveness must not be fooled by the
+        // write. The write itself is recorded by D2.
+        assert_eq!(uk.blocks[3].writes.len(), 2, "{}", uk.dump());
+        assert!(
+            uk.blocks[3]
+                .writes
+                .iter()
+                .any(|w| w.place.display() == "x" && w.kind == WriteKind::Assign),
+            "{}",
+            uk.dump()
+        );
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+    }
+
+    #[test]
+    fn for_loop_back_edge() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; for i in 0..3 { let y = *r; } let z = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, for], 2 join [let z], 3 body.
+        // Same shape as the while test: live across the back-edge.
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn rebind_in_arm_splits_liveness() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let mut y = 1; let r = &x; let a = *r; let c = true; if c { r = &y; } else { let b = 0; } let d = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 2, "{}", uk.dump());
+        let (g0, g1) = (uk.borrows[0].id, uk.borrows[1].id);
+        // 0 exit, 1 head [lets, if], 2 join [let d], 3 then [r = &y],
+        // 4 else [let b]. The rebind kills g0 in the then-arm; the
+        // post-join use attributes to g0 only (D2-G4: the arm-created
+        // generation is walked later), so g0 stays live out of the
+        // rebind arm into the join (D3-G3) and its only last use is
+        // the join; g1 is never used, so it has no last uses.
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+        assert!(lv.last_uses_of(g1).is_empty(), "{}", lv.dump());
+        assert!(!live_in(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 3, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 4, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(live_out(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn def_reachability_excludes_pre_creation_liveness() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let c = true; if c { let r = &x; let a = *r; } else { let b = 0; } let d = *r; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // 0 exit, 1 head [lets, if], 2 join [let d], 3 then [let r,
+        // let a], 4 else. The G4 contract (muse 36674): g0 is created
+        // only in the then-arm, so it must NOT be live at the head's
+        // entry or exit — without the def-reachability intersection,
+        // backward propagation through the arm would leak it there.
+        // Its only use is in the arm, so the arm is its last use; the
+        // post-join use attributes to no generation (walked before the
+        // arm creates it) and keeps nothing live.
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(3)], "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_out(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 3, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 2, g0), "{}", lv.dump());
+        assert!(uk.blocks[2].uses.is_empty(), "{}", uk.dump());
+    }
+
+    #[test]
+    fn tail_kill_does_not_end_borrow() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let mut y = 1; let r = &x; let c = true; let z = 1; match z { Some(v) => { if c { let r = &y; } else { let w = 0; } }, _ => { 2 }, } let w2 = *r; }",
+            "main",
+        );
+        // The match arm tail is an `if` expression, so the `let r`
+        // inside it is a value-tail effect: a tail def (new generation)
+        // plus a tail kill of the name. The fixture must really
+        // produce them — otherwise this test proves nothing.
+        assert_eq!(uk.borrows.len(), 2, "{}", uk.dump());
+        assert_eq!(uk.tail_defs.len(), 1, "{}", uk.dump());
+        assert!(uk.tail_kills.contains(&"r".to_string()), "{}", uk.dump());
+        let (g0, g1) = (uk.borrows[0].id, uk.borrows[1].id);
+        // 0 exit, 1 head [lets, match], 2 join [let w2]. The G3
+        // contract (muse 36674): the tail kill must NOT end g0 — it
+        // is live at the join's entry — and the tail def is
+        // may-defined at the join, so g1 is live there too. Both
+        // generations are used in the join and not live after it, so
+        // the join is the last use of both.
+        assert!(live_in(&lv, 2, g0), "{}", lv.dump());
+        assert!(live_in(&lv, 2, g1), "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g0), &[BlockId(2)], "{}", lv.dump());
+        assert_eq!(lv.last_uses_of(g1), &[BlockId(2)], "{}", lv.dump());
+        assert!(live_out(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn unused_borrow_has_no_last_use() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let z = 0; }",
+            "main",
+        );
+        assert_eq!(uk.borrows.len(), 1, "{}", uk.dump());
+        let g0 = uk.borrows[0].id;
+        // Never used: nothing is live anywhere, and there is no last
+        // use. D5 needs a separate rule for releasing unused borrows;
+        // D3 reports the absence as-is.
+        assert!(lv.last_uses_of(g0).is_empty(), "{}", lv.dump());
+        assert!(!live_in(&lv, 1, g0), "{}", lv.dump());
+        assert!(!live_out(&lv, 1, g0), "{}", lv.dump());
+    }
+
+    #[test]
+    fn dump_mentions_liveness() {
+        let (_cfg, uk, lv) = liveness_of(
+            "fn main() { let mut x = 0; let r = &x; let y = *r; }",
+            "main",
+        );
+        assert!(lv.dump().contains("block 1: live_in=[] live_out=[]"));
+        assert!(lv.dump().contains("last_uses: 0->[1]"));
+        assert_eq!(uk.borrows.len(), 1);
     }
 }
