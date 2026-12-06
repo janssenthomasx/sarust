@@ -2587,6 +2587,140 @@ impl DsegTable {
         }
         last
     }
+
+    /// D5: is the point after statement `(list, idx)` a sound release
+    /// point for borrow `name` in generation window [`from`, `to`)?
+    /// True iff (1) the last use of `name` in this list (within the
+    /// window, D4 name-union) is exactly `idx`, and (2) the borrow is
+    /// dead after that statement on EVERY path (`dead_after` below).
+    /// Tail uses are counted by (1) via their head mapping. This is
+    /// a CANDIDATE predicate: it may hold at both an arm position and
+    /// the join position; the pass picks exactly one (inner lists are
+    /// processed first, and `released_below` in the pass suppresses
+    /// the join release once an arm released).
+    pub fn is_release_point(
+        &self,
+        list: ListId,
+        idx: usize,
+        name: &str,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        if self.last_use_in_list(list, name, from, to) != Some(idx) {
+            return false;
+        }
+        let gens = self.window_gens(list, name, from, to);
+        self.dead_after(list, idx, name, &gens)
+    }
+
+    /// D5 (m4_mut_rebind fix): generations of `name` with a use
+    /// point mapping into this list inside `[from, to)` — the
+    /// generations active in the release window. A later generation
+    /// (created by a rebind at or after `to`) does not exist yet at
+    /// the release point and must not block it: its later use would
+    /// otherwise veto the old generation's copy-back (the old
+    /// generation's release is a copy-back-only rebind skip, never a
+    /// `!r;` — the rebind itself ends it).
+    fn window_gens(&self, list: ListId, name: &str, from: usize, to: usize) -> Vec<BorrowId> {
+        self.uk
+            .gens_of(name)
+            .into_iter()
+            .filter(|&id| {
+                self.uk.use_points[id.0].iter().any(|&(b2, s2)| {
+                    matches!(self.index_in_list(list, b2, s2), Some(idx2) if from <= idx2 && idx2 < to)
+                })
+            })
+            .collect()
+    }
+
+    /// D5: is borrow `name` dead immediately after statement
+    /// `(list, idx)` on every path? `gens` is the window-filtered
+    /// generation set (`window_gens`): only generations active in
+    /// the release window are checked — a later generation must not
+    /// veto the current one's release (m4_mut_rebind). The
+    /// statement's continuation is the next statement in this list
+    /// if one exists — in the same block (straight-line: dead iff no
+    /// generation is live-out of the block) or in another block
+    /// (branch / loop: the next statement starts at or after the
+    /// join — dead iff no generation is live-in there). If `idx` is
+    /// the last statement of the list, the continuation is after the
+    /// owner statement (recurse up the owner chain; the top list's
+    /// end is the function exit, where nothing is live).
+    /// Intra-block later uses that do not map into this list keep
+    /// the borrow live (defensive).
+    fn dead_after(&self, list: ListId, idx: usize, name: &str, gens: &[BorrowId]) -> bool {
+        let Some(&(block, s)) = self.cfg.stmt_loc.get(&(list, idx)) else {
+            return false;
+        };
+        for &id in gens {
+            for &(b2, s2) in &self.uk.use_points[id.0] {
+                if b2 == block && s2 > s {
+                    match self.index_in_list(list, b2, s2) {
+                        Some(idx2) if idx2 > idx => return false,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+            }
+        }
+        for tu in &self.uk.tail_uses {
+            if self.uk.borrows[tu.id.0].name != name {
+                continue;
+            }
+            if !gens.contains(&tu.id) {
+                continue;
+            }
+            let (hb, hs) = tu.head;
+            if hb == block && hs > s && self.index_in_list(list, hb, hs).is_none() {
+                return false;
+            }
+        }
+        if let Some(&(next_block, _)) = self.cfg.stmt_loc.get(&(list, idx + 1)) {
+            if next_block == block {
+                return gens.iter().all(|&id| {
+                    !self.live.is_live_out(block, id)
+                        || self.def_before_uses_in_block(id, block, s)
+                });
+            }
+            return gens
+                .iter()
+                .all(|&id| !self.live.is_live_in(next_block, id));
+        }
+        match self.cfg.list_owner.get(&list) {
+            Some(&(owner_list, owner_idx)) => self.dead_after(owner_list, owner_idx, name, gens),
+            None => true,
+        }
+    }
+
+    /// D5 (l_d fix): is generation `id` dead after statement `s` in
+    /// block `block` even though block-level liveness says live-out?
+    /// True iff the generation is self-contained in this block: its
+    /// first creation (`gen == 0`, a real `let`, not a param and not
+    /// a tail def) sits in this block, every use point is in this
+    /// block after the def and at or before `s`, and it has no tail
+    /// use. Then any path from the end of the block back to a use
+    /// re-enters the block and executes the def before any use, so
+    /// the conservative live-out (the use reachable around the back
+    /// edge, D2-G1) does not apply. A rebind (`gen > 0`) does NOT
+    /// qualify: the rebind needs the binding live to replace it, so
+    /// a release before the next iteration's rebind would be a
+    /// UseAfterMove (see `release_point_rebind_window_in_loop_body`).
+    fn def_before_uses_in_block(&self, id: BorrowId, block: BlockId, s: usize) -> bool {
+        let b = &self.uk.borrows[id.0];
+        if b.param || b.gen != 0 || b.block != block {
+            return false;
+        }
+        if self.uk.tail_defs.iter().any(|d| d.id == id) {
+            return false;
+        }
+        if self.uk.tail_uses.iter().any(|tu| tu.id == id) {
+            return false;
+        }
+        let d = b.stmt;
+        self.uk.use_points[id.0]
+            .iter()
+            .all(|&(b2, s2)| b2 == block && d < s2 && s2 <= s)
+    }
 }
 
 #[cfg(test)]
@@ -3457,5 +3591,192 @@ mod tests_d4 {
         // also sees the post-rebind use of the new generation at 5.
         assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 4), Some(3));
         assert_eq!(table.last_use_in_list(ListId(0), "r", 2, 6), Some(5));
+    }
+}
+
+#[cfg(test)]
+mod tests_d5 {
+    use super::*;
+    use crate::ast::{FnItem, Item};
+    use crate::parser::parse_source;
+
+    fn table_of(src: &str, fname: &str) -> (FnItem, DsegTable) {
+        let parsed = parse_source(src).expect("parse test fn");
+        let item = parsed
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f.clone()),
+                _ => None,
+            })
+            .expect("fn");
+        let params = param_borrows_of(&item);
+        let table = DsegTable::analyze(&item.body, &params);
+        (item, table)
+    }
+
+    fn list_id_of_expr_list(table: &DsegTable, list: &[Stmt]) -> Option<ListId> {
+        table.list_id_of(list.as_ptr())
+    }
+
+    fn if_arms<'a>(body: &'a [Stmt], idx: usize) -> (&'a [Stmt], Option<&'a [Stmt]>) {
+        match &body[idx] {
+            Stmt::Expr(Expr::If { then, els, .. }) => {
+                let els_stmts = match els.as_deref() {
+                    Some(Expr::Block(stmts)) => Some(stmts.as_slice()),
+                    _ => None,
+                };
+                (then.as_slice(), els_stmts)
+            }
+            _ => panic!("body[{idx}] is not an if"),
+        }
+    }
+
+    #[test]
+    fn release_point_straight_line() {
+        let (_item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let y = *r; x = 1; }",
+            "main",
+        );
+        // Body: [let x, let r, let y, x=1]. The release point is
+        // after the last use (index 2); no other index qualifies.
+        assert!(table.is_release_point(ListId(0), 2, "r", 1, 4));
+        assert!(!table.is_release_point(ListId(0), 1, "r", 1, 4));
+        assert!(!table.is_release_point(ListId(0), 3, "r", 1, 4));
+    }
+
+    #[test]
+    fn release_point_in_arm_b_d() {
+        let (item, table) = table_of(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { let a = *r; x = 1; } return 0; }",
+            "f",
+        );
+        // Body: [let x, let r, if, return]. Then-arm: [let a, x=1].
+        // The in-arm release point is after the use (arm index 0);
+        // the join position (after the `if`) is a candidate too —
+        // the pass picks the arm one (inner lists are processed
+        // first) and suppresses the join release via `released_below`.
+        let (then, _els) = if_arms(&item.body, 2);
+        let then_id = list_id_of_expr_list(&table, then).expect("then list mapped");
+        assert!(table.is_release_point(then_id, 0, "r", 0, 2));
+        assert!(!table.is_release_point(then_id, 1, "r", 0, 2));
+        assert!(table.is_release_point(ListId(0), 2, "r", 1, 4));
+    }
+
+    #[test]
+    fn release_point_join_when_used_after() {
+        let (item, table) = table_of(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { let a = *r; } let b = *r; x = 1; return 0; }",
+            "f",
+        );
+        // Body: [let x, let r, if, let b, x=1, return]. The borrow
+        // is used after the `if`, so the arm is NOT a release point
+        // (the use after the join keeps it live-out of the arm); the
+        // release point is after the post-join use (index 3).
+        let (then, _els) = if_arms(&item.body, 2);
+        let then_id = list_id_of_expr_list(&table, then).expect("then list mapped");
+        assert!(!table.is_release_point(then_id, 0, "r", 0, 1));
+        assert!(table.is_release_point(ListId(0), 3, "r", 1, 6));
+        assert!(!table.is_release_point(ListId(0), 2, "r", 1, 6));
+    }
+
+    #[test]
+    fn release_point_loop_body_is_not_a_point() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let r = &x; let mut i = 0; while i < 3 { let y = *r; i = i + 1; } x = 1; }",
+            "main",
+        );
+        // Body: [let x, let r, let i, while, x=1]. The body use is
+        // live-out of the body block via the back edge, so no
+        // release point exists inside the body; the release point is
+        // after the `while` statement (index 3).
+        let body = match &item.body[3] {
+            Stmt::Expr(Expr::While { body, .. }) => body,
+            _ => panic!("body[3] is not a while"),
+        };
+        let body_id = list_id_of_expr_list(&table, body).expect("loop body mapped");
+        assert!(!table.is_release_point(body_id, 0, "r", 0, 2));
+        assert!(table.is_release_point(ListId(0), 3, "r", 1, 5));
+    }
+
+    #[test]
+    fn release_point_in_body_created_borrow() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let mut i = 0; while i < 3 { let r = &x; let y = *r; x = 1; i = i + 1; } return 0; }",
+            "main",
+        );
+        // Body: [let x, let i, while, return]. Loop body:
+        // [let r, let y, x=1, i=i+1]. The borrow is created inside
+        // the body each iteration (D0 l_d); its only use is the
+        // `let y` (body index 1) and its def precedes every use in
+        // the body block, so the release point is after the use
+        // (body index 1) even though block-level liveness reports it
+        // live-out via the back edge (D2-G1): the next iteration
+        // re-creates it before any use.
+        let body = match &item.body[2] {
+            Stmt::Expr(Expr::While { body, .. }) => body,
+            _ => panic!("body[2] is not a while"),
+        };
+        let body_id = list_id_of_expr_list(&table, body).expect("loop body mapped");
+        assert!(table.is_release_point(body_id, 1, "r", 0, 4));
+        assert!(!table.is_release_point(body_id, 0, "r", 0, 4));
+        assert!(!table.is_release_point(body_id, 2, "r", 0, 4));
+    }
+
+    #[test]
+    fn release_point_before_rebind() {
+        let (_item, table) = table_of(
+            "fn main() { let mut x = 0; let mut y = 1; let mut r = &x; let a = *r; r = &y; let b = *r; return 0; }",
+            "main",
+        );
+        // Body: [let x, let y, let r, let a, r=&y, let b, return].
+        // The old generation's last use is index 3; the rebind at 4
+        // must not block its release point (the pass emits the cell
+        // copy-back there, not `!r;`): the new generation's later
+        // use is outside the old generation's window [2, 4).
+        // (m4_mut_rebind: without the window scope the copy-back
+        // was lost and `*r = 1` never wrote back.)
+        assert!(table.is_release_point(ListId(0), 3, "r", 2, 4));
+        assert!(!table.is_release_point(ListId(0), 4, "r", 2, 4));
+        assert!(table.is_release_point(ListId(0), 5, "r", 4, 7));
+    }
+
+    #[test]
+    fn release_point_rebind_window_in_loop_body() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let mut y = 1; let mut r = &x; let mut i = 0; while i < 3 { r = &y; let a = *r; i = i + 1; } }",
+            "main",
+        );
+        // Body: [let x, let y, let r, let i, while]. Loop body:
+        // [r=&y, let a, i=i+1]. The entry generation has no use in
+        // the body before its rebind at 0 (empty window); the new
+        // generation's use at 1 is live-out via the back edge, so
+        // there is no in-body release point for either generation.
+        let body = match &item.body[4] {
+            Stmt::Expr(Expr::While { body, .. }) => body,
+            _ => panic!("body[4] is not a while"),
+        };
+        let body_id = list_id_of_expr_list(&table, body).expect("loop body mapped");
+        assert_eq!(table.last_use_in_list(body_id, "r", 0, 0), None);
+        assert!(!table.is_release_point(body_id, 0, "r", 0, 0));
+        assert!(!table.is_release_point(body_id, 1, "r", 0, 3));
+    }
+
+    #[test]
+    fn release_point_both_arms() {
+        let (item, table) = table_of(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { let a = *r; } else { let b = *r; } return 0; }",
+            "f",
+        );
+        // Each arm releases after its own last use (one release per
+        // path); the join position is a candidate too, suppressed by
+        // the pass once the arms release.
+        let (then, els) = if_arms(&item.body, 2);
+        let then_id = list_id_of_expr_list(&table, then).expect("then list mapped");
+        let else_stmts = els.expect("else is a block");
+        let else_id = list_id_of_expr_list(&table, else_stmts).expect("else list mapped");
+        assert!(table.is_release_point(then_id, 0, "r", 0, 1));
+        assert!(table.is_release_point(else_id, 0, "r", 0, 1));
+        assert!(table.is_release_point(ListId(0), 2, "r", 1, 4));
     }
 }

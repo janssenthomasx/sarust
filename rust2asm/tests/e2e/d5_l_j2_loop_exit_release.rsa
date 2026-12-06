@@ -1,0 +1,19 @@
+// D5 (muse 36965): D0 L-j2 — borrow used in the loop body, write only
+// after the loop. The release must be placed after the loop, never
+// inside the body (LoopConditionalConsume).
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    let mut i = 0;
+    while i < 3 {
+        println!("{}", *r);
+        if i == 1 {
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+    }
+    x = 1;
+    println!("x={}", x);
+    return 0;
+}

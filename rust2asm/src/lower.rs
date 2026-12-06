@@ -3263,6 +3263,34 @@ struct BorrowPass<'a> {
     /// (`None` for value-position lists the CFG does not split);
     /// set and restored by `process_list`.
     cur_list: Option<crate::dseg::ListId>,
+    /// D5: names live at entry of each enclosing loop body (stack).
+    /// A release of such a name inside the loop body is forbidden
+    /// (`LoopConditionalConsume`); a rebind of such a name inside
+    /// the body is a loud reject. Pushed in `process_expr` for
+    /// Loop/While/For arms, popped after; set and restored by
+    /// `process_list` only in the sense that nested calls see the
+    /// enclosing loops' entries.
+    loop_entry: Vec<HashSet<String>>,
+    /// D5: per-arm-list approval for in-arm releases, recorded by
+    /// `check_nested` when it relaxes a nested conflict: borrow
+    /// names whose release inside that arm list is sound (last use
+    /// inside the branch, no conflicting write after it on any
+    /// bypass path).
+    arm_approval: HashMap<crate::dseg::ListId, HashSet<String>>,
+    /// D5: approval set for the list currently being processed
+    /// (`None` = top list, unrestricted). Set by `process_list`
+    /// from `arm_approval`; a list with no entry gets `Some(empty)`
+    /// — approval never inherits across a branch boundary — and
+    /// unmapped lists also get `Some(empty)` (D5-L3). Restored on
+    /// exit.
+    cur_approval: Option<HashSet<String>>,
+    /// D5: borrow names released inside the statement currently
+    /// being transformed (its subtree) or just after it in this
+    /// list. The enclosing list's `emit_releases` skips these (no
+    /// double release: an in-arm release suppresses the join release
+    /// after the branch). Saved/restored per statement in
+    /// `process_list`, merged upward.
+    released_below: HashSet<String>,
 }
 
 impl<'a> BorrowPass<'a> {
@@ -4071,6 +4099,59 @@ impl<'a> BorrowPass<'a> {
         matches!(self.last_use_of(stmts, b), Some(j) if j >= i)
     }
 
+    /// D5: is borrow name `name` live at entry of an enclosing loop
+    /// body (so it must never be released — or rebound — inside the
+    /// loop body)?
+    fn in_loop_entry(&self, name: &str) -> bool {
+        self.loop_entry.iter().any(|s| s.contains(name))
+    }
+
+    /// D5: is borrow name `name` approved for release inside the
+    /// list currently being processed? The top list (`None`) is
+    /// unrestricted; any other list needs a recorded approval.
+    fn in_cur_approval(&self, name: &str) -> bool {
+        match &self.cur_approval {
+            None => true,
+            Some(set) => set.contains(name),
+        }
+    }
+
+    /// D5: the generation window of borrow `b` within `stmts`: uses
+    /// in [`from`, `to`) belong to this generation. `from` is the
+    /// creation index for borrows created in this list, 0 for entry
+    /// borrows (their top-level `created` is NOT an index into this
+    /// list — the D4 quirk); `to` is the first rebind STRICTLY after
+    /// `from` (a rebind ends the generation; uses after it belong to
+    /// the next one). A rebind CAN sit at the creation index itself:
+    /// a rebind-created generation has `created == rebind index`,
+    /// and that rebind is the generation's own creation, not its
+    /// boundary (cf. `last_use_in_range`'s comment) — `>=` here
+    /// would make the window empty and misfire the unused case.
+    fn release_window(stmts: &[Stmt], b: &BorrowBind) -> (usize, usize) {
+        let from = if b.created_here { b.created } else { 0 };
+        let to = rebind_indices(stmts, &b.name)
+            .into_iter()
+            .find(|&j| j > from)
+            .unwrap_or(stmts.len());
+        (from, to)
+    }
+
+    /// D5: is statement `(list, idx)` a sound release point for
+    /// borrow `b` (see `DsegTable::is_release_point`)? Entry
+    /// borrows additionally need the enclosing branch's approval
+    /// (`cur_approval`); borrows created in this list are scoped
+    /// here and need none.
+    fn is_release_point_for(&self, stmts: &[Stmt], b: &BorrowBind, i: usize) -> bool {
+        let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) else {
+            return false;
+        };
+        if !b.created_here && !self.in_cur_approval(&b.name) {
+            return false;
+        }
+        let (from, to) = Self::release_window(stmts, b);
+        dseg.is_release_point(list, i, &b.name, from, to)
+    }
+
     /// The place an assignment target denotes, if it is a place.
     fn assign_target_place(
         &self,
@@ -4682,8 +4763,190 @@ impl<'a> BorrowPass<'a> {
     /// write to its target or any new borrow of an overlapping place
     /// inside that statement (muse 34632: loop-carried borrows and
     /// branch joins are negative probes, fail-first).
+    /// D5: the statement lists that are the arms of the branch in
+    /// `stmt` (if-then / else-if chain / else block / match arms /
+    /// block expression), each with its value tail if any. Loops
+    /// yield no arms (never relaxed); a value-position tail or a
+    /// condition is not an arm. `Let` / `Assign` / `Return` /
+    /// `Expr` statements contribute the branch in their head
+    /// expression, if any.
+    fn branch_arms(stmt: &Stmt) -> Vec<(&[Stmt], Option<&Expr>)> {
+        fn arms_of_expr<'s>(e: &'s Expr, out: &mut Vec<(&'s [Stmt], Option<&'s Expr>)>) {
+            match e {
+                Expr::If { then, els, .. } => {
+                    out.push((then.as_slice(), None));
+                    if let Some(els) = els {
+                        match els.as_ref() {
+                            Expr::Block(stmts) => out.push((stmts.as_slice(), None)),
+                            Expr::If { .. } => arms_of_expr(els, out),
+                            // Non-block `else` value: no statement
+                            // list (its uses are tail uses).
+                            _ => {}
+                        }
+                    }
+                }
+                Expr::Match { arms, .. } => {
+                    for arm in arms {
+                        out.push((arm.stmts.as_slice(), arm.tail.as_ref()));
+                    }
+                }
+                Expr::Block(stmts) => {
+                    out.push((stmts.as_slice(), None));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        match stmt {
+            Stmt::Let { init: Some(init), .. } => arms_of_expr(init, &mut out),
+            Stmt::Assign { value, .. } => arms_of_expr(value, &mut out),
+            Stmt::Expr(e) => arms_of_expr(e, &mut out),
+            Stmt::Return(Some(e)) => arms_of_expr(e, &mut out),
+            _ => {}
+        }
+        out
+    }
+
+    /// D5: can the nested conflict of borrow `b` inside statement
+    /// `S` (index `i`) be relaxed — i.e. is an in-arm release of `b`
+    /// sound, so the inner per-statement checks may decide each
+    /// inner statement? On success, records `(arm, b)` approvals for
+    /// every arm of `S` and returns true. The conditions (see
+    /// DESIGN.md §D5.5): (R1) `b`'s current-generation last use is
+    /// inside `S` (not used after it); (R2) no conflicting
+    /// write/borrow after `S` in this list (bypass path); (R3) the
+    /// enclosing context approved `b`; (per-arm) every arm holding a
+    /// conflicting write/borrow also holds a use of `b`, and the
+    /// flat conflicting count equals the summed per-arm count
+    /// (writes in conditions / heads / loops / value tails are in
+    /// no arm and block the relaxation). `flat_writes` /
+    /// `flat_borrows` are the nested places `check_nested` already
+    /// collected for `S`.
+    fn try_relax_nested(
+        &mut self,
+        stmt: &Stmt,
+        i: usize,
+        stmts: &[Stmt],
+        live: &HashMap<String, BorrowBind>,
+        b: &BorrowBind,
+        flat_writes: &[Place],
+        flat_borrows: &[(Place, bool)],
+    ) -> bool {
+        let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) else {
+            return false;
+        };
+        // (R1) Last use of this generation is inside S.
+        let (from, to) = Self::release_window(stmts, b);
+        if dseg.last_use_in_list(list, &b.name, from, to) != Some(i) {
+            return false;
+        }
+        // (R3) Enclosing context approved `b` (top list is free).
+        if !self.in_cur_approval(&b.name) {
+            return false;
+        }
+        // (R2) Bypass: no conflicting write/borrow after S in this
+        // list. A collected place whose root is a borrow-typed param
+        // also counts (params' targets are unproven — D5-L5).
+        {
+            let mut tw: Vec<Place> = Vec::new();
+            let mut tb: Vec<(Place, bool)> = Vec::new();
+            if self
+                .collect_conflict_places_in_list(&stmts[i + 1..], live, &mut tw, &mut tb)
+                .is_err()
+            {
+                return false;
+            }
+            let param_root = |p: &Place| self.param_borrows.contains_key(&p.root);
+            if tw.iter().any(|w| b.target.overlaps(w) || param_root(w)) {
+                return false;
+            }
+            if tb.iter().any(|(p, _)| b.target.overlaps(p) || param_root(p)) {
+                return false;
+            }
+        }
+        // (per-arm) Arms of S; loops / non-branch statements have
+        // none and are never relaxed.
+        let arms = Self::branch_arms(stmt);
+        if arms.is_empty() {
+            return false;
+        }
+        // Flat conflicting count (the caller's collection).
+        let mut flat_conflict = 0usize;
+        for w in flat_writes {
+            if b.target.overlaps(w) {
+                flat_conflict += 1;
+            }
+        }
+        for (p, _) in flat_borrows {
+            if b.target.overlaps(p) {
+                flat_conflict += 1;
+            }
+        }
+        if flat_conflict == 0 {
+            return false;
+        }
+        let mut arm_conflict = 0usize;
+        let mut arm_ids: Vec<crate::dseg::ListId> = Vec::new();
+        for (arm_stmts, tail) in &arms {
+            let Some(arm_id) = dseg.list_id_of(arm_stmts.as_ptr()) else {
+                return false;
+            };
+            arm_ids.push(arm_id);
+            let mut aw: Vec<Place> = Vec::new();
+            let mut ab: Vec<(Place, bool)> = Vec::new();
+            if self
+                .collect_conflict_places_in_list(arm_stmts, live, &mut aw, &mut ab)
+                .is_err()
+            {
+                return false;
+            }
+            if let Some(t) = tail {
+                if self
+                    .collect_conflict_places_in_expr(t, live, &mut aw, &mut ab)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            let mut this_arm = 0usize;
+            for w in &aw {
+                if b.target.overlaps(w) {
+                    this_arm += 1;
+                }
+            }
+            for (p, _) in &ab {
+                if b.target.overlaps(p) {
+                    this_arm += 1;
+                }
+            }
+            arm_conflict += this_arm;
+            if this_arm > 0 {
+                // The arm must hold a (pre-rebind) use of `b`
+                // covering the write; otherwise the write executes
+                // on a path where `b` is unreleased.
+                let to_a = rebind_indices(arm_stmts, &b.name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(arm_stmts.len());
+                if dseg.last_use_in_list(arm_id, &b.name, 0, to_a).is_none() {
+                    return false;
+                }
+            }
+        }
+        if arm_conflict != flat_conflict {
+            return false;
+        }
+        for arm_id in arm_ids {
+            self.arm_approval
+                .entry(arm_id)
+                .or_default()
+                .insert(b.name.clone());
+        }
+        true
+    }
+
     fn check_nested(
-        &self,
+        &mut self,
         stmt: &Stmt,
         i: usize,
         stmts: &[Stmt],
@@ -4735,14 +4998,27 @@ impl<'a> BorrowPass<'a> {
             if !self.is_live_at(stmts, b, i) {
                 continue;
             }
-            for w in &writes {
-                if b.target.overlaps(w) {
-                    return Err(self.lower_err(format!(
-                        "in fn '{}': cannot write `{}` inside a loop / branch while borrow `{}` is live across it (M4: the borrow is used inside or after this statement)",
-                        self.fname,
-                        w.display(),
-                        b.name
-                    )));
+            let has_write = writes.iter().any(|w| b.target.overlaps(w));
+            let has_borrow = borrows.iter().any(|(p, _)| b.target.overlaps(p));
+            if !has_write && !has_borrow {
+                continue;
+            }
+            // D5: an in-arm release may cover this conflict — the
+            // inner per-statement checks validate the ordering
+            // inside each arm. Otherwise reject exactly as before.
+            if self.try_relax_nested(stmt, i, stmts, live, b, &writes, &borrows) {
+                continue;
+            }
+            if has_write {
+                for w in &writes {
+                    if b.target.overlaps(w) {
+                        return Err(self.lower_err(format!(
+                            "in fn '{}': cannot write `{}` inside a loop / branch while borrow `{}` is live across it (M4: the borrow is used inside or after this statement)",
+                            self.fname,
+                            w.display(),
+                            b.name
+                        )));
+                    }
                 }
             }
             for (p, _m) in &borrows {
@@ -4788,7 +5064,7 @@ impl<'a> BorrowPass<'a> {
     /// All pre-statement validation + conflict checks for statement
     /// `i` of `stmts`, against the borrows live at entry to it.
     fn check_stmt(
-        &self,
+        &mut self,
         stmt: &Stmt,
         i: usize,
         stmts: &[Stmt],
@@ -4803,6 +5079,22 @@ impl<'a> BorrowPass<'a> {
         }
         if let Stmt::Assign { target, .. } = stmt {
             self.check_assign(target, i, stmts, live)?;
+        }
+        // D5: loop-carried rebind — a rebind of a borrow binding
+        // declared outside an enclosing loop, inside the loop body.
+        // The old generation cannot be released soundly inside the
+        // loop (D0 l_g stays rejected; see DESIGN.md §D5.6).
+        if let Stmt::Assign {
+            target: AssignTarget::Path(n),
+            value: Expr::Ref { .. },
+        } = stmt
+        {
+            if (live.contains_key(n) || self.borrow_names.contains(n)) && self.in_loop_entry(n) {
+                return Err(self.lower_err(format!(
+                    "in fn '{}': cannot rebind borrow `{}` inside a loop body: the binding is declared outside the loop (D5: loop-carried rebind of an outer borrow; the old generation cannot be released soundly inside the loop)",
+                    self.fname, n
+                )));
+            }
         }
         if let Stmt::Let {
             name: _,
@@ -4854,13 +5146,24 @@ impl<'a> BorrowPass<'a> {
                 self.process_list(stmts, live, loop_depth)?;
             }
             Expr::Loop(body) => {
-                self.process_list(body, live, loop_depth + 1)?;
+                // D5: names live at entry are outer borrows for this
+                // body — never released (or rebound) inside it.
+                self.loop_entry.push(live.keys().cloned().collect());
+                let r = self.process_list(body, live, loop_depth + 1);
+                self.loop_entry.pop();
+                r?;
             }
             Expr::While { body, .. } => {
-                self.process_list(body, live, loop_depth + 1)?;
+                self.loop_entry.push(live.keys().cloned().collect());
+                let r = self.process_list(body, live, loop_depth + 1);
+                self.loop_entry.pop();
+                r?;
             }
             Expr::For { body, .. } => {
-                self.process_list(body, live, loop_depth + 1)?;
+                self.loop_entry.push(live.keys().cloned().collect());
+                let r = self.process_list(body, live, loop_depth + 1);
+                self.loop_entry.pop();
+                r?;
             }
             Expr::Call { func, args } => {
                 self.process_expr(func, live, loop_depth)?;
@@ -5194,8 +5497,18 @@ impl<'a> BorrowPass<'a> {
     /// statement `i`). No release is emitted after the last
     /// statement of the list or after a `return`: the borrow dies
     /// there anyway.
+    /// D5: emit `!r;` (and `&mut`-cell copy-backs) after statement
+    /// `i` for borrows whose release point is here. The DECISION is
+    /// dseg-driven when the table is present (see
+    /// `is_release_point_for`); the emission is unchanged (rebind
+    /// skip, copy-back before `!r;`, `(created, name)` order — the
+    /// same sort on every path, so join release order is
+    /// consistent). Names already released inside this statement's
+    /// subtree (`released_below`) and loop-entry names are never
+    /// released here. `&mut self`: emitted releases are recorded
+    /// into `released_below` for the enclosing list.
     fn emit_releases(
-        &self,
+        &mut self,
         i: usize,
         stmts: &[Stmt],
         live: &mut HashMap<String, BorrowBind>,
@@ -5209,10 +5522,38 @@ impl<'a> BorrowPass<'a> {
         }
         let mut to_release: Vec<BorrowBind> = live
             .values()
-            .filter(|b| b.created_here)
-            .filter(|b| match self.last_use_of(stmts, b) {
-                Some(j) => j == i,
-                None => b.created == i,
+            .filter(|b| {
+                if self.released_below.contains(&b.name) {
+                    return false;
+                }
+                if self.in_loop_entry(&b.name) {
+                    return false;
+                }
+                if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+                    if self.is_release_point_for(stmts, b, i) {
+                        return true;
+                    }
+                    // Unused borrow: no use of this generation in
+                    // the list — released right after its creation,
+                    // as before (an entry borrow never releases
+                    // here: its release belongs to an enclosing
+                    // list).
+                    if b.created_here {
+                        let (from, to) = Self::release_window(stmts, b);
+                        if dseg.last_use_in_list(list, &b.name, from, to).is_none()
+                            && b.created == i
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                // Fallback (no table / unmapped list): the old rule.
+                b.created_here
+                    && match self.last_use_of_scan(stmts, b) {
+                        Some(j) => j == i,
+                        None => b.created == i,
+                    }
             })
             .cloned()
             .collect();
@@ -5236,6 +5577,9 @@ impl<'a> BorrowPass<'a> {
             }
             out.push(Stmt::Release(b.name.clone()));
             live.remove(&b.name);
+            // D5: the enclosing list must not release this name
+            // again after the statement that owns this list.
+            self.released_below.insert(b.name.clone());
         }
         Ok(())
     }
@@ -5274,6 +5618,38 @@ impl<'a> BorrowPass<'a> {
         let lookup = orig.clone();
         let mut out: Vec<Stmt> = Vec::with_capacity(orig.len() + 4);
         let mut live_here: HashMap<String, BorrowBind> = live_entry.clone();
+        // D5: entry borrows were not created in THIS list — clear
+        // the flag on the clones (the D4 quirk: clones kept
+        // `created_here = true`, so a nested list could release an
+        // outer borrow at a coincidental index). `created_here` now
+        // means "created in the list currently being processed".
+        // `last_use_of` (checks) still reads `created` as before,
+        // so check semantics are unchanged (D4).
+        for b in live_here.values_mut() {
+            b.created_here = false;
+        }
+        // D5: approval set for this list: the enclosing branch's
+        // recorded approval for this list id, if any. A list with no
+        // entry gets an empty set (approval never inherits across a
+        // branch boundary); the top list (no owner in the table)
+        // keeps `None` (unrestricted); unmapped lists get an empty
+        // set (D5-L3). Restored on exit.
+        let saved_approval = self.cur_approval.take();
+        self.cur_approval = match self.cur_list {
+            Some(id) => {
+                let is_top = self
+                    .dseg
+                    .as_ref()
+                    .map(|d| !d.cfg.list_owner.contains_key(&id))
+                    .unwrap_or(false);
+                if is_top {
+                    None
+                } else {
+                    Some(self.arm_approval.get(&id).cloned().unwrap_or_default())
+                }
+            }
+            None => Some(HashSet::new()),
+        };
         // DEF-RSA-PUSH-WHILE-SHARED-LIVE (muse 36344) and
         // DEF-RSA-PUSH-WHILE-MUT-LIVE (muse 36408): borrows
         // created inside this list must not leak past it.
@@ -5281,6 +5657,10 @@ impl<'a> BorrowPass<'a> {
         let seen_mut_mark = self.seen_mut.len();
         for (i, mut stmt) in orig.into_iter().enumerate() {
             self.check_stmt(&stmt, i, &lookup, &live_here, loop_depth)?;
+            // D5: releases inside this statement's subtree are
+            // recorded separately; `emit_releases` consults them
+            // (no double release) and they merge upward after.
+            let saved_released = std::mem::take(&mut self.released_below);
             let mut pre: Vec<Stmt> = Vec::new();
             let mut post: Vec<Stmt> = Vec::new();
             self.transform_stmt(&mut stmt, i, &mut live_here, loop_depth, &mut pre, &mut post)?;
@@ -5288,10 +5668,14 @@ impl<'a> BorrowPass<'a> {
             out.push(stmt);
             out.append(&mut post);
             self.emit_releases(i, &lookup, &mut live_here, &mut out)?;
+            let cur_released = std::mem::take(&mut self.released_below);
+            self.released_below = saved_released;
+            self.released_below.extend(cur_released);
         }
         self.seen_shared.truncate(seen_mark);
         self.seen_mut.truncate(seen_mut_mark);
         self.cur_list = saved_list;
+        self.cur_approval = saved_approval;
         *stmts = out;
         Ok(())
     }
@@ -5425,6 +5809,13 @@ fn desugar_borrows(
         seen_mut: Vec::new(),
         dseg: Some(dseg_table),
         cur_list: None,
+        // D5: loop-entry stack, per-arm approval, current approval
+        // (top list: unrestricted), released-in-subtree set — all
+        // start empty; `process_list` maintains them.
+        loop_entry: Vec::new(),
+        arm_approval: HashMap::new(),
+        cur_approval: None,
+        released_below: HashSet::new(),
     };
     let live_entry: HashMap<String, BorrowBind> = HashMap::new();
     pass.process_list(&mut f.body, &live_entry, 0)

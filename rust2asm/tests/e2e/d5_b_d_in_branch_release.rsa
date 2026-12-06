@@ -1,0 +1,15 @@
+// D5 (muse 36965): D0 B-d — borrow created outside, used inside one arm,
+// write to its target later in the SAME arm. Rust-NLL-legal; D5 accepts
+// by placing `!r;` inside the arm before `x = 1` (in-branch release).
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        println!("{}", *r);
+        x = 1;
+    }
+    return 0;
+}
+fn main() -> i32 {
+    return f(true);
+}
