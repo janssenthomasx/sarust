@@ -8,6 +8,7 @@
 pub mod ast;
 pub mod attr;
 pub mod driver;
+pub mod dseg;
 pub mod error;
 pub mod lexer;
 pub mod lower;
