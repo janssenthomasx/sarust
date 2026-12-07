@@ -9561,6 +9561,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_call_result_borrow_field_target() {
+        // D10 Step 5 audit (muse 38375): a call-result borrow stored
+        // into a non-trackable target (field / index / deref) keeps the
+        // D8 rejection -- the BorrowPass cannot track a borrow stored
+        // into a field (Step 2 2a design). The pre-check fires before
+        // any type check, so the shape is rejected even though the
+        // assignment itself is type-mismatched (p.a is i32).
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn f(m: &mut i32) -> &mut i32 { return m; } fn main() -> i32 { let mut p = Pair { a: 1, b: 2 }; let mut x: i32 = 5; p.a = f(&mut x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "returns a borrow of parameter `m` (argument `&mut x`); call-result borrows are not tracked yet (D8)"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn bare_call_result_borrow_discarded_lowers() {
         // D8 positive control: a bare statement call discards the
         // borrow result, so there is no binding to dangle and the
@@ -9867,6 +9888,27 @@ mod tests {
                 .contains("has no SLA mapping in the M2 second step"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn call_result_borrow_slice_annotation_chain_lowers() {
+        // D10 Step 5 (muse 38375, DESIGN 2 Step 5): the slice/ptr
+        // annotation-form sound variant -- a call-result borrow flowing
+        // through a helper (return first(v) in g, 2e param-rooted
+        // + Step 3 Path relax) carries the origin annotation on both
+        // signatures. No &[u8] value can be built in main (D10-L25),
+        // so the verdict-level evidence is lowering + the Zig check,
+        // not a run.
+        let f = parse_source(
+            "fn first(v: &[u8]) -> &[u8] { return v; } fn g(v: &[u8]) -> &[u8] { return first(v); } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(
+            sla.contains("fn first(v: &[u8]) -> &[u8][v] {"),
+            "{sla}"
+        );
+        assert!(sla.contains("fn g(v: &[u8]) -> &[u8][v] {"), "{sla}");
     }
 
     #[test]
