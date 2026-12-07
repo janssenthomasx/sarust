@@ -1769,6 +1769,12 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
         // Str the same way (M4 s05f: a &String value is the Str view).
         "String" | "&str" | "&String" => Ok("Str".to_string()),
         "char" => Ok("i32".to_string()),
+        // D10 Step 4 (muse 38375, Q5): the slice type `[u8]` maps to SLA
+        // `[u8]` — the only slice type with a mapping, because the Zig
+        // v1 borrow-annotation contract accepts only `&[u8]` / `&ptr`
+        // returns. Other `[T]` still have no mapping (they fail at
+        // `resolve_name` below, as before).
+        "[u8]" => Ok("[u8]".to_string()),
         // M4: borrow types lower to SLA `&T` (SLA `&` covers read and
         // write; there is no `&mut` in SLA — the P07/P08 checks that
         // tell them apart live in the frontend borrow pass).
@@ -7762,6 +7768,29 @@ fn desugar_borrows(
     pass.process_list(&mut f.body, &live_entry, 0)
 }
 
+/// D10 Step 4 (muse 38375, Q1=A): the `-> &T[p]` annotation suffix for a
+/// function whose summary pins its returned borrow to a single
+/// parameter. Only the Zig v1 contract forms `&[u8]` / `&ptr` are
+/// annotated; every other borrow return stays bare. Returns `None`
+/// when no annotation applies.
+fn ret_borrow_annotation(
+    f: &FnItem,
+    mangled: &str,
+    ret_ty: &str,
+    cx: &Cx,
+) -> Option<String> {
+    if ret_ty != "&[u8]" && ret_ty != "&ptr" {
+        return None;
+    }
+    let summary = cx.fn_summaries.get(mangled)?;
+    if !summary.returns_borrow {
+        return None;
+    }
+    let j = summary.return_origin?;
+    let name = &f.params.get(j)?.name;
+    Some(format!("[{name}]"))
+}
+
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
@@ -7807,6 +7836,14 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     };
     s.push_str(" -> ");
     s.push_str(&ret_ty);
+    // D10 Step 4 (muse 38375, 4a/4b + Q1=A): emit the `-> &T[p]`
+    // borrow annotation only when the summary pins the returned borrow
+    // to a single parameter AND the mapped return type is one of the
+    // Zig v1 contract forms (`&[u8]` / `&ptr`). Scalar borrows
+    // (`&i32`, `&Pair`, ...) and `Str` returns stay bare.
+    if let Some(ann) = ret_borrow_annotation(f, mangled, &ret_ty, cx) {
+        s.push_str(&ann);
+    }
     s.push_str(" {\n");
     let in_main = mangled == "main";
     for stmt in &f.body {
@@ -9735,6 +9772,99 @@ mod tests {
         assert!(
             e.to_string()
                 .contains("cannot return a borrow: borrows cannot escape"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn ret_borrow_annotation_slice_u8_emitted() {
+        // D10 Step 4 (muse 38375, 4a/4b + Q5): a `&[u8]` return pinned
+        // to a parameter emits `-> &[u8][v]` — the only annotation form
+        // reachable from rsa (Q1=A; the Zig v1 contract accepts only
+        // `&[u8]` / `&ptr`).
+        let f = parse_source(
+            "fn first(v: &[u8]) -> &[u8] { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("-> &[u8][v]"), "{sla}");
+    }
+
+    #[test]
+    fn ret_borrow_annotation_scalar_stays_bare() {
+        // D10 Step 4 (muse 38375, Q1=A): scalar borrow returns stay
+        // bare — `&i32` never takes an annotation, even when the
+        // summary pins the origin (the Zig v1 contract accepts only
+        // `&[u8]` / `&ptr`).
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn first(p: &Pair) -> &i32 { let r = &p.a; return r; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("-> &i32 {"), "{sla}");
+        assert!(!sla.contains("-> &i32["), "{sla}");
+    }
+
+    #[test]
+    fn ret_borrow_annotation_mut_slice_u8_emitted() {
+        // D10 Step 4 (muse 38375, Q5): `&mut [u8]` maps to SLA `&[u8]`
+        // (SLA `&` covers read and write; no `&mut` in SLA), so it
+        // takes the same annotation as `&[u8]`.
+        let f = parse_source(
+            "fn first(v: &mut [u8]) -> &mut [u8] { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("-> &[u8][v]"), "{sla}");
+    }
+
+    #[test]
+    fn ret_borrow_annotation_vec_u8_unmapped() {
+        // D10 Step 4 (muse 38375, Q5): `&Vec<u8>` has no SLA mapping
+        // (generic under a borrow is rejected by the M2 first slice),
+        // so it can never be an annotation form — it fails at `map_ty`
+        // before any annotation decision.
+        let f = parse_source(
+            "fn get_vec(v: &Vec<u8>) -> &Vec<u8> { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("has no SLA mapping in the M2 first slice"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn ret_borrow_annotation_slice_i32_unmapped() {
+        // D10 Step 4 (muse 38375, Q5): only `[u8]` maps among slice
+        // types — `&[i32]` still has no SLA mapping.
+        let f = parse_source(
+            "fn first(v: &[i32]) -> &[i32] { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("has no SLA mapping in the M2 second step"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn ret_borrow_annotation_raw_ptr_unmapped() {
+        // D10 Step 4 (muse 38375, Q5): raw pointers have no SLA
+        // mapping, so the `&ptr` annotation form is unreachable from
+        // rsa in v1.
+        let f = parse_source(
+            "fn get_ptr(v: *const u8) -> *const u8 { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("has no SLA mapping in the M2 second step"),
             "{e}"
         );
     }
