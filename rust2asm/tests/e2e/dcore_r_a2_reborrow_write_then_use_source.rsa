@@ -1,0 +1,13 @@
+// D-core (r_a2): reborrow `s = &mut *r`, write through `s`, read `s`,
+// then use the source `r` once `s` is dead. NLL-legal; D0 AFTER-D accept.
+// Expect: lowers, builds, runs rc=0, out=[s=9|x=1|].
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    println!("s={}", *s);
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}

@@ -2588,6 +2588,46 @@ impl DsegTable {
         last
     }
 
+    /// D-core (r_a2): first statement index in `list` that uses
+    /// borrow `name` at or after `at_or_after`, within [`from`, `to`)
+    /// — the mirror of `last_use_in_list` for the reborrow write
+    /// exemption in `check_assign`. Same name-union, owner-link and
+    /// tail-use (head-statement) semantics as `last_use_in_list`;
+    /// `None` when the name has no use at or after the point in the
+    /// window.
+    pub fn first_use_in_list(
+        &self,
+        list: ListId,
+        name: &str,
+        from: usize,
+        to: usize,
+        at_or_after: usize,
+    ) -> Option<usize> {
+        let mut first = None;
+        let consider = |idx: usize, first: &mut Option<usize>| {
+            if idx >= from && idx < to && idx >= at_or_after && first.map_or(true, |f| idx < f) {
+                *first = Some(idx);
+            }
+        };
+        for id in self.uk.gens_of(name) {
+            for &(block, stmt) in &self.uk.use_points[id.0] {
+                if let Some(idx) = self.index_in_list(list, block, stmt) {
+                    consider(idx, &mut first);
+                }
+            }
+        }
+        for tu in &self.uk.tail_uses {
+            if self.uk.borrows[tu.id.0].name != name {
+                continue;
+            }
+            let (hblock, hstmt) = tu.head;
+            if let Some(idx) = self.index_in_list(list, hblock, hstmt) {
+                consider(idx, &mut first);
+            }
+        }
+        first
+    }
+
     /// D5: is the point after statement `(list, idx)` a sound release
     /// point for borrow `name` in generation window [`from`, `to`)?
     /// True iff (1) the last use of `name` in this list (within the
@@ -4249,5 +4289,65 @@ mod tests_d6 {
         );
         // `&mut *r` resolves through `r`'s target: the gate sees `v`.
         assert_eq!(escaping_displays(&table, &item.body), vec!["v".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod tests_dcore {
+    use super::*;
+    use crate::ast::{FnItem, Item};
+    use crate::parser::parse_source;
+
+    fn table_of(src: &str, fname: &str) -> (FnItem, DsegTable) {
+        let parsed = parse_source(src).expect("parse test fn");
+        let item = parsed
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Fn(f) if f.name == fname => Some(f.clone()),
+                _ => None,
+            })
+            .expect("fn");
+        let params = param_borrows_of(&item);
+        let table = DsegTable::analyze(&item.body, &params);
+        (item, table)
+    }
+
+    #[test]
+    fn first_use_in_list_finds_earliest() {
+        // r_a2 shape: 0 let x, 1 let r, 2 let s, 3 *s=9, 4 println *s,
+        // 5 *r=1, 6 println x, 7 return.
+        let (item, table) = table_of(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; println!(\"{}\", *s); *r = 1; println!(\"{}\", x); return 0; }",
+            "main",
+        );
+        let list = table
+            .list_id_of(item.body.as_ptr())
+            .expect("top list mapped");
+        // `r` is first used at-or-after 3 by the assign target `*r = 1` (5).
+        assert_eq!(table.first_use_in_list(list, "r", 1, 8, 3), Some(5));
+        assert_eq!(table.first_use_in_list(list, "r", 1, 8, 5), Some(5));
+        assert_eq!(table.first_use_in_list(list, "r", 1, 8, 6), None);
+        // `s` is first used at-or-after 3 by the write itself (3).
+        assert_eq!(table.first_use_in_list(list, "s", 2, 8, 3), Some(3));
+        assert_eq!(table.first_use_in_list(list, "s", 2, 8, 4), Some(4));
+        assert_eq!(table.first_use_in_list(list, "s", 2, 8, 5), None);
+        // Unknown name: no use.
+        assert_eq!(table.first_use_in_list(list, "q", 0, 8, 0), None);
+    }
+
+    #[test]
+    fn first_use_in_list_stops_at_rebind() {
+        let (item, table) = table_of(
+            "fn main() { let mut x = 0; let mut y = 1; let r = &x; let a = *r; r = &y; let b = *r; }",
+            "main",
+        );
+        let list = table
+            .list_id_of(item.body.as_ptr())
+            .expect("top list mapped");
+        // The rebind at 4 ends generation 0: `to` = 4, so the use at
+        // 5 does not count for the first generation's window.
+        assert_eq!(table.first_use_in_list(list, "r", 2, 4, 0), Some(3));
+        assert_eq!(table.first_use_in_list(list, "r", 2, 4, 4), None);
     }
 }

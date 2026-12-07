@@ -3020,6 +3020,12 @@ struct BorrowBind {
     /// Created in the statement list currently being processed (so
     /// this list owns its release); false for borrows live at entry.
     created_here: bool,
+    /// Reborrow source, if this binding was created as `&*w` /
+    /// `&mut *w` (or through a field / index of a reborrow): the live
+    /// borrow it suspends while it lives. D-core (r_a2): a write
+    /// through this reborrow may exempt its source from the
+    /// write-vs-live check in `check_assign`.
+    reborrow_of: Option<String>,
 }
 
 /// Root local name of a Path / Field / Index / Deref chain, if any.
@@ -3201,6 +3207,32 @@ fn last_use_in_range(stmts: &[Stmt], name: &str, from: usize, to: usize) -> Opti
         }
     }
     last
+}
+
+/// First statement index in `stmts[from..to]` that uses `name` at or
+/// after `at_or_after`, stopping at the first rebind of `name` (uses
+/// past a rebind belong to the next generation, not this one).
+/// D-core mirror of `last_use_in_range`, for the reborrow write
+/// exemption (`check_assign`).
+fn first_use_in_range(
+    stmts: &[Stmt],
+    name: &str,
+    from: usize,
+    to: usize,
+    at_or_after: usize,
+) -> Option<usize> {
+    for (i, s) in stmts.iter().enumerate().take(to).skip(from) {
+        // As in `last_use_in_range`: a rebind at `from` is this
+        // generation's own creation, not a boundary — only a LATER
+        // rebind ends the generation.
+        if i != from && stmt_rebinds_name(s, name) {
+            break;
+        }
+        if i >= at_or_after && stmt_uses_name(s, name) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Statement indices where `name` is rebound, in order.
@@ -4101,6 +4133,94 @@ impl<'a> BorrowPass<'a> {
         last_use_in_range(stmts, &b.name, b.created, to)
     }
 
+    /// First statement index in `stmts` that uses borrow `b` at or
+    /// after `at_or_after`, over this generation only (from its
+    /// creation to its next rebind). D-core mirror of `last_use_of`:
+    /// consults the per-function dseg table when the current list
+    /// is mapped, otherwise falls back to the list scan.
+    fn first_use_at_or_after(
+        &self,
+        stmts: &[Stmt],
+        b: &BorrowBind,
+        at_or_after: usize,
+    ) -> Option<usize> {
+        let to = rebind_indices(stmts, &b.name)
+            .iter()
+            .find(|&&j| j > b.created)
+            .copied()
+            .unwrap_or(stmts.len());
+        if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+            return dseg.first_use_in_list(list, &b.name, b.created, to, at_or_after);
+        }
+        first_use_in_range(stmts, &b.name, b.created, to, at_or_after)
+    }
+
+    /// D-core (r_a2): does a write through reborrow `w` at statement
+    /// `i` exempt the borrow `b` on `w`'s reborrow chain from the
+    /// write-vs-live conflict? Yes iff (a) `w` is used after this
+    /// statement — the write is not `w`'s last use, so the reborrow
+    /// provably outlives it — and (b) `b`'s next use at or after this
+    /// statement comes strictly after the last use of every chain
+    /// member from `w` down to `b`'s child, so `b` is only used again
+    /// once the whole reborrow chain is dead (its region was
+    /// suspended while the chain lived). Without (a) the write would
+    /// be the reborrow's own last use and D0 R-a keeps rejecting
+    /// (D-core-L1: a write-through does not end the reborrow for
+    /// this check).
+    fn reborrow_write_exempts(
+        &self,
+        stmts: &[Stmt],
+        live: &HashMap<String, BorrowBind>,
+        w: &BorrowBind,
+        b: &BorrowBind,
+        i: usize,
+    ) -> bool {
+        // Chain members from `w` down to `b`'s child; `b` itself is
+        // the end of the chain. A cycle (invalid code) or a member
+        // missing from `live` / with no use at all stops the walk
+        // conservatively (no exemption).
+        let mut max_last: Option<usize> = None;
+        let mut cur: Option<String> = Some(w.name.clone());
+        let mut seen = std::collections::HashSet::new();
+        let mut found = false;
+        while let Some(name) = cur {
+            if name == b.name {
+                found = true;
+                break;
+            }
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            let Some(m) = live.get(&name) else {
+                return false;
+            };
+            let Some(l) = self.last_use_of(stmts, m) else {
+                return false;
+            };
+            max_last = Some(max_last.map_or(l, |p: usize| p.max(l)));
+            cur = m.reborrow_of.clone();
+        }
+        if !found {
+            return false;
+        }
+        let Some(lw) = self.last_use_of(stmts, w) else {
+            return false;
+        };
+        if lw <= i {
+            return false;
+        }
+        let Some(max_last) = max_last else {
+            return false;
+        };
+        // (b): `b`'s next use at or after this statement must come
+        // strictly after the chain's last use. No later use at all
+        // means no conflict anyway (the plain check already passes).
+        match self.first_use_at_or_after(stmts, b, i) {
+            None => true,
+            Some(f) => f > max_last,
+        }
+    }
+
     /// Is borrow `b` used at or after statement `i` (so it is live
     /// across statement `i`)?
     fn is_live_at(&self, stmts: &[Stmt], b: &BorrowBind, i: usize) -> bool {
@@ -4225,6 +4345,7 @@ impl<'a> BorrowPass<'a> {
                                         cell: None,
                                         created: 0,
                                         created_here: true,
+                                        reborrow_of: reborrow_source(inner, &scope),
                                     },
                                 );
                             }
@@ -4522,6 +4643,17 @@ impl<'a> BorrowPass<'a> {
                 }
                 if !b.target.overlaps(&tp) {
                     continue;
+                }
+                // D-core (r_a2): a write through a reborrow does not
+                // conflict with a borrow on its reborrow chain while
+                // that borrow is suspended — see
+                // `reborrow_write_exempts` for the exact conditions.
+                if let Some(wname) = written_through.as_ref() {
+                    if let Some(w) = live.get(wname) {
+                        if self.reborrow_write_exempts(stmts, live, w, b, i) {
+                            continue;
+                        }
+                    }
                 }
                 match self.last_use_of(stmts, b) {
                     Some(j) if j > i => {
@@ -5346,6 +5478,14 @@ impl<'a> BorrowPass<'a> {
                             } else {
                                 self.seen_mut.push((name.clone(), place.clone()));
                             }
+                            // D-core (r_a2): record the reborrow
+                            // source (if any) from the final init
+                            // (after the cell rewrite: a cell-backed
+                            // borrow has no reborrow source).
+                            let reborrow_of = match &init_e {
+                                Expr::Ref { inner, .. } => reborrow_source(inner, live),
+                                _ => None,
+                            };
                             let bind = BorrowBind {
                                 name: name.clone(),
                                 mutable: m,
@@ -5353,6 +5493,7 @@ impl<'a> BorrowPass<'a> {
                                 cell: cell_opt,
                                 created: i,
                                 created_here: true,
+                                reborrow_of,
                             };
                             self.borrow_names.insert(name.clone());
                             live.insert(name.clone(), bind);
@@ -5448,6 +5589,13 @@ impl<'a> BorrowPass<'a> {
                         } else {
                             self.seen_mut.push((tname.clone(), place.clone()));
                         }
+                        // D-core (r_a2): as for a creation (see
+                        // above); the final value (after the cell
+                        // rewrite) carries the Ref, if any.
+                        let reborrow_of = match &*value {
+                            Expr::Ref { inner, .. } => reborrow_source(inner, live),
+                            _ => None,
+                        };
                         let bind = BorrowBind {
                             name: tname.clone(),
                             mutable: m,
@@ -5455,6 +5603,7 @@ impl<'a> BorrowPass<'a> {
                             cell: cell_opt,
                             created: i,
                             created_here: true,
+                            reborrow_of,
                         };
                         self.borrow_names.insert(tname.clone());
                         live.insert(tname, bind);
@@ -7301,6 +7450,63 @@ mod tests {
         .unwrap();
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("&(*r)"), "{sla}");
+    }
+
+    #[test]
+    fn reborrow_write_then_use_source_lowers() {
+        // D-core (r_a2): `*s = 9` through the reborrow, `s` read
+        // after, then `*r = 1` once `s` is dead. The write through
+        // `s` exempts its source `r` (D-core rule); the .sla releases
+        // `s` after the print and `r` after the assign.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; println!(\"{}\", *s); *r = 1; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("&(*r)"), "{sla}");
+        let w = sla.find("*s = 9").expect("write through s");
+        let rs = sla.find("!s;").expect("release s");
+        let ra = sla.find("*r = 1").expect("assign through r");
+        let rr = sla.find("!r;").expect("release r");
+        assert!(w < rs && rs < ra && ra < rr, "{sla}");
+    }
+
+    #[test]
+    fn rejects_reborrow_write_then_use_source_without_later_use() {
+        // D-core-L1 / D0 R-a: the write through `s` IS `s`'s last
+        // use, so the source exemption does not apply and the
+        // `*r = 1` still rejects.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; *r = 1; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("borrow `r` is still live"), "{e}");
+    }
+
+    #[test]
+    fn rejects_use_of_source_while_reborrow_live() {
+        // `*r = 1` while `s` is still used after: the source's next
+        // use comes before the reborrow's last use, so no exemption.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; *r = 1; println!(\"{}\", *s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("still live"), "{e}");
+    }
+
+    #[test]
+    fn rejects_same_statement_use_of_source_through_reborrow() {
+        // `*s = *r;` uses the source in the same statement as the
+        // write through its reborrow: no exemption (same-statement
+        // use + write stays loud).
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = *r; println!(\"{}\", *s); *r = 1; return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("still live"), "{e}");
     }
 
     #[test]
