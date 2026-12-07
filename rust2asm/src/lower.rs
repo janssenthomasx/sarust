@@ -26,10 +26,11 @@
 //!   sla/corpus/demos/basic/381_coprime_sum and the preview probes
 //!   (`probe_fmt` prints `fact(10)=3628800` / `a=5 b=6`, rc=0).
 //! - `std::env::args().count()`: hand-lowered to `rsa_args_count()`,
-//!   which reads `sa_env_args_json()` and counts `"` pairs (argc =
-//!   quotes/2); proven by preview/probe_args2 (argc=3 with two args,
-//!   argc=1 with none, rc=0). An argument containing a literal `"`
-//!   would miscount (JSON escaping) — registered M2 follow-up.
+//!   which calls the `sla_env_argc()` runtime primitive directly
+//!   (cxxvi: the old body counted `"` pairs in `sa_env_args_json()`,
+//!   argc = quotes/2, and silently miscounted arguments containing a
+//!   literal `"`; proven by preview/probe_args2 (argc=3 with two args,
+//!   argc=1 with none, rc=0) and by sala-example quoted-arg runs.
 //! - `main() -> i32` return value is the process exit code.
 //! - `format!` output is a `String`; printing a `String` variable needs
 //!   the `STRING_BUF_AS_STR` macro, which only arrives with
@@ -54,17 +55,7 @@ use std::path::PathBuf;
 
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
 const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
-    let buf = sla_env_args_json();
-    let n = sla_env_buffer_len(buf);
-    let owner = EnvBuffer { raw: buf };
-    let view = sla_env_buffer_data(&owner);
-    let i: u64 = 0;
-    let quotes: u64 = 0;
-    while i < n {
-        if view[i] == 34 { quotes = quotes + 1; };
-        i = i + 1;
-    }
-    return quotes / 2;
+    return sla_env_argc();
 }
 "#;
 
@@ -9121,6 +9112,13 @@ mod tests {
         assert!(sla.contains("@import \"sla_std/wrap/env.sla\""), "{sla}");
         assert!(sla.contains("fn rsa_args_count() -> u64"), "{sla}");
         assert!(sla.contains("let argc = rsa_args_count();"), "{sla}");
+        // cxxvi: count comes straight from the argc primitive; the old
+        // quote-counting body (quotes/2 over sla_env_args_json) silently
+        // miscounted arguments containing a literal quote.
+        assert!(sla.contains("return sla_env_argc();"), "{sla}");
+        assert!(!sla.contains("sla_env_args_json()"), "{sla}");
+        assert!(!sla.contains("quotes / 2"), "{sla}");
+        assert!(!sla.contains("== 34"), "{sla}");
     }
 
     #[test]
