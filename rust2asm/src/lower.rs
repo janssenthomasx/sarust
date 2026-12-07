@@ -6040,9 +6040,12 @@ impl FnSummary {
 }
 
 /// D8: what a local name may alias. `None` = no source (an owned
-/// value, a literal, a call result with no single origin);
-/// `Ambiguous` = the name was bound from two different sources, so it
-/// may alias any borrow parameter (the conservative direction);
+/// value, a literal, a call result known not to return a borrow, or a
+/// call to a callee with no summary);
+/// `Ambiguous` = the name was bound from two different sources, or
+/// from a borrow-returning call / method call with no single origin
+/// (D10 Step 1a), so it may alias any borrow parameter (the
+/// conservative direction);
 /// `Param(i)` = the value derives from parameter i.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AliasSrc {
@@ -6239,10 +6242,18 @@ fn d8_resolve_name(name: &str, s: &SummaryCx) -> AliasSrc {
 /// D8: the parameter an expression's value may derive from, peeling
 /// borrow / deref / field / index chains to the root name. A call
 /// contributes its callee summary's single return origin (DESIGN
-/// §2.3); a call with no single origin contributes nothing (its
-/// result is not attributed to any parameter). A call result with a
-/// non-unique origin is therefore left unattributed — the same
-/// under-approximation the pre-D8 scan had (registered D8-L9).
+/// §2.3).
+/// D10 Step 1a: a call whose callee returns a borrow but has no
+/// single origin is Ambiguous (not None) — the result may alias any
+/// parameter, so a write through it must count for every parameter
+/// (D8-L9 (a)). A method call has no callee-summary resolve path in
+/// this pass (callee_summary only resolves bare function names; no
+/// method resolution is invented here): a method on the known
+/// value-returning whitelist (push / pop / remove / len / count — the
+/// M3 surface, none of which returns a borrow) contributes nothing,
+/// while any other method name is Ambiguous (D8-L9 (b)).
+/// `return_origin` semantics are untouched: Ambiguous feeds
+/// `return_origin_stmts` as unknown, exactly like None did.
 fn alias_source(e: &Expr, s: &SummaryCx) -> AliasSrc {
     match e {
         Expr::Path(n) => d8_resolve_name(n, s),
@@ -6258,11 +6269,25 @@ fn alias_source(e: &Expr, s: &SummaryCx) -> AliasSrc {
             }
             let j = match cal.return_origin {
                 Some(j) => j,
-                None => return AliasSrc::None,
+                // D10 Step 1a (D8-L9 (a)): a borrow-returning callee
+                // with no single origin — the result may alias any
+                // parameter.
+                None => return AliasSrc::Ambiguous,
             };
             match args.get(j) {
                 Some(arg) => alias_source(arg, s),
                 None => AliasSrc::None,
+            }
+        }
+        Expr::MethodCall { name, .. } => {
+            // D10 Step 1a (D8-L9 (b)): no resolve path to a callee
+            // summary exists for method calls, so the result is
+            // Ambiguous unless the method is known not to return a
+            // borrow (the M3 whitelist + the args-count special form).
+            if matches!(name.as_str(), "push" | "pop" | "remove" | "len" | "count") {
+                AliasSrc::None
+            } else {
+                AliasSrc::Ambiguous
             }
         }
         _ => AliasSrc::None,
@@ -9112,6 +9137,82 @@ mod tests {
         let g = cx.fn_summaries.get("g").unwrap();
         assert!(g.returns_borrow);
         assert_eq!(g.return_origin, Some(0), "{g:?}");
+    }
+
+    #[test]
+    fn fn_summaries_d10_unknown_origin_call_result_writes_all() {
+        // D10 Step 1a/1c (D8-L9 (a)): `let s = pick(1, r, q)` where
+        // pick returns a borrow of unknown origin (two return sites)
+        // makes s Ambiguous, so `*s = 1` writes through every
+        // parameter.
+        let k = krate(&[(
+            &[],
+            "fn pick(c: i32, a: &mut i32, b: &mut i32) -> &mut i32 { if c > 0 { return a; } else { return b; } } fn f(r: &mut i32, q: &mut i32) -> i32 { let s = pick(1, r, q); *s = 1; return 0; } fn main() -> i32 { return 0; }",
+        )]);
+        let mut cx = Cx::build(&k).unwrap();
+        compute_fn_summaries(&mut cx, &k);
+        let pick = cx.fn_summaries.get("pick").unwrap();
+        assert!(pick.returns_borrow, "{pick:?}");
+        assert_eq!(pick.return_origin, None, "{pick:?}");
+        let f = cx.fn_summaries.get("f").unwrap();
+        assert!(f.writes_through[0] && f.writes_through[1], "{f:?}");
+    }
+
+    #[test]
+    fn fn_summaries_d10_reborrow_alias_writes_origin_only() {
+        // D10 Step 1c regression nail: `let s = &mut *r; *s = 1;` was
+        // already attributed by the D8 alias table — this pins that
+        // the Step 1a change did not rebuild the table, and that the
+        // write is attributed to r only (precision, not mark-all).
+        let k = krate(&[(
+            &[],
+            "fn f(r: &mut i32, q: &mut i32) -> i32 { let s = &mut *r; *s = 1; return 0; } fn main() -> i32 { return 0; }",
+        )]);
+        let mut cx = Cx::build(&k).unwrap();
+        compute_fn_summaries(&mut cx, &k);
+        let f = cx.fn_summaries.get("f").unwrap();
+        assert!(f.writes_through[0], "{f:?}");
+        assert!(!f.writes_through[1], "{f:?}");
+    }
+
+    #[test]
+    fn fn_summaries_d10_known_origin_call_result_writes_origin_only() {
+        // D10 Step 1a control: a call with a KNOWN single origin keeps
+        // precise attribution — `let t = g(r); *t = 1;` writes through
+        // r only, proving the Ambiguous change is scoped to unknown
+        // origins.
+        let k = krate(&[(
+            &[],
+            "fn g(x: &mut i32) -> &mut i32 { return x; } fn f(r: &mut i32, q: &mut i32) -> i32 { let t = g(r); *t = 1; return 0; } fn main() -> i32 { return 0; }",
+        )]);
+        let mut cx = Cx::build(&k).unwrap();
+        compute_fn_summaries(&mut cx, &k);
+        let g = cx.fn_summaries.get("g").unwrap();
+        assert_eq!(g.return_origin, Some(0), "{g:?}");
+        let f = cx.fn_summaries.get("f").unwrap();
+        assert!(f.writes_through[0], "{f:?}");
+        assert!(!f.writes_through[1], "{f:?}");
+    }
+
+    #[test]
+    fn fn_summaries_d10_method_call_result_is_ambiguous() {
+        // D10 Step 1a/1c (D8-L9 (b)): a method call outside the known
+        // value-returning whitelist has no callee summary, so its
+        // result is Ambiguous and `*s = 1` writes through every
+        // parameter. The len() control pins the whitelist: a known
+        // value-returning method contributes nothing. (Summary-only
+        // test: get_mut is not on the M3 lowering whitelist, so this
+        // program is never lowered.)
+        let k = krate(&[(
+            &[],
+            "fn f(r: &mut i32, q: &mut i32) -> i32 { let mut v: Vec<i32> = Vec::new(); let s = v.get_mut(0); *s = 1; return 0; } fn g(r: &mut i32, q: &mut i32) -> i32 { let mut v: Vec<i32> = Vec::new(); let n = v.len(); *n = 1; return 0; } fn main() -> i32 { return 0; }",
+        )]);
+        let mut cx = Cx::build(&k).unwrap();
+        compute_fn_summaries(&mut cx, &k);
+        let f = cx.fn_summaries.get("f").unwrap();
+        assert!(f.writes_through[0] && f.writes_through[1], "{f:?}");
+        let g = cx.fn_summaries.get("g").unwrap();
+        assert!(!g.writes_through[0] && !g.writes_through[1], "{g:?}");
     }
 
     #[test]
