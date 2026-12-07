@@ -102,6 +102,10 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             }
         }
     }
+    // D8 (muse 37928): per-function summaries to a fixpoint over the
+    // call graph; the call-result-borrow precheck in `desugar_borrows`
+    // consumes them, so they must be ready before the lower loop.
+    compute_fn_summaries(&mut cx, krate);
     // Lower items into the body. All import flags are already set by
     // the scan pass above.
     // Two passes: type declarations (struct/enum) first, then fns.
@@ -320,6 +324,13 @@ struct Cx {
     /// two packages exporting the same name with different
     /// signatures are a loud error at build time.
     external_fn_params: HashMap<String, Vec<String>>,
+    /// D8 (muse 37928): per-function summaries, keyed by mangled flat
+    /// name. Computed once in `emit_sla_crate` after the scan pass
+    /// (see `compute_fn_summaries`); consumed by the call-result-borrow
+    /// precheck in `desugar_borrows` and by the summary unit tests.
+    /// Only the precheck consumes a summary in D8; the other fields
+    /// are computed for D9-D11.
+    fn_summaries: HashMap<String, FnSummary>,
     /// Module path -> visibility of the `mod` declaration (`[]` is
     /// the crate root and is always visible).
     mod_vis: HashMap<Vec<String>, Vis>,
@@ -381,6 +392,7 @@ impl Cx {
                 .collect(),
             pkg_symbols: krate.pkg_symbols.clone(),
             external_fn_params: HashMap::new(),
+            fn_summaries: HashMap::new(),
         };
         // S06 fix (muse 35183): index external fn parameter types
         // by bare name, so call sites can coerce String->Str for
@@ -5969,6 +5981,1263 @@ fn collect_muts_expr(e: &Expr, out: &mut HashMap<String, bool>) {
 /// M4 borrow pass (muse 34590, 34632). Runs on the hoisted body, so
 /// S05 temps are ordinary locals downstream. See the module comment
 /// at the top of this block for the shape of the pass.
+// =====================================================================
+// D8 (muse 37928): cross-function parameterized per-function summaries
+// (ANALYSIS-D §5.2). One record per FnItem, computed once to a
+// fixpoint over the call graph in `emit_sla_crate` and cached in
+// `Cx::fn_summaries` (keyed by mangled flat name). Only the
+// call-result-borrow precheck consumes a summary in D8
+// (`return_origin`); the other fields are computed now so D9-D11 can
+// consume them without recomputation. All four fields are
+// may-properties: over-approximation is the sound direction, and
+// unknown shapes count as writes / escapes / captures.
+// =====================================================================
+
+/// D8: per-function summary. `writes_through` / `escapes` /
+/// `no_spawn_capture` are per-parameter, parallel to FnItem.params.
+/// `return_origin` is the single parameter a returned borrow may
+/// derive from; None means no borrow return (`returns_borrow` false)
+/// or an origin that could not be pinned down. `param_names` is
+/// diagnostic-only (the precheck names the origin parameter); it is
+/// parallel to `params` and never consulted by any check.
+#[derive(Debug, Clone)]
+struct FnSummary {
+    writes_through: Vec<bool>,
+    return_origin: Option<usize>,
+    returns_borrow: bool,
+    escapes: Vec<bool>,
+    no_spawn_capture: Vec<bool>,
+    param_names: Vec<String>,
+}
+
+impl FnSummary {
+    /// Conservative top: may write / may escape / may capture through
+    /// every parameter; origin unknown.
+    fn top(param_names: &[String], returns_borrow: bool) -> FnSummary {
+        let n = param_names.len();
+        FnSummary {
+            writes_through: vec![true; n],
+            return_origin: None,
+            returns_borrow,
+            escapes: vec![true; n],
+            no_spawn_capture: vec![false; n],
+            param_names: param_names.to_vec(),
+        }
+    }
+
+    /// Bottom: no writes / no escapes / no captures; origin unknown.
+    fn bottom(param_names: &[String], returns_borrow: bool) -> FnSummary {
+        let n = param_names.len();
+        FnSummary {
+            writes_through: vec![false; n],
+            return_origin: None,
+            returns_borrow,
+            escapes: vec![false; n],
+            no_spawn_capture: vec![true; n],
+            param_names: param_names.to_vec(),
+        }
+    }
+}
+
+/// D8: what a local name may alias. `None` = no source (an owned
+/// value, a literal, a call result with no single origin);
+/// `Ambiguous` = the name was bound from two different sources, so it
+/// may alias any borrow parameter (the conservative direction);
+/// `Param(i)` = the value derives from parameter i.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasSrc {
+    None,
+    Ambiguous,
+    Param(usize),
+}
+
+/// D8: read-only context threaded through the summary scanners.
+struct SummaryCx<'a> {
+    module: &'a [String],
+    func: &'a FnItem,
+    summaries: &'a HashMap<String, FnSummary>,
+    cx: &'a Cx,
+    aliases: &'a HashMap<String, AliasSrc>,
+}
+
+impl<'a> SummaryCx<'a> {
+    /// Indices of the borrow-typed parameters (`&` / `&mut`).
+    fn borrow_params(&self) -> Vec<usize> {
+        self.func
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| norm_ty(&p.ty).starts_with('&'))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Resolve a callee to its summary: the callee must be a bare
+    /// path naming a function in the current module (or at the crate
+    /// root). Anything else (qualified paths, `use` aliases, package
+    /// imports, method calls) is unknown (D8-L5). A `use` alias for
+    /// the name in the current module also means unknown: the call
+    /// does not refer to the same-module / crate-root function of
+    /// that name, and resolving to it would mis-attribute the call.
+    fn callee_summary(&self, func: &Expr) -> Option<&FnSummary> {
+        let name = match func {
+            Expr::Path(n) if !n.contains("::") => n,
+            _ => return None,
+        };
+        if self
+            .cx
+            .aliases
+            .get(self.module)
+            .map(|a| a.contains_key(name))
+            .unwrap_or(false)
+            || self
+                .cx
+                .reexports
+                .contains_key(&(self.module.to_vec(), name.clone()))
+        {
+            return None;
+        }
+        let root: &[String] = &[];
+        for m in [self.module, root] {
+            let key = mangle(m, name);
+            if let Some(s) = self.summaries.get(&key) {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
+/// D8: compute every FnItem's summary to a fixpoint over the call
+/// graph and store them in `cx.fn_summaries`. In-place chaotic
+/// iteration from the bottom: writes / escapes only move false ->
+/// true, `no_spawn_capture` only true -> false, and a return origin
+/// only refines from unknown to a single parameter (or back to
+/// unknown when two distinct origins appear), so a pass with no
+/// change means stability. The pass cap (function count + 2)
+/// provably exceeds the longest call chain; hitting it forces every
+/// summary to the top rather than trusting a partial fixpoint.
+fn compute_fn_summaries(cx: &mut Cx, krate: &Crate) {
+    let mut fns: Vec<(&[String], &FnItem)> = Vec::new();
+    for m in &krate.modules {
+        for item in &m.items {
+            if let Item::Fn(f) = item {
+                fns.push((&m.path, f));
+            }
+        }
+    }
+    let mut cur: HashMap<String, FnSummary> = HashMap::new();
+    for (module, f) in &fns {
+        let names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        let returns_borrow = f
+            .ret
+            .as_deref()
+            .map(|r| norm_ty(r).starts_with('&'))
+            .unwrap_or(false);
+        cur.insert(
+            mangle(module, &f.name),
+            FnSummary::bottom(&names, returns_borrow),
+        );
+    }
+    let cap = fns.len() + 2;
+    let mut pass = 0;
+    while pass < cap {
+        let mut changed = false;
+        for (module, f) in &fns {
+            let key = mangle(module, &f.name);
+            let cand = fn_summary_candidate(module, f, &cur, cx);
+            let old = cur.get(&key).expect("seeded above");
+            if cand.writes_through != old.writes_through
+                || cand.return_origin != old.return_origin
+                || cand.escapes != old.escapes
+                || cand.no_spawn_capture != old.no_spawn_capture
+            {
+                cur.insert(key, cand);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        pass += 1;
+    }
+    if pass >= cap {
+        // Unreachable in practice (monotone bits, finite height);
+        // force the conservative top rather than trusting a partial
+        // fixpoint.
+        for (_, s) in cur.iter_mut() {
+            let names = s.param_names.clone();
+            let rb = s.returns_borrow;
+            *s = FnSummary::top(&names, rb);
+        }
+    }
+    cx.fn_summaries = cur;
+}
+
+/// D8: candidate summary for one function from the current-round
+/// summaries. Pure AST scan; never consults checker state.
+fn fn_summary_candidate(
+    module: &[String],
+    f: &FnItem,
+    summaries: &HashMap<String, FnSummary>,
+    cx: &Cx,
+) -> FnSummary {
+    let names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+    let returns_borrow = f
+        .ret
+        .as_deref()
+        .map(|r| norm_ty(r).starts_with('&'))
+        .unwrap_or(false);
+    let n = f.params.len();
+    let mut aliases: HashMap<String, AliasSrc> = HashMap::new();
+    build_alias_table(&f.body, module, f, summaries, cx, &mut aliases);
+    let s = SummaryCx {
+        module,
+        func: f,
+        summaries,
+        cx,
+        aliases: &aliases,
+    };
+    let mut writes = vec![false; n];
+    for i in 0..n {
+        writes[i] = stmts_may_write_through(&f.body, i, &s);
+    }
+    let origin = if returns_borrow {
+        return_origin_of(&f.body, &s)
+    } else {
+        None
+    };
+    let mut escapes = vec![false; n];
+    let mut no_spawn = vec![true; n];
+    scan_escapes(&f.body, &s, &mut escapes, &mut no_spawn);
+    if let Some(i) = origin {
+        escapes[i] = true;
+    }
+    FnSummary {
+        writes_through: writes,
+        return_origin: origin,
+        returns_borrow,
+        escapes,
+        no_spawn_capture: no_spawn,
+        param_names: names,
+    }
+}
+
+/// D8: resolve a name to the parameter it may alias: the alias table
+/// first (a `let` binding shadows a parameter of the same name),
+/// then the parameter list itself.
+fn d8_resolve_name(name: &str, s: &SummaryCx) -> AliasSrc {
+    if let Some(&src) = s.aliases.get(name) {
+        return src;
+    }
+    if let Some(i) = s.func.params.iter().position(|p| p.name == name) {
+        return AliasSrc::Param(i);
+    }
+    AliasSrc::None
+}
+
+/// D8: the parameter an expression's value may derive from, peeling
+/// borrow / deref / field / index chains to the root name. A call
+/// contributes its callee summary's single return origin (DESIGN
+/// §2.3); a call with no single origin contributes nothing (its
+/// result is not attributed to any parameter). A call result with a
+/// non-unique origin is therefore left unattributed — the same
+/// under-approximation the pre-D8 scan had (registered D8-L9).
+fn alias_source(e: &Expr, s: &SummaryCx) -> AliasSrc {
+    match e {
+        Expr::Path(n) => d8_resolve_name(n, s),
+        Expr::Ref { inner, .. } | Expr::Deref(inner) => alias_source(inner, s),
+        Expr::Field { recv, .. } | Expr::Index { recv, .. } => alias_source(recv, s),
+        Expr::Call { func, args } => {
+            let cal = match s.callee_summary(func) {
+                Some(c) => c,
+                None => return AliasSrc::None,
+            };
+            if !cal.returns_borrow {
+                return AliasSrc::None;
+            }
+            let j = match cal.return_origin {
+                Some(j) => j,
+                None => return AliasSrc::None,
+            };
+            match args.get(j) {
+                Some(arg) => alias_source(arg, s),
+                None => AliasSrc::None,
+            }
+        }
+        _ => AliasSrc::None,
+    }
+}
+
+/// D8: merge a newly observed source for a name into the alias table.
+/// The table is flow-insensitive (whole body): the same name bound
+/// from two different sources is ambiguous. A binding that shadows a
+/// parameter name is ambiguous too, unless it re-derives from that
+/// same parameter (the name may still refer to the parameter on
+/// paths that run before the shadowing binding).
+fn alias_merge(
+    aliases: &mut HashMap<String, AliasSrc>,
+    name: &str,
+    src: AliasSrc,
+    func: &FnItem,
+) {
+    let src = match func.params.iter().position(|p| p.name == name) {
+        Some(i) if src == AliasSrc::Param(i) => src,
+        Some(_) => AliasSrc::Ambiguous,
+        None => src,
+    };
+    match aliases.get(name) {
+        None => {
+            aliases.insert(name.to_string(), src);
+        }
+        Some(&old) if old == src => {}
+        Some(_) => {
+            aliases.insert(name.to_string(), AliasSrc::Ambiguous);
+        }
+    }
+}
+
+/// D8: build the flow-insensitive alias table for a function body:
+/// every `let` binding and every plain-identifier rebinding, mapped
+/// to the parameter its value may derive from. Bindings inside
+/// nested blocks count too (the table is whole-body).
+fn build_alias_table(
+    stmts: &[Stmt],
+    module: &[String],
+    func: &FnItem,
+    summaries: &HashMap<String, FnSummary>,
+    cx: &Cx,
+    aliases: &mut HashMap<String, AliasSrc>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                name,
+                init: Some(init),
+                ..
+            } => {
+                let src = {
+                    let s = SummaryCx {
+                        module,
+                        func,
+                        summaries,
+                        cx,
+                        aliases: &*aliases,
+                    };
+                    alias_source(init, &s)
+                };
+                alias_merge(aliases, name, src, func);
+            }
+            Stmt::Assign {
+                target: AssignTarget::Path(name),
+                value,
+            } => {
+                let src = {
+                    let s = SummaryCx {
+                        module,
+                        func,
+                        summaries,
+                        cx,
+                        aliases: &*aliases,
+                    };
+                    alias_source(value, &s)
+                };
+                alias_merge(aliases, name, src, func);
+            }
+            _ => {}
+        }
+        build_alias_table_nested(st, module, func, summaries, cx, aliases);
+    }
+}
+
+/// D8: recurse into the statement lists nested inside one statement
+/// (blocks, if/loop/while/for bodies, match arms), applying the
+/// alias-table build to each.
+fn build_alias_table_nested(
+    st: &Stmt,
+    module: &[String],
+    func: &FnItem,
+    summaries: &HashMap<String, FnSummary>,
+    cx: &Cx,
+    aliases: &mut HashMap<String, AliasSrc>,
+) {
+    match st {
+        Stmt::Let {
+            init: Some(e), ..
+        } => build_alias_table_expr(e, module, func, summaries, cx, aliases),
+        Stmt::Assign { target, value } => {
+            build_alias_table_expr(value, module, func, summaries, cx, aliases);
+            match target {
+                AssignTarget::Field { recv, .. } => {
+                    build_alias_table_expr(recv, module, func, summaries, cx, aliases);
+                }
+                AssignTarget::Index { recv, idx } => {
+                    build_alias_table_expr(recv, module, func, summaries, cx, aliases);
+                    build_alias_table_expr(idx, module, func, summaries, cx, aliases);
+                }
+                AssignTarget::Deref(inner) => {
+                    build_alias_table_expr(inner, module, func, summaries, cx, aliases);
+                }
+                AssignTarget::Path(_) => {}
+            }
+        }
+        Stmt::Return(Some(e)) => build_alias_table_expr(e, module, func, summaries, cx, aliases),
+        Stmt::Expr(e) => build_alias_table_expr(e, module, func, summaries, cx, aliases),
+        _ => {}
+    }
+}
+
+/// D8: recurse into the statement lists nested inside one expression.
+fn build_alias_table_expr(
+    e: &Expr,
+    module: &[String],
+    func: &FnItem,
+    summaries: &HashMap<String, FnSummary>,
+    cx: &Cx,
+    aliases: &mut HashMap<String, AliasSrc>,
+) {
+    match e {
+        Expr::Block(stmts) => build_alias_table(stmts, module, func, summaries, cx, aliases),
+        Expr::If { cond, then, els } => {
+            build_alias_table_expr(cond, module, func, summaries, cx, aliases);
+            build_alias_table(then, module, func, summaries, cx, aliases);
+            if let Some(els) = els {
+                build_alias_table_expr(els, module, func, summaries, cx, aliases);
+            }
+        }
+        Expr::Loop(body) => build_alias_table(body, module, func, summaries, cx, aliases),
+        Expr::While { cond, body } => {
+            build_alias_table_expr(cond, module, func, summaries, cx, aliases);
+            build_alias_table(body, module, func, summaries, cx, aliases);
+        }
+        Expr::For { iter, body, .. } => {
+            build_alias_table_expr(iter, module, func, summaries, cx, aliases);
+            build_alias_table(body, module, func, summaries, cx, aliases);
+        }
+        Expr::Match { scrutinee, arms } => {
+            build_alias_table_expr(scrutinee, module, func, summaries, cx, aliases);
+            for arm in arms {
+                build_alias_table(&arm.stmts, module, func, summaries, cx, aliases);
+                if let Some(t) = &arm.tail {
+                    build_alias_table_expr(t, module, func, summaries, cx, aliases);
+                }
+            }
+        }
+        Expr::Call { func: f, args } => {
+            build_alias_table_expr(f, module, func, summaries, cx, aliases);
+            for a in args {
+                build_alias_table_expr(a, module, func, summaries, cx, aliases);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            build_alias_table_expr(recv, module, func, summaries, cx, aliases);
+            for a in args {
+                build_alias_table_expr(a, module, func, summaries, cx, aliases);
+            }
+        }
+        Expr::Field { recv, .. } => build_alias_table_expr(recv, module, func, summaries, cx, aliases),
+        Expr::Index { recv, idx } => {
+            build_alias_table_expr(recv, module, func, summaries, cx, aliases);
+            build_alias_table_expr(idx, module, func, summaries, cx, aliases);
+        }
+        Expr::Ref { inner, .. }
+        | Expr::Deref(inner)
+        | Expr::Cast(inner, _)
+        | Expr::Try(inner)
+        | Expr::Unary(_, inner) => {
+            build_alias_table_expr(inner, module, func, summaries, cx, aliases);
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            build_alias_table_expr(l, module, func, summaries, cx, aliases);
+            build_alias_table_expr(r, module, func, summaries, cx, aliases);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                build_alias_table_expr(v, module, func, summaries, cx, aliases);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for e in es {
+                build_alias_table_expr(e, module, func, summaries, cx, aliases);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                build_alias_table_expr(a, module, func, summaries, cx, aliases);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// D8: the parameter an assignment target may write through (its
+/// root name resolved through the alias table).
+fn assign_target_source(target: &AssignTarget, s: &SummaryCx) -> AliasSrc {
+    match target {
+        AssignTarget::Path(n) => d8_resolve_name(n, s),
+        AssignTarget::Field { recv, .. } | AssignTarget::Index { recv, .. } => {
+            alias_source(recv, s)
+        }
+        AssignTarget::Deref(inner) => alias_source(inner, s),
+    }
+}
+
+/// D8: whether any statement in the list may write through parameter
+/// `idx`.
+fn stmts_may_write_through(stmts: &[Stmt], idx: usize, s: &SummaryCx) -> bool {
+    stmts.iter().any(|st| stmt_may_write_through(st, idx, s))
+}
+
+fn stmt_may_write_through(st: &Stmt, idx: usize, s: &SummaryCx) -> bool {
+    match st {
+        Stmt::Let {
+            init: Some(e), ..
+        } => expr_may_write_through(e, idx, s),
+        Stmt::Let { init: None, .. } => false,
+        Stmt::Assign { target, value } => {
+            let tsrc = assign_target_source(target, s);
+            let target_is_param = matches!(tsrc, AliasSrc::Param(i) if i == idx)
+                || matches!(tsrc, AliasSrc::Ambiguous);
+            target_is_param
+                || assign_target_may_write(target, idx, s)
+                || expr_may_write_through(value, idx, s)
+        }
+        Stmt::Return(Some(e)) => expr_may_write_through(e, idx, s),
+        Stmt::Return(None) => false,
+        Stmt::Expr(e) => expr_may_write_through(e, idx, s),
+        Stmt::Break | Stmt::Continue | Stmt::Release(_) => false,
+    }
+}
+
+/// D8: whether an assignment target's sub-expressions (receivers,
+/// indices) may write through parameter `idx`. The target itself is
+/// handled by the caller.
+fn assign_target_may_write(target: &AssignTarget, idx: usize, s: &SummaryCx) -> bool {
+    match target {
+        AssignTarget::Path(_) => false,
+        AssignTarget::Field { recv, .. } => expr_may_write_through(recv, idx, s),
+        AssignTarget::Index { recv, idx: ix } => {
+            expr_may_write_through(recv, idx, s) || expr_may_write_through(ix, idx, s)
+        }
+        AssignTarget::Deref(inner) => expr_may_write_through(inner, idx, s),
+    }
+}
+
+/// D8: whether an expression may write through parameter `idx`.
+/// Mirrors the pre-D8 `nodeMayWriteThroughParam` arms (Zig side),
+/// with one change in the `.call_expr` arm: forwarding the parameter
+/// to a callee parameter that is read-only is not a write (the D8
+/// relaxation); forwarding to a writing or unknown callee still is.
+/// A reborrow (`&` / `&*`) of the parameter still counts as a write
+/// (an escaping reborrow may be written through later) — except when
+/// the borrow is itself the forwarded argument of a read-only call,
+/// where the call arm adjudicates and the spine is only scanned for
+/// nested writes hidden in index expressions (see
+/// `place_chain_may_write`).
+fn expr_may_write_through(e: &Expr, idx: usize, s: &SummaryCx) -> bool {
+    match e {
+        Expr::Path(_) | Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) => false,
+        Expr::Call { func, args } => {
+            let cal = s.callee_summary(func);
+            for (j, arg) in args.iter().enumerate() {
+                let src = alias_source(arg, s);
+                let is_forward = matches!(src, AliasSrc::Param(i) if i == idx)
+                    || matches!(src, AliasSrc::Ambiguous);
+                if is_forward {
+                    let writes = cal
+                        .map(|c| j < c.writes_through.len() && c.writes_through[j])
+                        .unwrap_or(true);
+                    if writes {
+                        return true;
+                    }
+                    if place_chain_may_write(arg, idx, s) {
+                        return true;
+                    }
+                } else if expr_may_write_through(arg, idx, s) {
+                    return true;
+                }
+            }
+            expr_may_write_through(func, idx, s)
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            // A mutating method on the parameter's value writes
+            // through it; arguments are scanned for nested writes.
+            let rsrc = alias_source(recv, s);
+            if matches!(rsrc, AliasSrc::Param(i) if i == idx)
+                || matches!(rsrc, AliasSrc::Ambiguous)
+            {
+                return true;
+            }
+            if expr_may_write_through(recv, idx, s) {
+                return true;
+            }
+            args.iter().any(|a| expr_may_write_through(a, idx, s))
+        }
+        Expr::Ref { inner, .. } => {
+            let isrc = alias_source(inner, s);
+            if matches!(isrc, AliasSrc::Param(i) if i == idx)
+                || matches!(isrc, AliasSrc::Ambiguous)
+            {
+                return true;
+            }
+            expr_may_write_through(inner, idx, s)
+        }
+        Expr::Deref(inner) => expr_may_write_through(inner, idx, s),
+        Expr::Field { recv, .. } => expr_may_write_through(recv, idx, s),
+        Expr::Index { recv, idx: ix } => {
+            expr_may_write_through(recv, idx, s) || expr_may_write_through(ix, idx, s)
+        }
+        Expr::Cast(inner, _) | Expr::Try(inner) | Expr::Unary(_, inner) => {
+            expr_may_write_through(inner, idx, s)
+        }
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            expr_may_write_through(l, idx, s) || expr_may_write_through(r, idx, s)
+        }
+        Expr::Block(stmts) => stmts_may_write_through(stmts, idx, s),
+        Expr::If { cond, then, els } => {
+            expr_may_write_through(cond, idx, s)
+                || stmts_may_write_through(then, idx, s)
+                || els
+                    .as_deref()
+                    .map(|e| expr_may_write_through(e, idx, s))
+                    .unwrap_or(false)
+        }
+        Expr::Loop(body) => stmts_may_write_through(body, idx, s),
+        Expr::While { cond, body } => {
+            expr_may_write_through(cond, idx, s) || stmts_may_write_through(body, idx, s)
+        }
+        Expr::For { iter, body, .. } => {
+            expr_may_write_through(iter, idx, s) || stmts_may_write_through(body, idx, s)
+        }
+        Expr::Match { scrutinee, arms } => {
+            if expr_may_write_through(scrutinee, idx, s) {
+                return true;
+            }
+            arms.iter().any(|a| {
+                stmts_may_write_through(&a.stmts, idx, s)
+                    || a.tail
+                        .as_ref()
+                        .map(|t| expr_may_write_through(t, idx, s))
+                        .unwrap_or(false)
+            })
+        }
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, v)| expr_may_write_through(v, idx, s)),
+        Expr::Tuple(es) | Expr::Array(es) => es.iter().any(|e| expr_may_write_through(e, idx, s)),
+        Expr::BuiltinPrint { args, .. } => args.iter().any(|a| expr_may_write_through(a, idx, s)),
+    }
+}
+
+/// D8: scan a forwarded place for nested writes without re-counting
+/// the forward itself. The place spine (`&` / `*` / field / index)
+/// only hides writes inside index expressions; any other shape on
+/// the spine (a call producing the place) is scanned whole.
+fn place_chain_may_write(e: &Expr, idx: usize, s: &SummaryCx) -> bool {
+    match e {
+        Expr::Ref { inner, .. } | Expr::Deref(inner) => place_chain_may_write(inner, idx, s),
+        Expr::Field { recv, .. } => place_chain_may_write(recv, idx, s),
+        Expr::Index { recv, idx: ix } => {
+            place_chain_may_write(recv, idx, s) || expr_may_write_through(ix, idx, s)
+        }
+        Expr::Path(_) => false,
+        other => expr_may_write_through(other, idx, s),
+    }
+}
+
+/// D8: the single parameter a returned borrow may derive from, or
+/// None when the origin cannot be pinned down (an unmappable return
+/// shape, or two distinct origins). Only called for
+/// borrow-returning functions.
+fn return_origin_of(stmts: &[Stmt], s: &SummaryCx) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut unknown = false;
+    return_origin_stmts(stmts, s, &mut found, &mut unknown);
+    if unknown {
+        None
+    } else {
+        found
+    }
+}
+
+fn return_origin_stmts(
+    stmts: &[Stmt],
+    s: &SummaryCx,
+    found: &mut Option<usize>,
+    unknown: &mut bool,
+) {
+    for st in stmts {
+        if let Stmt::Return(Some(v)) = st {
+            match alias_source(v, s) {
+                AliasSrc::Param(i) => match *found {
+                    None => *found = Some(i),
+                    Some(j) if j != i => *unknown = true,
+                    Some(_) => {}
+                },
+                // An ambiguous or unresolvable return value means the
+                // origin cannot be pinned down.
+                AliasSrc::Ambiguous | AliasSrc::None => *unknown = true,
+            }
+        }
+        return_origin_nested(st, s, found, unknown);
+    }
+}
+
+fn return_origin_nested(
+    st: &Stmt,
+    s: &SummaryCx,
+    found: &mut Option<usize>,
+    unknown: &mut bool,
+) {
+    match st {
+        Stmt::Let {
+            init: Some(e), ..
+        } => return_origin_expr(e, s, found, unknown),
+        Stmt::Assign { target, value } => {
+            return_origin_expr(value, s, found, unknown);
+            match target {
+                AssignTarget::Field { recv, .. } => {
+                    return_origin_expr(recv, s, found, unknown);
+                }
+                AssignTarget::Index { recv, idx } => {
+                    return_origin_expr(recv, s, found, unknown);
+                    return_origin_expr(idx, s, found, unknown);
+                }
+                AssignTarget::Deref(inner) => {
+                    return_origin_expr(inner, s, found, unknown);
+                }
+                AssignTarget::Path(_) => {}
+            }
+        }
+        Stmt::Return(Some(e)) => return_origin_expr(e, s, found, unknown),
+        Stmt::Expr(e) => return_origin_expr(e, s, found, unknown),
+        _ => {}
+    }
+}
+
+fn return_origin_expr(
+    e: &Expr,
+    s: &SummaryCx,
+    found: &mut Option<usize>,
+    unknown: &mut bool,
+) {
+    match e {
+        Expr::Block(stmts) => return_origin_stmts(stmts, s, found, unknown),
+        Expr::If { cond, then, els } => {
+            return_origin_expr(cond, s, found, unknown);
+            return_origin_stmts(then, s, found, unknown);
+            if let Some(els) = els {
+                return_origin_expr(els, s, found, unknown);
+            }
+        }
+        Expr::Loop(body) => return_origin_stmts(body, s, found, unknown),
+        Expr::While { cond, body } => {
+            return_origin_expr(cond, s, found, unknown);
+            return_origin_stmts(body, s, found, unknown);
+        }
+        Expr::For { iter, body, .. } => {
+            return_origin_expr(iter, s, found, unknown);
+            return_origin_stmts(body, s, found, unknown);
+        }
+        Expr::Match { scrutinee, arms } => {
+            return_origin_expr(scrutinee, s, found, unknown);
+            for arm in arms {
+                return_origin_stmts(&arm.stmts, s, found, unknown);
+                if let Some(t) = &arm.tail {
+                    return_origin_expr(t, s, found, unknown);
+                }
+            }
+        }
+        Expr::Call { func: f, args } => {
+            return_origin_expr(f, s, found, unknown);
+            for a in args {
+                return_origin_expr(a, s, found, unknown);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            return_origin_expr(recv, s, found, unknown);
+            for a in args {
+                return_origin_expr(a, s, found, unknown);
+            }
+        }
+        Expr::Field { recv, .. } => return_origin_expr(recv, s, found, unknown),
+        Expr::Index { recv, idx } => {
+            return_origin_expr(recv, s, found, unknown);
+            return_origin_expr(idx, s, found, unknown);
+        }
+        Expr::Ref { inner, .. }
+        | Expr::Deref(inner)
+        | Expr::Cast(inner, _)
+        | Expr::Try(inner)
+        | Expr::Unary(_, inner) => return_origin_expr(inner, s, found, unknown),
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            return_origin_expr(l, s, found, unknown);
+            return_origin_expr(r, s, found, unknown);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                return_origin_expr(v, s, found, unknown);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for e in es {
+                return_origin_expr(e, s, found, unknown);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                return_origin_expr(a, s, found, unknown);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// D8: fill `escapes` / `no_spawn_capture` for one function by
+/// scanning its body. `escapes[i]` is set when a borrow of parameter
+/// i may leave the function; `no_spawn_capture[i]` is cleared when
+/// parameter i may be captured by a spawn/go closure (rsa has no
+/// spawn/go/closures, so only forwarding to a capturing callee or an
+/// unknown callee clears it). Neither field is consumed by any check
+/// in D8 (D8-L3); they are computed for D9-D11.
+fn scan_escapes(stmts: &[Stmt], s: &SummaryCx, escapes: &mut [bool], no_spawn: &mut [bool]) {
+    for st in stmts {
+        scan_escapes_stmt(st, s, escapes, no_spawn);
+    }
+}
+
+fn scan_escapes_stmt(st: &Stmt, s: &SummaryCx, escapes: &mut [bool], no_spawn: &mut [bool]) {
+    match st {
+        Stmt::Assign { target, value } => {
+            // Storing the parameter's borrow into a field / index /
+            // deref target lets it escape the function.
+            if matches!(
+                target,
+                AssignTarget::Field { .. } | AssignTarget::Index { .. } | AssignTarget::Deref(_)
+            ) {
+                match alias_source(value, s) {
+                    AliasSrc::Param(i) => escapes[i] = true,
+                    AliasSrc::Ambiguous => {
+                        for i in s.borrow_params() {
+                            escapes[i] = true;
+                        }
+                    }
+                    AliasSrc::None => {}
+                }
+            }
+            scan_escapes_assign_target(target, s, escapes, no_spawn);
+            scan_escapes_expr(value, s, escapes, no_spawn);
+        }
+        Stmt::Let {
+            init: Some(e), ..
+        } => scan_escapes_expr(e, s, escapes, no_spawn),
+        Stmt::Return(Some(e)) => scan_escapes_expr(e, s, escapes, no_spawn),
+        Stmt::Expr(e) => scan_escapes_expr(e, s, escapes, no_spawn),
+        _ => {}
+    }
+}
+
+fn scan_escapes_assign_target(
+    target: &AssignTarget,
+    s: &SummaryCx,
+    escapes: &mut [bool],
+    no_spawn: &mut [bool],
+) {
+    match target {
+        AssignTarget::Path(_) => {}
+        AssignTarget::Field { recv, .. } => scan_escapes_expr(recv, s, escapes, no_spawn),
+        AssignTarget::Index { recv, idx } => {
+            scan_escapes_expr(recv, s, escapes, no_spawn);
+            scan_escapes_expr(idx, s, escapes, no_spawn);
+        }
+        AssignTarget::Deref(inner) => scan_escapes_expr(inner, s, escapes, no_spawn),
+    }
+}
+
+fn scan_escapes_expr(e: &Expr, s: &SummaryCx, escapes: &mut [bool], no_spawn: &mut [bool]) {
+    match e {
+        Expr::Call { func, args } => {
+            let cal = s.callee_summary(func);
+            for (j, arg) in args.iter().enumerate() {
+                let src = alias_source(arg, s);
+                apply_forward_escapes(src, j, cal, arg, s, escapes, no_spawn);
+                scan_escapes_expr(arg, s, escapes, no_spawn);
+            }
+            scan_escapes_expr(func, s, escapes, no_spawn);
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            scan_escapes_expr(recv, s, escapes, no_spawn);
+            for a in args {
+                scan_escapes_expr(a, s, escapes, no_spawn);
+            }
+        }
+        Expr::Block(stmts) => scan_escapes(stmts, s, escapes, no_spawn),
+        Expr::If { cond, then, els } => {
+            scan_escapes_expr(cond, s, escapes, no_spawn);
+            scan_escapes(then, s, escapes, no_spawn);
+            if let Some(els) = els {
+                scan_escapes_expr(els, s, escapes, no_spawn);
+            }
+        }
+        Expr::Loop(body) => scan_escapes(body, s, escapes, no_spawn),
+        Expr::While { cond, body } => {
+            scan_escapes_expr(cond, s, escapes, no_spawn);
+            scan_escapes(body, s, escapes, no_spawn);
+        }
+        Expr::For { iter, body, .. } => {
+            scan_escapes_expr(iter, s, escapes, no_spawn);
+            scan_escapes(body, s, escapes, no_spawn);
+        }
+        Expr::Match { scrutinee, arms } => {
+            scan_escapes_expr(scrutinee, s, escapes, no_spawn);
+            for arm in arms {
+                scan_escapes(&arm.stmts, s, escapes, no_spawn);
+                if let Some(t) = &arm.tail {
+                    scan_escapes_expr(t, s, escapes, no_spawn);
+                }
+            }
+        }
+        Expr::Field { recv, .. } => scan_escapes_expr(recv, s, escapes, no_spawn),
+        Expr::Index { recv, idx } => {
+            scan_escapes_expr(recv, s, escapes, no_spawn);
+            scan_escapes_expr(idx, s, escapes, no_spawn);
+        }
+        Expr::Ref { inner, .. }
+        | Expr::Deref(inner)
+        | Expr::Cast(inner, _)
+        | Expr::Try(inner)
+        | Expr::Unary(_, inner) => scan_escapes_expr(inner, s, escapes, no_spawn),
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            scan_escapes_expr(l, s, escapes, no_spawn);
+            scan_escapes_expr(r, s, escapes, no_spawn);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                scan_escapes_expr(v, s, escapes, no_spawn);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for e in es {
+                scan_escapes_expr(e, s, escapes, no_spawn);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                scan_escapes_expr(a, s, escapes, no_spawn);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// D8: apply the escape / spawn-capture effect of forwarding one
+/// argument to a callee parameter. `src` is the argument's alias
+/// source; `cal` is the callee summary (None = unknown callee).
+fn apply_forward_escapes(
+    src: AliasSrc,
+    j: usize,
+    cal: Option<&FnSummary>,
+    arg: &Expr,
+    s: &SummaryCx,
+    escapes: &mut [bool],
+    no_spawn: &mut [bool],
+) {
+    let targets: Vec<usize> = match src {
+        AliasSrc::Param(i) => vec![i],
+        AliasSrc::Ambiguous => s.borrow_params(),
+        AliasSrc::None => return,
+    };
+    match cal {
+        Some(c) => {
+            if j < c.escapes.len() && c.escapes[j] {
+                for i in &targets {
+                    escapes[*i] = true;
+                }
+            }
+            if j < c.no_spawn_capture.len() && !c.no_spawn_capture[j] {
+                for i in &targets {
+                    no_spawn[*i] = false;
+                }
+            }
+        }
+        None => {
+            // Unknown callee: a borrow-form argument may escape, and
+            // the callee may capture it in a spawn/go closure.
+            let borrow_form = matches!(arg, Expr::Ref { .. })
+                || targets
+                    .iter()
+                    .any(|&i| norm_ty(&s.func.params[i].ty).starts_with('&'));
+            if borrow_form {
+                for i in &targets {
+                    escapes[*i] = true;
+                }
+            }
+            for i in &targets {
+                no_spawn[*i] = false;
+            }
+        }
+    }
+}
+
+/// D8 (§3.2): reject a `let x = f(...)` / `x = f(...)` whose callee
+/// returns a borrow. The result is never tracked (it enters neither
+/// live nor seen_*), so a later push or use would silently accept a
+/// dangling borrow (P-M2); the precise tracking is D10's work.
+/// Bare statement calls (value discarded) and `return f(...)` are not
+/// covered: the former has no binding to dangle, the latter is D10's
+/// territory.
+fn check_call_result_borrows(body: &[Stmt], cur: &[String], cx: &Cx) -> RsaResult<()> {
+    for st in body {
+        check_call_result_borrows_stmt(st, cur, cx)?;
+    }
+    Ok(())
+}
+
+fn check_call_result_borrows_stmt(st: &Stmt, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    match st {
+        Stmt::Let {
+            name,
+            init: Some(init),
+            ..
+        } => {
+            if let Expr::Call { func, args } = init {
+                check_call_binding(&format!("let {name}"), func, args, cur, cx)?;
+            }
+            check_call_result_borrows_expr(init, cur, cx)?;
+        }
+        Stmt::Assign { target, value } => {
+            if let Expr::Call { func, args } = value {
+                check_call_binding(&place_to_string(target), func, args, cur, cx)?;
+            }
+            check_call_result_borrows_expr(value, cur, cx)?;
+            check_call_result_borrows_target(target, cur, cx)?;
+        }
+        Stmt::Return(Some(e)) => check_call_result_borrows_expr(e, cur, cx)?,
+        Stmt::Expr(e) => check_call_result_borrows_expr(e, cur, cx)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_call_result_borrows_target(target: &AssignTarget, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    match target {
+        AssignTarget::Path(_) => Ok(()),
+        AssignTarget::Field { recv, .. } => check_call_result_borrows_expr(recv, cur, cx),
+        AssignTarget::Index { recv, idx } => {
+            check_call_result_borrows_expr(recv, cur, cx)?;
+            check_call_result_borrows_expr(idx, cur, cx)
+        }
+        AssignTarget::Deref(inner) => check_call_result_borrows_expr(inner, cur, cx),
+    }
+}
+
+fn check_call_result_borrows_expr(e: &Expr, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    match e {
+        Expr::Block(stmts) => check_call_result_borrows(stmts, cur, cx),
+        Expr::If { cond, then, els } => {
+            check_call_result_borrows_expr(cond, cur, cx)?;
+            check_call_result_borrows(then, cur, cx)?;
+            if let Some(els) = els {
+                check_call_result_borrows_expr(els, cur, cx)?;
+            }
+            Ok(())
+        }
+        Expr::Loop(body) => check_call_result_borrows(body, cur, cx),
+        Expr::While { cond, body } => {
+            check_call_result_borrows_expr(cond, cur, cx)?;
+            check_call_result_borrows(body, cur, cx)
+        }
+        Expr::For { iter, body, .. } => {
+            check_call_result_borrows_expr(iter, cur, cx)?;
+            check_call_result_borrows(body, cur, cx)
+        }
+        Expr::Match { scrutinee, arms } => {
+            check_call_result_borrows_expr(scrutinee, cur, cx)?;
+            for arm in arms {
+                check_call_result_borrows(&arm.stmts, cur, cx)?;
+                if let Some(t) = &arm.tail {
+                    check_call_result_borrows_expr(t, cur, cx)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Call { func, args } => {
+            check_call_result_borrows_expr(func, cur, cx)?;
+            for a in args {
+                check_call_result_borrows_expr(a, cur, cx)?;
+            }
+            Ok(())
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            check_call_result_borrows_expr(recv, cur, cx)?;
+            for a in args {
+                check_call_result_borrows_expr(a, cur, cx)?;
+            }
+            Ok(())
+        }
+        Expr::Field { recv, .. } => check_call_result_borrows_expr(recv, cur, cx),
+        Expr::Index { recv, idx } => {
+            check_call_result_borrows_expr(recv, cur, cx)?;
+            check_call_result_borrows_expr(idx, cur, cx)
+        }
+        Expr::Ref { inner, .. }
+        | Expr::Deref(inner)
+        | Expr::Cast(inner, _)
+        | Expr::Try(inner)
+        | Expr::Unary(_, inner) => check_call_result_borrows_expr(inner, cur, cx),
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            check_call_result_borrows_expr(l, cur, cx)?;
+            check_call_result_borrows_expr(r, cur, cx)
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                check_call_result_borrows_expr(v, cur, cx)?;
+            }
+            Ok(())
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for e in es {
+                check_call_result_borrows_expr(e, cur, cx)?;
+            }
+            Ok(())
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                check_call_result_borrows_expr(a, cur, cx)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// D8: resolve a call's callee to its in-crate item: a bare name in
+/// the current module or at the crate root. A `use` alias for the
+/// name (D8-L5), a qualified path, or a package import is unknown:
+/// the precheck cannot tell whether it returns a borrow, so it stays
+/// silent for that call.
+fn resolve_borrow_callee<'a>(
+    name: &str,
+    cur: &[String],
+    cx: &'a Cx,
+) -> Option<(String, &'a ItemInfo)> {
+    if cx
+        .aliases
+        .get(cur)
+        .map(|a| a.contains_key(name))
+        .unwrap_or(false)
+        || cx
+            .reexports
+            .contains_key(&(cur.to_vec(), name.to_string()))
+    {
+        return None;
+    }
+    let root: &[String] = &[];
+    for m in [cur, root] {
+        if let Some(info) = cx.items.get(&(m.to_vec(), name.to_string())) {
+            if info.kind == Kind::Fn {
+                return Some((mangle(m, name), info));
+            }
+        }
+    }
+    None
+}
+
+/// D8: the call-result-borrow rejection for one `let` / assignment
+/// binding whose initializer is a call.
+fn check_call_binding(
+    label: &str,
+    func: &Expr,
+    args: &[Expr],
+    cur: &[String],
+    cx: &Cx,
+) -> RsaResult<()> {
+    let name = match func {
+        Expr::Path(n) if !n.contains("::") => n.as_str(),
+        _ => return Ok(()),
+    };
+    let (mangled, info) = match resolve_borrow_callee(name, cur, cx) {
+        Some(found) => found,
+        None => return Ok(()),
+    };
+    let returns_borrow = info
+        .ret
+        .as_deref()
+        .map(|r| norm_ty(r).starts_with('&'))
+        .unwrap_or(false);
+    if !returns_borrow {
+        return Ok(());
+    }
+    let summary = match cx.fn_summaries.get(&mangled) {
+        Some(s) => s,
+        None => {
+            return Err(RsaError::lower(format!(
+                "`{label} = {name}(...)`: call to `{name}` returns a borrow but its origin cannot be determined (D8: no cross-function summary for this callee)"
+            )));
+        }
+    };
+    match summary.return_origin {
+        Some(j) => {
+            let pname = summary
+                .param_names
+                .get(j)
+                .map(|p| p.as_str())
+                .unwrap_or("?");
+            let arg = args
+                .get(j)
+                .map(expr_to_string)
+                .unwrap_or_else(|| "?".to_string());
+            Err(RsaError::lower(format!(
+                "`{label} = {name}(...)`: call to `{name}` returns a borrow of parameter `{pname}` (argument `{arg}`); call-result borrows are not tracked yet (D8)"
+            )))
+        }
+        None => Err(RsaError::lower(format!(
+            "`{label} = {name}(...)`: call to `{name}` returns a borrow of unknown origin; call-result borrows are not tracked yet (D8)"
+        ))),
+    }
+}
+
+/// D8: render an argument expression as written, for the
+/// call-result-borrow diagnostic. Only the common place shapes are
+/// rendered faithfully; anything else is `?`.
+fn expr_to_string(e: &Expr) -> String {
+    match e {
+        Expr::Path(n) => n.clone(),
+        Expr::Ref { mutable, inner } => {
+            if *mutable {
+                format!("&mut {}", expr_to_string(inner))
+            } else {
+                format!("&{}", expr_to_string(inner))
+            }
+        }
+        Expr::Deref(inner) => format!("*{}", expr_to_string(inner)),
+        Expr::Field { recv, name } => format!("{}.{}", expr_to_string(recv), name),
+        Expr::Index { recv, idx } => format!("{}[{}]", expr_to_string(recv), expr_to_string(idx)),
+        Expr::Call { func, .. } => format!("{}(...)", expr_to_string(func)),
+        Expr::MethodCall { recv, name, .. } => {
+            format!("{}.{}", expr_to_string(recv), name) + "(...)"
+        }
+        Expr::Int(n) => n.clone(),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Str(s) => format!("\"{s}\""),
+        Expr::Char(c) => format!("'{c}'"),
+        _ => "?".to_string(),
+    }
+}
+
+/// D8: render an assignment target as written, for the
+/// call-result-borrow diagnostic.
+fn place_to_string(target: &AssignTarget) -> String {
+    match target {
+        AssignTarget::Path(n) => n.clone(),
+        AssignTarget::Field { recv, name } => format!("{}.{}", expr_to_string(recv), name),
+        AssignTarget::Index { recv, idx } => {
+            format!("{}[{}]", expr_to_string(recv), expr_to_string(idx))
+        }
+        AssignTarget::Deref(inner) => format!("*{}", expr_to_string(inner)),
+    }
+}
+
 fn desugar_borrows(
     f: &mut FnItem,
     mangled: &str,
@@ -5976,6 +7245,11 @@ fn desugar_borrows(
     cx: &Cx,
     str_kinds: &HashMap<String, StrKind>,
 ) -> RsaResult<()> {
+    // D8 (muse 37928, §3.2): call-result borrows are not tracked yet —
+    // reject a `let x = f(...)` / `x = f(...)` whose callee returns a
+    // borrow before the borrow pass runs, so the untracked alias can
+    // never reach a push / use silently (P-M2).
+    check_call_result_borrows(&f.body, cur, cx)?;
     let mut muts: HashMap<String, bool> = HashMap::new();
     for p in &f.params {
         muts.insert(p.name.clone(), p.mutable);
@@ -7721,18 +8995,123 @@ mod tests {
 
     #[test]
     fn rejects_push_after_escaping_call_result() {
-        // D6 (G5 gate, probe P-M): `m2 = f(&mut v[0])` may return an
-        // alias the pass never tracks; the gate keeps the push rejected
-        // even though `r` itself is dead at the push.
+        // D8 (muse 37928): the rejection point moves from the push to
+        // the binding — `m2 = f(&mut v[0])` returns a borrow the pass
+        // never tracks, so the precheck rejects it at `let m2` before
+        // any push check runs. (Pre-D8 this was the D6 G5-gate probe
+        // P-M, rejected at the push with
+        // DEF-RSA-PUSH-WHILE-SHARED-LIVE; the gate itself is still
+        // covered by P-D / the push-while-live tests.)
         let f = parse_source(
             "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; let m2 = f(&mut v[0]); v.push(30); println!(\"{}\", *m2); }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"),
+            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn rejects_call_result_borrow_cell() {
+        // D8 (muse 37928, P-M2): `m2 = f(&mut v[0])` returns a borrow
+        // the pass never tracks (and the cell rewrite detaches it from
+        // `v[0]` after the copy-back window, so `*m2 = 99` would not
+        // even reach `v[0]`); reject loudly at the binding point
+        // instead of silently accepting a dangling alias.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m2 = f(&mut v[0]); v.push(30); println!(\"{}\", *m2); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("returns a borrow of parameter `m` (argument `&mut v[0]`)"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_call_result_borrow_plain_local() {
+        // D8 (muse 37928, P-M2 plain-local form): the same hole with
+        // a plain local — `m2` never enters live/seen_*, so `x = 1`
+        // after the binding would silently dangle it.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut x: i32 = 5; let m2 = f(&mut x); x = 1; println!(\"{}\", *m2); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("returns a borrow of parameter `m` (argument `&mut x`)"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_call_result_borrow_unknown_origin() {
+        // D8: a callee returning a borrow from two different
+        // parameters has no single origin — still loud, without
+        // naming a parameter.
+        let f = parse_source(
+            "fn pick(c: i32, a: &i32, b: &i32) -> &i32 { if c > 0 { return a; } else { return b; } } fn main() { let x: i32 = 1; let y: i32 = 2; let m = pick(1, &x, &y); println!(\"{}\", *m); }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "returns a borrow of unknown origin; call-result borrows are not tracked yet (D8)"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn bare_call_result_borrow_discarded_lowers() {
+        // D8 positive control: a bare statement call discards the
+        // borrow result, so there is no binding to dangle and the
+        // precheck stays silent.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut x: i32 = 5; f(&mut x); println!(\"{}\", x); }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn main() -> i32"), "{sla}");
+    }
+
+    #[test]
+    fn fn_summaries_track_writes_and_origin() {
+        // D8 (muse 37928): direct assertions on the computed
+        // summaries — transitive read-only forwarding stays
+        // read-only, a writing callee stays a write, and a borrow
+        // returned through a call keeps its origin parameter.
+        let k = krate(&[(
+            &[],
+            "fn read_it(x: &i32) -> i32 { return *x; } fn fwd(a: &i32, b: &i32) -> i32 { let u = read_it(a); let v = read_it(b); return u + v; } fn mid(m: &mut i32) -> i32 { *m = 1; return 0; } fn fwd_w(a: &i32, b: &i32) -> i32 { let u = mid(a); let v = mid(b); return u + v; } fn id(m: &i32) -> &i32 { return g(m); } fn g(x: &i32) -> &i32 { return x; } fn main() -> i32 { return 0; }",
+        )]);
+        let mut cx = Cx::build(&k).unwrap();
+        compute_fn_summaries(&mut cx, &k);
+        let fwd = cx.fn_summaries.get("fwd").unwrap();
+        assert!(!fwd.writes_through[0] && !fwd.writes_through[1], "{fwd:?}");
+        assert!(!fwd.returns_borrow);
+        assert_eq!(fwd.return_origin, None);
+        let fwd_w = cx.fn_summaries.get("fwd_w").unwrap();
+        assert!(fwd_w.writes_through[0] && fwd_w.writes_through[1], "{fwd_w:?}");
+        let id = cx.fn_summaries.get("id").unwrap();
+        assert!(id.returns_borrow);
+        assert_eq!(id.return_origin, Some(0), "{id:?}");
+        let g = cx.fn_summaries.get("g").unwrap();
+        assert!(g.returns_borrow);
+        assert_eq!(g.return_origin, Some(0), "{g:?}");
     }
 
     #[test]

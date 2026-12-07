@@ -1,0 +1,12 @@
+// expect: call-result borrows are not tracked yet (D8)
+// D8 (muse 37928, P-M2): `m2 = f(&mut v[0])` returns a borrow the pass never tracks;
+// the cell rewrite detaches it from `v[0]` after the copy-back window.
+fn f(m: &mut i32) -> &mut i32 { return m; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let m2 = f(&mut v[0]);
+    v.push(30);
+    println!("{}", *m2);
+    return 0;
+}

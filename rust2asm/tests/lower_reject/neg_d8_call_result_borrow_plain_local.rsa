@@ -1,0 +1,11 @@
+// expect: call-result borrows are not tracked yet (D8)
+// D8 (muse 37928, P-M2 plain-local form): `m2 = f(&mut x)` — the same
+// hole with a plain local; `m2` never enters live/seen_*.
+fn f(m: &mut i32) -> &mut i32 { return m; }
+fn main() -> i32 {
+    let mut x: i32 = 5;
+    let m2 = f(&mut x);
+    x = 1;
+    println!("{}", *m2);
+    return 0;
+}

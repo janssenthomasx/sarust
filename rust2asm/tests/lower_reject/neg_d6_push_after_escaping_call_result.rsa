@@ -1,6 +1,7 @@
-// expect: DEF-RSA-PUSH-WHILE-SHARED-LIVE
-// D6 G5 gate (muse 37225, probe P-M): m2 = f(&mut v[0]) may return an alias the pass never tracks;
-// the gate keeps the push rejected even though r itself is dead at the push.
+// expect: call-result borrows are not tracked yet (D8)
+// D8 (muse 37928): P-M now rejects at `let m2` (call-result borrow
+// precheck); pre-D8 this was the D6 G5-gate probe, rejected at the
+// push with DEF-RSA-PUSH-WHILE-SHARED-LIVE.
 fn f(m: &mut i32) -> &mut i32 { return m; }
 fn main() -> i32 {
     let mut v: Vec<i32> = Vec::new();
