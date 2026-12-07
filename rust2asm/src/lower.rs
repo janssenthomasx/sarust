@@ -5253,6 +5253,34 @@ impl<'a> BorrowPass<'a> {
         Ok(())
     }
 
+    /// D10 Step 3 (3a): the parameter a live borrow is rooted at, if
+    /// any. Starts from the binding's target root and follows the
+    /// reborrow_of chain (a reborrow's target may name the suspended
+    /// borrow rather than the ultimate place). Returns the parameter
+    /// name. A root that is neither a parameter nor a live reborrow
+    /// source is not param-rooted.
+    fn live_borrow_param_root(
+        &self,
+        name: &str,
+        live: &HashMap<String, BorrowBind>,
+    ) -> Option<String> {
+        let mut cur = name.to_string();
+        // Reborrow chains are short (one link per reborrow); bound the
+        // walk so a corrupted chain cannot loop forever.
+        for _ in 0..live.len().max(1) {
+            let b = live.get(&cur)?;
+            let root = b.target.root.clone();
+            if self.param_borrows.contains_key(&root) {
+                return Some(root);
+            }
+            match &b.reborrow_of {
+                Some(src) => cur = src.clone(),
+                None => return None,
+            }
+        }
+        None
+    }
+
     /// Escape check for a `return` expression.
     fn check_return(
         &self,
@@ -5281,6 +5309,28 @@ impl<'a> BorrowPass<'a> {
         }
         if let Expr::Path(name) = e {
             if live.contains_key(name) {
+                // D10 Step 3 (3a): a live borrow rooted at a parameter
+                // may be returned — accept iff the root traces to a
+                // parameter (following reborrow_of) AND this
+                // function's computed return_origin names the same
+                // parameter (defensive cross-check against the
+                // summary; a mismatch stays loud).
+                if let Some(root) = self.live_borrow_param_root(name, live) {
+                    let cross_ok = match self.cx.fn_summaries.get(self.fname) {
+                        Some(s) => match s.param_names.iter().position(|p| p == &root) {
+                            Some(j) => s.return_origin == Some(j),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                    if cross_ok {
+                        return Ok(());
+                    }
+                    return Err(self.lower_err(format!(
+                        "in fn '{}': cannot return borrow `{name}`: the return origin does not match this function's computed return origin (D10: defensive cross-check)",
+                        self.fname
+                    )));
+                }
                 return Err(self.lower_err(format!(
                     "in fn '{}': cannot return borrow `{name}`: borrows cannot escape the function in the M4 slice (M4)",
                     self.fname
@@ -9585,6 +9635,106 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains("returns a borrow of unknown origin"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn return_param_field_borrow_lowers() {
+        // D10 Step 3 (muse 38375, 3a): `return r` where `r` is a live
+        // borrow rooted at a parameter is accepted — the return origin
+        // cross-check agrees (the summary pins the same parameter).
+        // (A `&Vec<i32>` parameter does not map in the M2 first slice
+        // — `map_ty` rejects generic `&Vec<...>` — so the shape uses
+        // a struct field borrow instead.)
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn first(p: &Pair) -> &i32 { let r = &p.a; return r; } fn main() -> i32 { let q = Pair { a: 7, b: 8 }; let x = first(&q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn first("), "{sla}");
+    }
+
+    #[test]
+    fn return_reborrow_of_param_borrow_lowers() {
+        // D10 Step 3 (muse 38375, 3a): a reborrow chain rooted at a
+        // parameter is accepted — `s = &*r` takes `r`'s target, so the
+        // trace reaches the parameter (directly and via reborrow_of).
+        // (Struct field shape: `&Vec<i32>` parameters do not map in
+        // the M2 first slice.)
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn first(p: &Pair) -> &i32 { let r = &p.a; let s = &*r; return s; } fn main() -> i32 { let q = Pair { a: 7, b: 8 }; let x = first(&q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn first("), "{sla}");
+    }
+
+    #[test]
+    fn return_call_result_borrow_param_rooted_lowers() {
+        // D10 Step 3 (muse 38375, 3a + Step 2 2b): returning a
+        // call-result borrow rooted at a parameter is accepted — `m2`
+        // targets the logical origin place `p.a` and the summary
+        // cross-check agrees. (Step 6 must verify what SLA does with
+        // the cell-backed borrow on the return path; D10-L22. Struct
+        // field shape: `&Vec<i32>` parameters do not map in the M2
+        // first slice.)
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn id(m: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let m2 = id(&mut p.a); return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn get("), "{sla}");
+    }
+
+    #[test]
+    fn rejects_return_borrow_of_local() {
+        // D10 Step 3 (muse 38375, 3a guard): `return r` where `r`
+        // borrows a local stays rejected — the M4 diagnostic is
+        // unchanged.
+        let f = parse_source(
+            "fn f() -> &i32 { let x: i32 = 5; let r = &x; return r; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot return borrow `r`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_return_borrow_cross_origin_mismatch() {
+        // D10 Step 3 (muse 38375, 3a cross-check): two returns naming
+        // different parameters leave return_origin unknown, so a
+        // param-rooted `return r` is still rejected — now with the D10
+        // defensive cross-check diagnostic, not the M4 one.
+        let f = parse_source(
+            "fn f(v: &Vec<i32>, w: &Vec<i32>, c: i32) -> &i32 { let r = &v[0]; let s = &w[0]; if c > 0 { return r; } else { return s; } } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "does not match this function's computed return origin (D10: defensive cross-check)"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_return_borrow_expr() {
+        // D10 Step 3 (muse 38375, 3b guard): `return &v[0]` (a
+        // non-Path borrow expression) stays rejected — the
+        // expr_contains_escaping_borrow arm is untouched.
+        let f = parse_source(
+            "fn f(v: &Vec<i32>) -> &i32 { return &v[0]; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("cannot return a borrow: borrows cannot escape"),
             "{e}"
         );
     }

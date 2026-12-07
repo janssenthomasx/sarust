@@ -1,0 +1,10 @@
+// D10 Step 3: sound param-rooted return — `first` returns `r`, a live
+// borrow of its parameter's field; the return origin cross-check agrees.
+struct Pair { a: i32, b: i32 }
+fn first(p: &Pair) -> &i32 { let r = &p.a; return r; }
+fn main() -> i32 {
+    let q = Pair { a: 7, b: 8 };
+    let x = first(&q);
+    println!("{}", *x);
+    return 0;
+}
