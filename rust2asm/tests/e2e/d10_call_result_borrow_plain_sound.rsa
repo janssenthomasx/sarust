@@ -1,0 +1,10 @@
+// D10 Step 2: sound plain-local write-through — m2 borrows x via a call,
+// writes through it, then x reads 7.
+fn f(m: &mut i32) -> &mut i32 { return m; }
+fn main() -> i32 {
+    let mut x: i32 = 5;
+    let m2 = f(&mut x);
+    *m2 = 7;
+    println!("{}", x);
+    return 0;
+}

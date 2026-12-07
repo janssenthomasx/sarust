@@ -1,6 +1,8 @@
-// expect: call-result borrows are not tracked yet (D8)
-// D8 (muse 37928, P-M2 plain-local form): `m2 = f(&mut x)` — the same
-// hole with a plain local; `m2` never enters live/seen_*.
+// expect: cannot assign to `x` while borrow `m2` is still live
+// D10 Step 2 (muse 38375): `m2 = f(&mut x)` is now accepted and tracked
+// (it enters live); `x = 1` after the binding is rejected by check_assign.
+// (D8: the precheck rejected at the binding with "call-result borrows
+// are not tracked yet (D8)".)
 fn f(m: &mut i32) -> &mut i32 { return m; }
 fn main() -> i32 {
     let mut x: i32 = 5;

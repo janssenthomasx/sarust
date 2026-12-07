@@ -1,6 +1,9 @@
-// expect: call-result borrows are not tracked yet (D8)
-// D8 (muse 37928, P-M2): `m2 = f(&mut v[0])` returns a borrow the pass never tracks;
-// the cell rewrite detaches it from `v[0]` after the copy-back window.
+// expect: while mutable borrow `m2` is still in scope
+// D10 Step 2 (muse 38375): `m2 = f(&mut v[0])` is now accepted and tracked
+// (the origin argument's cell is attached to `m2`, copy-back at its
+// release); the push is rejected via `m2` (DEF-RSA-PUSH-WHILE-MUT-LIVE).
+// (D8: the precheck rejected at the binding with "call-result borrows
+// are not tracked yet (D8)".)
 fn f(m: &mut i32) -> &mut i32 { return m; }
 fn main() -> i32 {
     let mut v: Vec<i32> = Vec::new();

@@ -1,0 +1,11 @@
+// D10 Step 2: sound cell write-through — m2 borrows v[0] via a call,
+// writes through it, then the copy-back lands v[0] = 7 (Q7 nail).
+fn f(m: &mut i32) -> &mut i32 { return m; }
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    let m2 = f(&mut v[0]);
+    *m2 = 7;
+    println!("{}", v[0]);
+    return 0;
+}

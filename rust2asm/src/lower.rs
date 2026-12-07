@@ -4124,6 +4124,17 @@ impl<'a> BorrowPass<'a> {
     /// already-accepted code changes output.
     fn last_use_of(&self, stmts: &[Stmt], b: &BorrowBind) -> Option<usize> {
         if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+            // D10 Step 2 (2c): a call-result borrow has no generation
+            // in the dseg table (the D2 walker only creates
+            // generations for Ref inits) — the table's
+            // `last_use_in_list` is None even when the borrow IS
+            // used, which would silently skip the write-vs-live
+            // conflict in `check_assign` (its overlap loop only
+            // rejects on `Some(j)`). Fall back to the per-list scan
+            // for such names (the pre-D4 rule).
+            if dseg.uk.gens_of(&b.name).is_empty() {
+                return self.last_use_of_scan(stmts, b);
+            }
             let to = rebind_indices(stmts, &b.name)
                 .iter()
                 .find(|&&j| j > b.created)
@@ -4162,6 +4173,11 @@ impl<'a> BorrowPass<'a> {
             .copied()
             .unwrap_or(stmts.len());
         if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+            // D10 Step 2 (2c): same scan fallback as `last_use_of`
+            // (a call-result borrow has no dseg generation).
+            if dseg.uk.gens_of(&b.name).is_empty() {
+                return first_use_in_range(stmts, &b.name, b.created, to, at_or_after);
+            }
             return dseg.first_use_in_list(list, &b.name, b.created, to, at_or_after);
         }
         first_use_in_range(stmts, &b.name, b.created, to, at_or_after)
@@ -5243,6 +5259,26 @@ impl<'a> BorrowPass<'a> {
         e: &Expr,
         live: &HashMap<String, BorrowBind>,
     ) -> RsaResult<()> {
+        // D10 Step 2 (2e): `return f(...)` where `f` returns a borrow
+        // — the D8 precheck never judged return position, and the
+        // value currently passes silently. Judge it here (see
+        // `check_return_call`); anything else falls through to the
+        // existing M4 checks below.
+        if let Expr::Call { func, args } = e {
+            if let Expr::Path(name) = func.as_ref() {
+                if !name.contains("::") {
+                    if let Some((mangled, info)) =
+                        resolve_borrow_callee(name, self.cur, self.cx)
+                    {
+                        if let Some(ret) = info.ret.as_deref() {
+                            if norm_ty(ret).starts_with('&') {
+                                return self.check_return_call(name, &mangled, args, live);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Expr::Path(name) = e {
             if live.contains_key(name) {
                 return Err(self.lower_err(format!(
@@ -5257,6 +5293,82 @@ impl<'a> BorrowPass<'a> {
         if self.expr_contains_escaping_borrow(e, false) {
             return Err(self.lower_err(format!(
                 "in fn '{}': cannot return a borrow: borrows cannot escape the function in the M4 slice (M4)",
+                self.fname
+            )));
+        }
+        Ok(())
+    }
+
+    /// D10 Step 2 (2e): judge `return f(...)` where `f` returns a
+    /// borrow. Accept only when the callee's origin is known, the
+    /// origin argument resolves to a place rooted at a parameter of
+    /// this function, and this function's own computed return origin
+    /// names the same parameter (defensive cross-check against
+    /// `return_origin_of`). Anything else rejects loudly.
+    fn check_return_call(
+        &self,
+        name: &str,
+        mangled: &str,
+        args: &[Expr],
+        live: &HashMap<String, BorrowBind>,
+    ) -> RsaResult<()> {
+        let unknown = || {
+            self.lower_err(format!(
+                "in fn '{}': cannot return the result of `{name}(...)`: the call returns a borrow of unknown origin (D10: the origin argument must resolve to a place rooted at a parameter)",
+                self.fname
+            ))
+        };
+        let Some(summary) = self.cx.fn_summaries.get(mangled) else {
+            return Err(self.lower_err(format!(
+                "in fn '{}': cannot return the result of `{name}(...)`: no cross-function summary for this callee (D10)",
+                self.fname
+            )));
+        };
+        let Some(j) = summary.return_origin else {
+            return Err(unknown());
+        };
+        let Some(arg) = args.get(j) else {
+            return Err(unknown());
+        };
+        // Resolve the origin argument to a place: strip one outer
+        // `&` / `&mut` if present (a bare borrow binding is also a
+        // place here), then resolve through the borrows live at the
+        // return. A double deref is not a place (classify_ref
+        // discipline).
+        let inner = match arg {
+            Expr::Ref { inner, .. } => inner.as_ref(),
+            _ => arg,
+        };
+        if let Expr::Deref(d) = inner {
+            if matches!(d.as_ref(), Expr::Deref(_)) {
+                return Err(unknown());
+            }
+        }
+        let Some(place) = effective_place(inner, live) else {
+            return Err(unknown());
+        };
+        if !self.param_borrows.contains_key(&place.root) {
+            return Err(self.lower_err(format!(
+                "in fn '{}': cannot return the result of `{name}(...)`: the origin argument is not rooted at a parameter of this function (D10)",
+                self.fname
+            )));
+        }
+        // Defensive cross-check: this function's own computed return
+        // origin must name the same parameter.
+        let cross_ok = match self.cx.fn_summaries.get(self.fname) {
+            Some(s) => match s.return_origin {
+                Some(k) => s
+                    .param_names
+                    .get(k)
+                    .map(|p| p == &place.root)
+                    .unwrap_or(false),
+                None => false,
+            },
+            None => false,
+        };
+        if !cross_ok {
+            return Err(self.lower_err(format!(
+                "in fn '{}': cannot return the result of `{name}(...)`: the origin does not match this function's computed return origin (D10: defensive cross-check)",
                 self.fname
             )));
         }
@@ -5286,11 +5398,20 @@ impl<'a> BorrowPass<'a> {
         // declared outside an enclosing loop, inside the loop body.
         // The old generation cannot be released soundly inside the
         // loop (D0 l_g stays rejected; see DESIGN.md §D5.6).
-        if let Stmt::Assign {
-            target: AssignTarget::Path(n),
-            value: Expr::Ref { .. },
-        } = stmt
-        {
+        // D10 Step 2: a call-result rebind (`m2 = f(...)`) is a
+        // rebind too — same rejection when the call flips.
+        let loop_rebind_target: Option<&String> = match stmt {
+            Stmt::Assign {
+                target: AssignTarget::Path(n),
+                value: Expr::Ref { .. },
+            } => Some(n),
+            Stmt::Assign {
+                target: AssignTarget::Path(n),
+                value: Expr::Call { func, args },
+            } if call_result_flip(func, args, self.cur, self.cx).is_some() => Some(n),
+            _ => None,
+        };
+        if let Some(n) = loop_rebind_target {
             if (live.contains_key(n) || self.borrow_names.contains(n)) && self.in_loop_entry(n) {
                 return Err(self.lower_err(format!(
                     "in fn '{}': cannot rebind borrow `{}` inside a loop body: the binding is declared outside the loop (D5: loop-carried rebind of an outer borrow; the old generation cannot be released soundly inside the loop)",
@@ -5423,6 +5544,65 @@ impl<'a> BorrowPass<'a> {
     /// a creation / rebind cell's copy-back is stored in the binding
     /// and emitted after its last use, not here.
     #[allow(clippy::too_many_arguments)]
+    /// D10 Step 2 (2b): resolve a `let` / assignment initializer
+    /// that is a call to a borrow-returning callee with a known
+    /// origin into the borrow binding to register. Returns the
+    /// origin place (resolved against `live`, pre-rewrite), the
+    /// reborrow source (if the origin argument is itself a
+    /// reborrow), the callee's mutability, and the origin argument
+    /// index — or None when the initializer is not a flipping
+    /// call-result binding. Errors loudly when the precheck accepted
+    /// a binding this pass cannot resolve (never silent: the
+    /// precheck and this resolution must agree, and the only way
+    /// they can disagree is a place the syntactic test accepts but
+    /// `effective_place` cannot resolve).
+    fn call_result_binding(
+        &self,
+        init: &Expr,
+        live: &HashMap<String, BorrowBind>,
+    ) -> RsaResult<Option<(Place, Option<String>, bool, usize)>> {
+        let Expr::Call { func, args } = init else {
+            return Ok(None);
+        };
+        let Some((_, j, mutable)) = call_result_flip(func, args, self.cur, self.cx) else {
+            return Ok(None);
+        };
+        let arg = &args[j];
+        let inner = call_result_origin_arg_place(arg).ok_or_else(|| {
+            self.lower_err(format!(
+                "in fn '{}': call-result borrow: the origin argument does not resolve to a place (D10: internal inconsistency with the precheck)",
+                self.fname
+            ))
+        })?;
+        let place = effective_place(inner, live).ok_or_else(|| {
+            self.lower_err(format!(
+                "in fn '{}': call-result borrow: the origin argument does not resolve to a place the pass can track (D10: the argument names a borrow that is not live here)",
+                self.fname
+            ))
+        })?;
+        let reborrow_of = reborrow_source(inner, live);
+        Ok(Some((place, reborrow_of, mutable, j)))
+    }
+
+    /// D10 Step 2 (2b): after the cell rewrite, find the cell the
+    /// rewrite created for the call's j-th argument, if any. The
+    /// rewritten argument is `&<cell>`; a plain `&x` / `&mut x`
+    /// argument is unchanged by the rewrite and matches no cell
+    /// (cell names are fresh `__m4_cell_N`, never a user local).
+    fn rewritten_call_arg_cell(init: &Expr, j: usize, cells: &[CellInfo]) -> Option<CellInfo> {
+        let Expr::Call { args, .. } = init else {
+            return None;
+        };
+        let arg = args.get(j)?;
+        let Expr::Ref { inner, .. } = arg else {
+            return None;
+        };
+        let Expr::Path(cell_name) = inner.as_ref() else {
+            return None;
+        };
+        cells.iter().find(|c| &c.name == cell_name).cloned()
+    }
+
     fn transform_stmt(
         &mut self,
         stmt: &mut Stmt,
@@ -5514,14 +5694,48 @@ impl<'a> BorrowPass<'a> {
                         // Not a creation: rewrite `&mut <field>` /
                         // `&mut <index>` temps in the init (call
                         // args, ...), and guard shared `&v[i]` temps.
+                        // D10 Step 2 (2b): a call-result binding is
+                        // resolved here, before the rewrite (the
+                        // origin argument is pre-rewrite); its origin
+                        // argument's cell, if the rewrite created
+                        // one, is attached to the new borrow binding
+                        // and its copy-back is withheld from `post`
+                        // (Q7: it runs at the binding's release).
+                        let call_bind = self.call_result_binding(&init_e, live)?;
                         let (cells, guards) =
                             self.rewrite_field_mut_cells(&mut init_e, live)?;
+                        let origin_cell = match &call_bind {
+                            Some((_, _, _, j)) => {
+                                Self::rewritten_call_arg_cell(&init_e, *j, &cells)
+                            }
+                            None => None,
+                        };
                         for c in &cells {
                             pre.push(Self::cell_let_stmt(c));
-                            post.push(Self::cell_copyback_stmt(c));
+                            if origin_cell.as_ref().map_or(true, |o| o.name != c.name) {
+                                post.push(Self::cell_copyback_stmt(c));
+                            }
                         }
                         for g in &guards {
                             pre.push(Self::guard_let_stmt(g));
+                        }
+                        if let Some((place, reborrow_of, mutable, _)) = call_bind {
+                            if mutable {
+                                self.seen_mut.push((name.clone(), place.clone()));
+                            } else {
+                                self.seen_shared.push((name.clone(), place.clone()));
+                            }
+                            let bind = BorrowBind {
+                                name: name.clone(),
+                                mutable,
+                                target: place,
+                                cell: origin_cell,
+                                created: i,
+                                created_here: true,
+                                reborrow_of,
+                            };
+                            self.borrow_names.insert(name.clone());
+                            live.insert(name.clone(), bind);
                         }
                     }
                     *init = Some(init_e);
@@ -5621,6 +5835,57 @@ impl<'a> BorrowPass<'a> {
                         live.insert(tname, bind);
                     }
                     return Ok(());
+                }
+                // D10 Step 2 (2b): a call-result rebind (`m2 =
+                // f(...)` where `m2` is a borrow binding): same
+                // registration as the `let` form, with the origin
+                // argument's cell attached to the new generation.
+                // (The Ref rebind above already returned; a
+                // non-flipping call falls through to the generic
+                // path below, which drops the old binding.)
+                let is_call_rebind = matches!(target, AssignTarget::Path(n) if live.contains_key(n) || self.borrow_names.contains(n))
+                    && matches!(value, Expr::Call { .. });
+                if is_call_rebind {
+                    if let Some((place, reborrow_of, mutable, j)) =
+                        self.call_result_binding(value, live)?
+                    {
+                        let tname = match target {
+                            AssignTarget::Path(n) => n.clone(),
+                            _ => unreachable!(),
+                        };
+                        let (all_cells, all_guards) =
+                            self.rewrite_field_mut_cells(value, live)?;
+                        let origin_cell =
+                            Self::rewritten_call_arg_cell(value, j, &all_cells);
+                        for c in &all_cells {
+                            pre.push(Self::cell_let_stmt(c));
+                            if origin_cell.as_ref().map_or(true, |o| o.name != c.name) {
+                                post.push(Self::cell_copyback_stmt(c));
+                            }
+                        }
+                        for g in &all_guards {
+                            pre.push(Self::guard_let_stmt(g));
+                        }
+                        if mutable {
+                            self.seen_mut.push((tname.clone(), place.clone()));
+                        } else {
+                            self.seen_shared.push((tname.clone(), place.clone()));
+                        }
+                        let bind = BorrowBind {
+                            name: tname.clone(),
+                            mutable,
+                            target: place,
+                            cell: origin_cell,
+                            created: i,
+                            created_here: true,
+                            reborrow_of,
+                        };
+                        self.borrow_names.insert(tname.clone());
+                        live.insert(tname, bind);
+                        return Ok(());
+                    }
+                    // Not a flipping call: fall through to the generic
+                    // path below (rewrite + drop the old binding).
                 }
                 // Not a rebind: rewrite `&mut <field>` / `&mut <index>`
                 // temps in the value and in the target's
@@ -5749,6 +6014,25 @@ impl<'a> BorrowPass<'a> {
                     return false;
                 }
                 if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+                    // D10 Step 2 (2c): a call-result borrow has no
+                    // generation in the dseg table — the D2 walker
+                    // (`walk_stmt_full`) only creates generations
+                    // for Ref inits, so the table cannot place its
+                    // release (its `last_use_in_list` is None even
+                    // when the borrow IS used, and the "unused"
+                    // branch below would release it right after its
+                    // creation, before its uses). Fall back to the
+                    // per-list scan (the pre-D4 rule) for such names.
+                    // The scan is flat, so a call-result borrow used
+                    // only inside a branch / loop arm may release
+                    // early — D11 (D10-L*).
+                    if dseg.uk.gens_of(&b.name).is_empty() {
+                        return b.created_here
+                            && match self.last_use_of_scan(stmts, b) {
+                                Some(j) => j == i,
+                                None => b.created == i,
+                            };
+                    }
                     if self.is_release_point_for(stmts, b, i) {
                         return true;
                     }
@@ -7026,13 +7310,17 @@ fn check_call_result_borrows_stmt(st: &Stmt, cur: &[String], cx: &Cx) -> RsaResu
             ..
         } => {
             if let Expr::Call { func, args } = init {
-                check_call_binding(&format!("let {name}"), func, args, cur, cx)?;
+                check_call_binding(&format!("let {name}"), func, args, cur, cx, true)?;
             }
             check_call_result_borrows_expr(init, cur, cx)?;
         }
         Stmt::Assign { target, value } => {
             if let Expr::Call { func, args } = value {
-                check_call_binding(&place_to_string(target), func, args, cur, cx)?;
+                // D10 Step 2 (2a): only a plain-path target is a
+                // trackable rebind; a borrow stored into a field /
+                // index / deref target keeps the D8 rejection.
+                let trackable = matches!(target, AssignTarget::Path(_));
+                check_call_binding(&place_to_string(target), func, args, cur, cx, trackable)?;
             }
             check_call_result_borrows_expr(value, cur, cx)?;
             check_call_result_borrows_target(target, cur, cx)?;
@@ -7168,14 +7456,77 @@ fn resolve_borrow_callee<'a>(
     None
 }
 
+/// D10 Step 2 (2a): resolve the origin argument of a borrow-returning
+/// call to the place it denotes, syntactically. The precheck has no
+/// `live` map, so this is a shape test only: the argument must be a
+/// `&` / `&mut` reference whose inner is a Path / Field / Index /
+/// Deref chain with a local root (a double deref is not a place here,
+/// same discipline as `classify_ref`). A bare-Path argument (a borrow
+/// binding passed directly) is not accepted here — it stays a loud
+/// unknown-origin reject (D10-L*: the reborrow/release analysis for
+/// that shape is not done in this step). Returns the inner place
+/// expression. The BorrowPass re-resolves the same argument against
+/// `live` at registration time; anything this accepts but the pass
+/// cannot resolve is a loud error there, never a silent hole.
+fn call_result_origin_arg_place(arg: &Expr) -> Option<&Expr> {
+    let inner = match arg {
+        Expr::Ref { inner, .. } => inner.as_ref(),
+        _ => return None,
+    };
+    if let Expr::Deref(d) = inner {
+        if matches!(d.as_ref(), Expr::Deref(_)) {
+            return None;
+        }
+    }
+    if expr_root_name(inner).is_some() {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
+/// D10 Step 2 (2a): the flip decision for a call-result binding.
+/// Returns the callee's mangled name, its origin parameter index, and
+/// whether the callee returns `&mut` (vs `&`) when the call flips to
+/// a tracked call-result borrow: the callee resolves, returns a
+/// borrow, has a known single origin, and the origin argument
+/// resolves to a place. Returns None otherwise.
+fn call_result_flip(
+    func: &Expr,
+    args: &[Expr],
+    cur: &[String],
+    cx: &Cx,
+) -> Option<(String, usize, bool)> {
+    let Expr::Path(name) = func else {
+        return None;
+    };
+    if name.contains("::") {
+        return None;
+    }
+    let (mangled, info) = resolve_borrow_callee(name, cur, cx)?;
+    let ret = info.ret.as_deref()?;
+    if !norm_ty(ret).starts_with('&') {
+        return None;
+    }
+    let summary = cx.fn_summaries.get(&mangled)?;
+    let j = summary.return_origin?;
+    let arg = args.get(j)?;
+    call_result_origin_arg_place(arg)?;
+    Some((mangled, j, norm_ty(ret).starts_with("&mut")))
+}
+
 /// D8: the call-result-borrow rejection for one `let` / assignment
-/// binding whose initializer is a call.
+/// binding whose initializer is a call. D10 Step 2 (2a): a trackable
+/// binding (a `let`, or an assignment to a plain path) whose origin
+/// argument resolves to a place is accepted — the BorrowPass tracks
+/// it; anything else keeps the D8 rejection.
 fn check_call_binding(
     label: &str,
     func: &Expr,
     args: &[Expr],
     cur: &[String],
     cx: &Cx,
+    trackable: bool,
 ) -> RsaResult<()> {
     let name = match func {
         Expr::Path(n) if !n.contains("::") => n.as_str(),
@@ -7203,18 +7554,33 @@ fn check_call_binding(
     };
     match summary.return_origin {
         Some(j) => {
-            let pname = summary
-                .param_names
-                .get(j)
-                .map(|p| p.as_str())
-                .unwrap_or("?");
-            let arg = args
-                .get(j)
-                .map(expr_to_string)
-                .unwrap_or_else(|| "?".to_string());
-            Err(RsaError::lower(format!(
-                "`{label} = {name}(...)`: call to `{name}` returns a borrow of parameter `{pname}` (argument `{arg}`); call-result borrows are not tracked yet (D8)"
-            )))
+            // D10 Step 2 (2a): a trackable binding whose origin
+            // argument resolves to a place is accepted — the
+            // BorrowPass registers the call-result borrow and tracks
+            // it (see 2b). Any other shape keeps the D8 rejection
+            // (the pass cannot track a borrow stored into a field /
+            // index / deref target).
+            if trackable {
+                match call_result_flip(func, args, cur, cx) {
+                    Some(_) => Ok(()),
+                    None => Err(RsaError::lower(format!(
+                        "`{label} = {name}(...)`: call to `{name}` returns a borrow of unknown origin; call-result borrows are not tracked yet (D8)"
+                    ))),
+                }
+            } else {
+                let pname = summary
+                    .param_names
+                    .get(j)
+                    .map(|p| p.as_str())
+                    .unwrap_or("?");
+                let arg = args
+                    .get(j)
+                    .map(expr_to_string)
+                    .unwrap_or_else(|| "?".to_string());
+                Err(RsaError::lower(format!(
+                    "`{label} = {name}(...)`: call to `{name}` returns a borrow of parameter `{pname}` (argument `{arg}`); call-result borrows are not tracked yet (D8)"
+                )))
+            }
         }
         None => Err(RsaError::lower(format!(
             "`{label} = {name}(...)`: call to `{name}` returns a borrow of unknown origin; call-result borrows are not tracked yet (D8)"
@@ -9020,64 +9386,71 @@ mod tests {
 
     #[test]
     fn rejects_push_after_escaping_call_result() {
-        // D8 (muse 37928): the rejection point moves from the push to
-        // the binding — `m2 = f(&mut v[0])` returns a borrow the pass
-        // never tracks, so the precheck rejects it at `let m2` before
-        // any push check runs. (Pre-D8 this was the D6 G5-gate probe
-        // P-M, rejected at the push with
-        // DEF-RSA-PUSH-WHILE-SHARED-LIVE; the gate itself is still
-        // covered by P-D / the push-while-live tests.)
+        // D10 Step 2 (muse 38375): the binding is now accepted and
+        // tracked — `m2 = f(&mut v[0])` enters live/seen_* — so the
+        // rejection moves from the binding to the push. The push is
+        // rejected via the shared borrow `r` (check_mutating_method
+        // checks seen_shared first); `m2`'s own tracking is asserted
+        // by rejects_call_result_borrow_cell below. (D8: the precheck
+        // rejected at the binding with "call-result borrows are not
+        // tracked yet (D8)".)
         let f = parse_source(
             "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v; let m2 = f(&mut v[0]); v.push(30); println!(\"{}\", *m2); }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
+            e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"),
+            "{e}"
+        );
+        assert!(
+            e.to_string()
+                .contains("while shared borrow `r` is still in scope"),
             "{e}"
         );
     }
 
     #[test]
     fn rejects_call_result_borrow_cell() {
-        // D8 (muse 37928, P-M2): `m2 = f(&mut v[0])` returns a borrow
-        // the pass never tracks (and the cell rewrite detaches it from
-        // `v[0]` after the copy-back window, so `*m2 = 99` would not
-        // even reach `v[0]`); reject loudly at the binding point
-        // instead of silently accepting a dangling alias.
+        // D10 Step 2 (muse 38375): the binding is now accepted and
+        // tracked — `m2 = f(&mut v[0])` enters live/seen_* with the
+        // origin argument's cell attached (Q7: its copy-back runs at
+        // `m2`'s release, not in `post`) — so the push is rejected
+        // via `m2` itself (DEF-RSA-PUSH-WHILE-MUT-LIVE). (D8: the
+        // precheck rejected at the binding with "call-result borrows
+        // are not tracked yet (D8)".)
         let f = parse_source(
             "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let m2 = f(&mut v[0]); v.push(30); println!(\"{}\", *m2); }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
+            e.to_string().contains("DEF-RSA-PUSH-WHILE-MUT-LIVE"),
             "{e}"
         );
         assert!(
             e.to_string()
-                .contains("returns a borrow of parameter `m` (argument `&mut v[0]`)"),
+                .contains("while mutable borrow `m2` is still in scope"),
             "{e}"
         );
     }
 
     #[test]
     fn rejects_call_result_borrow_plain_local() {
-        // D8 (muse 37928, P-M2 plain-local form): the same hole with
-        // a plain local — `m2` never enters live/seen_*, so `x = 1`
-        // after the binding would silently dangle it.
+        // D10 Step 2 (muse 38375): the binding is now accepted and
+        // tracked — `m2 = f(&mut x)` enters live — so `x = 1` after
+        // the binding is rejected by check_assign (`m2` is still
+        // live, used in the println after). (D8: the precheck
+        // rejected at the binding with "call-result borrows are not
+        // tracked yet (D8)".)
         let f = parse_source(
             "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() { let mut x: i32 = 5; let m2 = f(&mut x); x = 1; println!(\"{}\", *m2); }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("call-result borrows are not tracked yet (D8)"),
-            "{e}"
-        );
-        assert!(
             e.to_string()
-                .contains("returns a borrow of parameter `m` (argument `&mut x`)"),
+                .contains("cannot assign to `x` while borrow `m2` is still live"),
             "{e}"
         );
     }
@@ -9111,6 +9484,109 @@ mod tests {
         .unwrap();
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("fn main() -> i32"), "{sla}");
+    }
+
+    #[test]
+    fn call_result_borrow_cell_binding_lowers() {
+        // D10 Step 2 (muse 38375, 2b): a call-result borrow of a
+        // cell-backed place lowers — `m2` enters live/seen_* with the
+        // origin argument's cell attached, so `*m2 = 7` writes through
+        // to `v[0]` and the copy-back runs at `m2`'s release.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let m2 = f(&mut v[0]); *m2 = 7; println!(\"{}\", v[0]); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("!m2;"), "{sla}");
+    }
+
+    #[test]
+    fn call_result_borrow_plain_binding_lowers() {
+        // D10 Step 2 (muse 38375, 2b): a call-result borrow of a plain
+        // local lowers — `m2` enters live, so `*m2 = 7` writes through
+        // to `x`.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() -> i32 { let mut x: i32 = 5; let m2 = f(&mut x); *m2 = 7; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("!m2;"), "{sla}");
+    }
+
+    #[test]
+    fn call_result_borrow_assign_rebind_lowers() {
+        // D10 Step 2 (muse 38375, 2b): a call-result rebind (`m2 =
+        // f(...)`) re-registers the new generation — the old borrow of
+        // `x` ends at the rebind and `*m2 = 7` writes through to `y`.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() -> i32 { let mut x: i32 = 5; let mut y: i32 = 6; let mut m2 = f(&mut x); m2 = f(&mut y); *m2 = 7; println!(\"{}\", y); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("!m2;"), "{sla}");
+    }
+
+    #[test]
+    fn call_result_borrow_return_param_rooted_accepted() {
+        // D10 Step 2 (muse 38375, 2e): `return f(p)` where `p` is a
+        // parameter of this function is accepted — the callee origin
+        // is known, the origin argument is param-rooted, and this
+        // function's own computed return origin agrees.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn g(p: &mut i32) -> &mut i32 { return f(p); } fn main() -> i32 { let mut x: i32 = 5; let m = g(&mut x); *m = 7; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn g("), "{sla}");
+    }
+
+    #[test]
+    fn call_result_borrow_return_local_root_rejected() {
+        // D10 Step 2 (muse 38375, 2e): `return f(&mut x)` where `x`
+        // is a local (not a parameter) is rejected — the origin is
+        // not param-rooted.
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn g() -> &mut i32 { let mut x: i32 = 5; return f(&mut x); } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("is not rooted at a parameter of this function"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn call_result_borrow_return_unknown_origin_rejected() {
+        // D10 Step 2 (muse 38375, 2e): `return pick(...)` where the
+        // callee has no single origin is rejected (unknown origin).
+        let f = parse_source(
+            "fn pick(c: i32, a: &i32, b: &i32) -> &i32 { if c > 0 { return a; } else { return b; } } fn g(c: i32, a: &i32, b: &i32) -> &i32 { return pick(c, a, b); } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("returns a borrow of unknown origin"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn call_result_borrow_bare_path_arg_rejected() {
+        // D10 Step 2 (muse 38375, 2a): a bare borrow binding passed
+        // directly (`f(r)`) stays a loud unknown-origin reject — the
+        // reborrow/release analysis for that shape is not done in
+        // this step (D10-L*).
+        let f = parse_source(
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn main() -> i32 { let mut x: i32 = 5; let r = &mut x; let m2 = f(r); println!(\"{}\", *m2); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("returns a borrow of unknown origin"),
+            "{e}"
+        );
     }
 
     #[test]
