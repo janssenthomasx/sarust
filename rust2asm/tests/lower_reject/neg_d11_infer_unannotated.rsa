@@ -1,0 +1,11 @@
+// expect: cannot infer type arguments
+// D11 Step 4 (muse 41115): return-only parameter, no annotation anywhere — nothing determines T.
+fn empty<T>() -> Vec<T> {
+    return Vec::new();
+}
+
+fn main() -> i32 {
+    let v = empty();
+    println!("n={}", v.len() as i32);
+    return 0;
+}

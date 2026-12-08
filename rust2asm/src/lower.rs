@@ -84,11 +84,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     for m in &krate.modules {
         crate::attr::assert_no_attrs_items(&m.items)?;
     }
-    // D11 Step 3 (muse 41060): turbofish monomorphization runs
-    // between the first `Cx::build` (whose resolution the pass uses)
-    // and the summaries; `Cx` is rebuilt from the monomorphized
-    // crate so the scan pass, summaries and lowering see only
-    // concrete fns.
+    // D11 Step 3 (muse 41060) + Step 4 (muse 41115): monomorphization
+    // (turbofish calls, then call-site inference A2) runs between the
+    // first `Cx::build` (whose resolution the pass uses) and the
+    // summaries; `Cx` is rebuilt from the monomorphized crate so the
+    // scan pass, summaries and lowering see only concrete fns.
     let cx0 = Cx::build(krate)?;
     let mono = monomorphize(krate, &cx0)?;
     let mut cx = Cx::build(&mono)?;
@@ -228,6 +228,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
 ///   monomorphized name; the template is dropped once instantiated;
 /// - a generic fn with no instantiation stays in the crate and is
 ///   still loudly rejected by `lower_fn` (unchanged behaviour);
+/// - D11 Step 4 (muse 41115): a plain call to a generic fn in the
+///   same module is instantiated by call-site inference instead — see
+///   `MonoState::infer_call` (argument inference, then expected-type
+///   inference from an annotated `let`, a `return`, or a
+///   known-parameter argument position).
 /// - cross-module generic calls, turbofish on a non-generic fn,
 ///   arity mismatches, recursive generic fns, self-referential
 ///   type arguments and uninstantiable types are loud rejections.
@@ -311,6 +316,191 @@ fn ty_mentions_ident(ty: &str, ident: &str) -> bool {
         }
     }
     cur == ident
+}
+
+/// Split a normalized tuple type `(A, B, ...)` into its elements;
+/// `()` splits to an empty vec. Returns None for a non-tuple type.
+fn split_tuple_ty(norm: &str) -> Option<Vec<String>> {
+    if !norm.starts_with('(') || !norm.ends_with(')') {
+        return None;
+    }
+    let inner = &norm[1..norm.len() - 1];
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' | ')' | ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => args.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    Some(args)
+}
+
+/// Split a normalized array type `[T; N]` into (element type, N).
+fn split_array_ty(norm: &str) -> Option<(String, String)> {
+    if !norm.starts_with('[') || !norm.ends_with(']') {
+        return None;
+    }
+    let inner = &norm[1..norm.len() - 1];
+    let mut depth = 0usize;
+    let mut semi = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ';' if depth == 0 => {
+                semi = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let i = semi?;
+    Some((inner[..i].to_string(), inner[i + 1..].to_string()))
+}
+
+/// Strip one borrow from a normalized type: `&T` -> (false, `T`),
+/// `&mut T` -> (true, `T`). `norm_ty` already removed the space, so
+/// `&mut` has no space after it here.
+fn strip_borrow(norm: &str) -> Option<(bool, &str)> {
+    if let Some(inner) = norm.strip_prefix("&mut") {
+        Some((true, inner))
+    } else if let Some(inner) = norm.strip_prefix('&') {
+        Some((false, inner))
+    } else {
+        None
+    }
+}
+
+/// Expand a whole-type same-module alias (D11 Step 2) for matching:
+/// if the normalized type is exactly an alias name, replace it with
+/// the target, depth-guarded. Non-alias types come back unchanged.
+fn expand_alias_ty(ty: &str, module: &[String], cx: &Cx) -> String {
+    let mut cur = norm_ty(ty);
+    for _ in 0..32 {
+        if cur.contains("::") {
+            break;
+        }
+        match cx.type_alias(module, &cur) {
+            Some(t) => cur = norm_ty(t),
+            None => break,
+        }
+    }
+    cur
+}
+
+/// Outcome of matching one type pattern against a concrete type.
+enum MatchOut {
+    /// The pattern matched (bindings, if any, were recorded).
+    Matched,
+    /// Shapes differ; this pair yields no binding.
+    NoMatch,
+    /// Two bindings for one parameter disagree, or a binding would
+    /// name the callee's own type parameter.
+    Conflict(String),
+}
+
+/// Match a parameter pattern `pat` (which may mention the callee's
+/// type parameters) against a concrete type, recording bindings for
+/// the parameters in `subst`. Whole-identifier matching only:
+/// `Vec<T>` against `Vec<i32>` binds `T = i32`; `TT` never matches `T`.
+fn match_ty_pat(
+    pat: &str,
+    concrete: &str,
+    params: &[String],
+    subst: &mut Vec<(String, String)>,
+    module: &[String],
+    cx: &Cx,
+) -> MatchOut {
+    let p = expand_alias_ty(pat, module, cx);
+    let c = expand_alias_ty(concrete, module, cx);
+    // A bare type parameter binds the whole concrete type.
+    if params.iter().any(|g| *g == p) {
+        for g in params {
+            if ty_mentions_ident(&c, g) {
+                return MatchOut::Conflict(format!(
+                    "type argument '{c}' names a type parameter of the callee itself"
+                ));
+            }
+        }
+        match subst.iter().find(|(n, _)| *n == p) {
+            Some((_, prev)) if *prev != c => {
+                return MatchOut::Conflict(format!(
+                    "type parameter '{p}' was inferred as both '{prev}' and '{c}'"
+                ));
+            }
+            Some(_) => return MatchOut::Matched,
+            None => {
+                subst.push((p, c));
+                return MatchOut::Matched;
+            }
+        }
+    }
+    if p == c {
+        return MatchOut::Matched;
+    }
+    // A parenthesized single type is just the type itself.
+    if let Some(parts) = split_tuple_ty(&p) {
+        if parts.len() == 1 {
+            return match_ty_pat(&parts[0], &c, params, subst, module, cx);
+        }
+    }
+    // Borrow: `&P` against `&C` (same mutability).
+    if let (Some((pm, pi)), Some((cm, ci))) = (strip_borrow(&p), strip_borrow(&c)) {
+        if pm == cm {
+            return match_ty_pat(pi, ci, params, subst, module, cx);
+        }
+        return MatchOut::NoMatch;
+    }
+    // Generic container: same base, same arity, pairwise.
+    if let (Some((pb, pa)), Some((cb, ca))) = (split_generic(&p), split_generic(&c)) {
+        if pb == cb && pa.len() == ca.len() {
+            for (a, b) in pa.iter().zip(ca.iter()) {
+                match match_ty_pat(a, b, params, subst, module, cx) {
+                    MatchOut::Matched => {}
+                    other => return other,
+                }
+            }
+            return MatchOut::Matched;
+        }
+        return MatchOut::NoMatch;
+    }
+    // Tuple: same arity, pairwise.
+    if let (Some(pa), Some(ca)) = (split_tuple_ty(&p), split_tuple_ty(&c)) {
+        if pa.len() == ca.len() {
+            for (a, b) in pa.iter().zip(ca.iter()) {
+                match match_ty_pat(a, b, params, subst, module, cx) {
+                    MatchOut::Matched => {}
+                    other => return other,
+                }
+            }
+            return MatchOut::Matched;
+        }
+        return MatchOut::NoMatch;
+    }
+    // Array: same length, element-wise.
+    if let (Some((pe, pn)), Some((ce, cn))) = (split_array_ty(&p), split_array_ty(&c)) {
+        if pn == cn {
+            return match_ty_pat(&pe, &ce, params, subst, module, cx);
+        }
+        return MatchOut::NoMatch;
+    }
+    MatchOut::NoMatch
 }
 
 /// Substitute type parameters in every type position of statements:
@@ -540,13 +730,113 @@ impl<'a> MonoState<'a> {
         }
         subst_ty_stmts(&mut f.body, &subst);
         let cur = module.to_vec();
-        let r = self.rewrite_calls_in_stmts(&mut f.body, &cur);
+        // D11 Step 4: the rewrite walk seeds its scope with the
+        // substituted parameter types and the fn's return type.
+        let mut scope: HashMap<String, String> = HashMap::new();
+        for p in &f.params {
+            scope.insert(p.name.clone(), norm_ty(&p.ty));
+        }
+        let fn_ret = f.ret.clone();
+        let r = self.rewrite_calls_in_stmts(&mut f.body, &cur, fn_ret.as_deref(), None, &mut scope);
         self.in_progress.pop();
         r?;
         let mono = f.name.clone();
         self.done.insert(key, mono.clone());
         self.monos.push((module.to_vec(), f));
         Ok(mono)
+    }
+
+    /// Look up the declared return type of a monomorphized fn by its
+    /// monomorphized name in its module (created earlier in this pass).
+    fn mono_ret(&self, module: &[String], mono: &str) -> Option<String> {
+        self.monos
+            .iter()
+            .find(|(m, f)| *m == module && f.name == mono)
+            .and_then(|(_, f)| f.ret.clone())
+    }
+
+    /// Infer the type arguments of a plain call to a generic fn in the
+    /// caller's own module (D11 Step 4, muse 41115, A2) and instantiate
+    /// it; returns the monomorphized fn name. Argument types come from
+    /// the rewritten call arguments (`arg_tys`, parallel to `args`);
+    /// `expected` is the call's expected return type, when the call
+    /// sits in an annotated `let`, a `return`, or a known-parameter
+    /// argument position. A parameter that stays unbound, or is bound
+    /// to two different types, is a loud rejection: the caller must
+    /// rewrite the call with turbofish.
+    fn infer_call(
+        &mut self,
+        cur: &[String],
+        call_path: &str,
+        template: &FnItem,
+        tmodule: Vec<String>,
+        tname: String,
+        args: &[Expr],
+        arg_tys: &[Option<String>],
+        expected: Option<&str>,
+    ) -> RsaResult<String> {
+        let qual = if tmodule.is_empty() {
+            tname.clone()
+        } else {
+            format!("{}::{tname}", tmodule.join("::"))
+        };
+        if tmodule != cur {
+            return Err(RsaError::lower(format!(
+                "plain call '{call_path}' targets generic fn '{tname}' in module '{}' from module '{}': cross-module generic calls land after D11 Step 3 (same-module only)",
+                tmodule.join("::"),
+                cur.join("::")
+            )));
+        }
+        if args.len() != template.params.len() {
+            return Err(RsaError::lower(format!(
+                "plain call '{call_path}' has {} argument(s) but generic fn '{tname}' takes {} parameter(s) (arity mismatch)",
+                args.len(),
+                template.params.len()
+            )));
+        }
+        let param_names: Vec<String> =
+            template.generics.iter().map(|g| g.name.clone()).collect();
+        let mut subst: Vec<(String, String)> = Vec::new();
+        // (1) argument inference: match each argument's static type
+        // against the corresponding parameter type pattern.
+        for (param, arg_ty) in template.params.iter().zip(arg_tys.iter()) {
+            if let Some(at) = arg_ty {
+                match match_ty_pat(&param.ty, at, &param_names, &mut subst, cur, self.cx) {
+                    MatchOut::Matched | MatchOut::NoMatch => {}
+                    MatchOut::Conflict(msg) => {
+                        return Err(RsaError::lower(format!(
+                            "cannot infer type arguments for generic fn '{qual}': {msg}; rewrite the call with turbofish ({qual}::<...>(...))"
+                        )));
+                    }
+                }
+            }
+        }
+        // (2) expected-type inference: match the expected return type
+        // against the declared return type.
+        if let (Some(exp), Some(ret)) = (expected, &template.ret) {
+            match match_ty_pat(ret, exp, &param_names, &mut subst, cur, self.cx) {
+                MatchOut::Matched | MatchOut::NoMatch => {}
+                MatchOut::Conflict(msg) => {
+                    return Err(RsaError::lower(format!(
+                        "cannot infer type arguments for generic fn '{qual}': {msg}; rewrite the call with turbofish ({qual}::<...>(...))"
+                    )));
+                }
+            }
+        }
+        // (3) completeness: every type parameter must be bound.
+        let mut ordered: Vec<String> = Vec::new();
+        for g in &template.generics {
+            match subst.iter().find(|(n, _)| *n == g.name) {
+                Some((_, c)) => ordered.push(c.clone()),
+                None => {
+                    return Err(RsaError::lower(format!(
+                        "cannot infer type arguments for generic fn '{qual}': type parameter '{}' could not be determined from the call arguments or the expected type; rewrite the call with turbofish ({qual}::<...>(...)) or add a type annotation",
+                        g.name
+                    )));
+                }
+            }
+        }
+        self.instantiate(&tmodule, &tname, &ordered)
     }
 
     /// Resolve one turbofish call site to its instantiation: the
@@ -621,49 +911,113 @@ impl<'a> MonoState<'a> {
         self.instantiate(&tmodule, &tname, &args)
     }
 
-    /// Rewrite every turbofish call in statements to a plain call of
-    /// its monomorphized instance (instantiating on demand).
-    fn rewrite_calls_in_stmts(&mut self, stmts: &mut [Stmt], cur: &[String]) -> RsaResult<()> {
-        for s in stmts {
-            self.rewrite_calls_in_stmt(s, cur)?;
+    /// Rewrite every call in statements: turbofish calls become plain
+    /// calls of their monomorphized instance (instantiating on
+    /// demand), and plain calls to generic fns in the same module are
+    /// instantiated by call-site inference (D11 Step 4, muse 41115,
+    /// A2). `fn_ret` is the enclosing fn's declared return type (the
+    /// expected type of a `return` position); `tail_expected` is the
+    /// type the last expression statement must produce, when the
+    /// statement list is itself a value (a block / branch tail);
+    /// `scope` maps local names to their static types in statement
+    /// order (fn parameters seed it, `let` bindings extend it).
+    /// Returns the type of the last expression statement, if any.
+    fn rewrite_calls_in_stmts(
+        &mut self,
+        stmts: &mut [Stmt],
+        cur: &[String],
+        fn_ret: Option<&str>,
+        tail_expected: Option<&str>,
+        scope: &mut HashMap<String, String>,
+    ) -> RsaResult<Option<String>> {
+        let mut last_ty = None;
+        let n = stmts.len();
+        for (i, s) in stmts.iter_mut().enumerate() {
+            let exp = if i + 1 == n { tail_expected } else { None };
+            last_ty = self.rewrite_calls_in_stmt(s, cur, fn_ret, exp, scope)?;
         }
-        Ok(())
+        Ok(last_ty)
     }
 
-    fn rewrite_calls_in_stmt(&mut self, s: &mut Stmt, cur: &[String]) -> RsaResult<()> {
+    /// Rewrite one statement. Returns the statement's value type when
+    /// the statement is an expression or a `return` (used for block
+    /// tails); `let` bindings record their type in `scope` instead.
+    fn rewrite_calls_in_stmt(
+        &mut self,
+        s: &mut Stmt,
+        cur: &[String],
+        fn_ret: Option<&str>,
+        expr_expected: Option<&str>,
+        scope: &mut HashMap<String, String>,
+    ) -> RsaResult<Option<String>> {
         match s {
-            Stmt::Let { init, .. } => {
+            Stmt::Let { name, ty, init, .. } => {
+                let mut init_ty = None;
                 if let Some(e) = init {
-                    self.rewrite_calls_in_expr(e, cur)?;
+                    init_ty =
+                        self.rewrite_calls_in_expr(e, cur, ty.as_deref(), fn_ret, scope)?;
                 }
-                Ok(())
+                if let Some(t) = ty {
+                    scope.insert(name.clone(), norm_ty(t));
+                } else if let Some(t) = init_ty {
+                    scope.insert(name.clone(), t);
+                }
+                Ok(None)
             }
             Stmt::Return(e) => {
+                let mut ty = None;
                 if let Some(e) = e {
-                    self.rewrite_calls_in_expr(e, cur)?;
+                    ty = self.rewrite_calls_in_expr(e, cur, fn_ret, fn_ret, scope)?;
                 }
-                Ok(())
+                Ok(ty)
             }
-            Stmt::Expr(e) => self.rewrite_calls_in_expr(e, cur),
+            Stmt::Expr(e) => self.rewrite_calls_in_expr(e, cur, expr_expected, fn_ret, scope),
             Stmt::Assign { target, value } => {
-                self.rewrite_calls_in_expr(value, cur)?;
+                self.rewrite_calls_in_expr(value, cur, None, fn_ret, scope)?;
                 match target {
-                    AssignTarget::Field { recv, .. } => self.rewrite_calls_in_expr(recv, cur),
-                    AssignTarget::Index { recv, idx } => {
-                        self.rewrite_calls_in_expr(recv, cur)?;
-                        self.rewrite_calls_in_expr(idx, cur)
+                    AssignTarget::Field { recv, .. } => {
+                        self.rewrite_calls_in_expr(recv, cur, None, fn_ret, scope)?;
                     }
-                    AssignTarget::Deref(x) => self.rewrite_calls_in_expr(x, cur),
-                    AssignTarget::Path(_) => Ok(()),
+                    AssignTarget::Index { recv, idx } => {
+                        self.rewrite_calls_in_expr(recv, cur, None, fn_ret, scope)?;
+                        self.rewrite_calls_in_expr(idx, cur, None, fn_ret, scope)?;
+                    }
+                    AssignTarget::Deref(x) => {
+                        self.rewrite_calls_in_expr(x, cur, None, fn_ret, scope)?;
+                    }
+                    AssignTarget::Path(_) => {}
                 }
+                Ok(None)
             }
-            Stmt::Break | Stmt::Continue | Stmt::Release(_) => Ok(()),
+            Stmt::Break | Stmt::Continue | Stmt::Release(_) => Ok(None),
         }
     }
 
-    fn rewrite_calls_in_expr(&mut self, e: &mut Expr, cur: &[String]) -> RsaResult<()> {
+    /// Rewrite calls inside one expression, returning the expression's
+    /// static type when it is directly determinable (literals, locals
+    /// from `scope`, refs, casts, calls to known fns, tuples, arrays,
+    /// indexing into a known `Vec` / array, struct literals).
+    /// `expected` is the type the position demands, when known
+    /// (annotated `let`, `return`, or a known-parameter argument
+    /// position): a plain call to a generic fn may use it to infer its
+    /// type arguments. No general local type environment is built:
+    /// the only type facts are the ones visible while walking one fn
+    /// body in statement order (see `rewrite_calls_in_stmts`).
+    fn rewrite_calls_in_expr(
+        &mut self,
+        e: &mut Expr,
+        cur: &[String],
+        expected: Option<&str>,
+        fn_ret: Option<&str>,
+        scope: &mut HashMap<String, String>,
+    ) -> RsaResult<Option<String>> {
         match e {
-            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => Ok(()),
+            Expr::Int(_) => Ok(Some("i32".to_string())),
+            Expr::Bool(_) => Ok(Some("bool".to_string())),
+            Expr::Char(_) => Ok(Some("char".to_string())),
+            // A string literal is `&str` (Rust `&'static str`).
+            Expr::Str(_) => Ok(Some("&str".to_string())),
+            Expr::Path(p) => Ok(scope.get(p).cloned()),
             Expr::Call {
                 func,
                 ty_args,
@@ -671,90 +1025,300 @@ impl<'a> MonoState<'a> {
             } => {
                 if !ty_args.is_empty() {
                     let mono = self.instantiate_call(cur, func, ty_args)?;
-                    *func = Box::new(Expr::Path(mono));
+                    *func = Box::new(Expr::Path(mono.clone()));
                     ty_args.clear();
+                    self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                    for a in args.iter_mut() {
+                        self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
+                    }
+                    return Ok(self.mono_ret(cur, &mono));
                 }
-                self.rewrite_calls_in_expr(func, cur)?;
-                for a in args {
-                    self.rewrite_calls_in_expr(a, cur)?;
+                // Plain call: resolve the callee to decide whether
+                // inference applies and what the arguments expect.
+                let path = match func.as_ref() {
+                    Expr::Path(p) => Some(p.clone()),
+                    _ => None,
+                };
+                if let Some(p) = path {
+                    match self.cx.resolve_name(cur, &p) {
+                        Ok(Resolved::Local(mangled)) => {
+                            if let Some((tm, tn)) = self.by_mangled.get(&mangled).cloned() {
+                                if let Some(template) =
+                                    self.templates.get(&(tm.clone(), tn.clone())).cloned()
+                                {
+                                    // Generic callee in the crate:
+                                    // infer from the rewritten
+                                    // arguments plus this call's
+                                    // expected type. (No expected types
+                                    // flow into the arguments: the
+                                    // callee's parameter types are not
+                                    // known until the call itself is
+                                    // inferred.)
+                                    let mut arg_tys = Vec::with_capacity(args.len());
+                                    for a in args.iter_mut() {
+                                        arg_tys.push(self.rewrite_calls_in_expr(
+                                            a, cur, None, fn_ret, scope,
+                                        )?);
+                                    }
+                                    let mono = self.infer_call(
+                                        cur,
+                                        &p,
+                                        &template,
+                                        tm,
+                                        tn,
+                                        args.as_slice(),
+                                        &arg_tys,
+                                        expected,
+                                    )?;
+                                    *func = Box::new(Expr::Path(mono.clone()));
+                                    return Ok(self.mono_ret(cur, &mono));
+                                }
+                                // Concrete in-crate fn: the arguments
+                                // expect the declared parameter types.
+                                let params = self.cx.fn_params(&mangled).unwrap_or_default();
+                                let ret = self.cx.fn_ret(&mangled).and_then(|r| r);
+                                for (i, a) in args.iter_mut().enumerate() {
+                                    let exp = params.get(i).map(|s| s.as_str());
+                                    self.rewrite_calls_in_expr(a, cur, exp, fn_ret, scope)?;
+                                }
+                                self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                                return Ok(ret);
+                            }
+                            // Resolves to a non-fn item (a struct/enum
+                            // constructor): rewrite the arguments
+                            // plainly; the type is not tracked here.
+                            for a in args.iter_mut() {
+                                self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
+                            }
+                            self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                            Ok(None)
+                        }
+                        Ok(Resolved::External(bare)) => {
+                            // Package fn: argument positions expect the
+                            // declared parameter types, when scanned.
+                            let params = self.cx.external_fn_params(&bare).unwrap_or_default();
+                            for (i, a) in args.iter_mut().enumerate() {
+                                let exp = params.get(i).map(|s| s.as_str());
+                                self.rewrite_calls_in_expr(a, cur, exp, fn_ret, scope)?;
+                            }
+                            self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                            Ok(None)
+                        }
+                        Err(_) => {
+                            // Unresolved callee: rewrite the arguments
+                            // plainly and leave the call for lowering
+                            // to reject.
+                            for a in args.iter_mut() {
+                                self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
+                            }
+                            self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                            Ok(None)
+                        }
+                    }
+                } else {
+                    // Non-path callee (e.g. a call through a value):
+                    // rewrite everything plainly.
+                    self.rewrite_calls_in_expr(func, cur, None, fn_ret, scope)?;
+                    for a in args.iter_mut() {
+                        self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
+                    }
+                    Ok(None)
                 }
-                Ok(())
             }
             Expr::MethodCall { recv, args, .. } => {
-                self.rewrite_calls_in_expr(recv, cur)?;
-                for a in args {
-                    self.rewrite_calls_in_expr(a, cur)?;
+                self.rewrite_calls_in_expr(recv, cur, None, fn_ret, scope)?;
+                for a in args.iter_mut() {
+                    self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
                 }
-                Ok(())
+                // No method return-type table in this step; a method
+                // call yields no inference fact (D11-L17).
+                Ok(None)
             }
-            Expr::Field { recv, .. } => self.rewrite_calls_in_expr(recv, cur),
+            Expr::Field { recv, .. } => {
+                self.rewrite_calls_in_expr(recv, cur, None, fn_ret, scope)?;
+                Ok(None)
+            }
             Expr::Index { recv, idx } => {
-                self.rewrite_calls_in_expr(recv, cur)?;
-                self.rewrite_calls_in_expr(idx, cur)
+                let recv_ty = self.rewrite_calls_in_expr(recv, cur, None, fn_ret, scope)?;
+                self.rewrite_calls_in_expr(idx, cur, None, fn_ret, scope)?;
+                // `v[i]` is the element type of a `Vec<T>` / `[T; N]`
+                // (through one borrow, for `(&v)[i]`).
+                Ok(recv_ty.and_then(|t| {
+                    let n = norm_ty(&t);
+                    let n = strip_borrow(&n).map(|(_, i)| i.to_string()).unwrap_or(n);
+                    if let Some((base, args)) = split_generic(&n) {
+                        if base == "Vec" && args.len() == 1 {
+                            return Some(args[0].clone());
+                        }
+                    }
+                    split_array_ty(&n).map(|(elem, _)| elem)
+                }))
             }
-            Expr::Ref { inner, .. }
-            | Expr::Deref(inner)
-            | Expr::Unary(_, inner)
-            | Expr::Try(inner) => self.rewrite_calls_in_expr(inner, cur),
+            Expr::Ref { mutable, inner } => {
+                // `&e` with expected `&U` expects `U` from `e`.
+                let inner_exp = expected
+                    .map(norm_ty)
+                    .and_then(|e| strip_borrow(&e).map(|(_, i)| i.to_string()));
+                let it =
+                    self.rewrite_calls_in_expr(inner, cur, inner_exp.as_deref(), fn_ret, scope)?;
+                Ok(it.map(|t| {
+                    if *mutable {
+                        norm_ty(&format!("&mut {t}"))
+                    } else {
+                        norm_ty(&format!("&{t}"))
+                    }
+                }))
+            }
+            Expr::Deref(inner) => {
+                // `*e` with expected `T` expects `&T` from `e`.
+                let inner_exp = expected.map(|e| format!("&{e}"));
+                let it =
+                    self.rewrite_calls_in_expr(inner, cur, inner_exp.as_deref(), fn_ret, scope)?;
+                Ok(it.and_then(|t| {
+                    let n = norm_ty(&t);
+                    strip_borrow(&n).map(|(_, i)| i.to_string())
+                }))
+            }
+            Expr::Unary(_, inner) | Expr::Try(inner) => {
+                self.rewrite_calls_in_expr(inner, cur, None, fn_ret, scope)?;
+                Ok(None)
+            }
             Expr::Binary(_, l, r) | Expr::Range(l, r) => {
-                self.rewrite_calls_in_expr(l, cur)?;
-                self.rewrite_calls_in_expr(r, cur)
+                self.rewrite_calls_in_expr(l, cur, None, fn_ret, scope)?;
+                self.rewrite_calls_in_expr(r, cur, None, fn_ret, scope)?;
+                Ok(None)
             }
-            Expr::Cast(inner, _) => self.rewrite_calls_in_expr(inner, cur),
-            Expr::Block(stmts) => self.rewrite_calls_in_stmts(stmts, cur),
+            Expr::Cast(inner, ty) => {
+                self.rewrite_calls_in_expr(inner, cur, None, fn_ret, scope)?;
+                Ok(Some(norm_ty(ty)))
+            }
+            Expr::Block(stmts) => {
+                let mut inner_scope = scope.clone();
+                let ty = self.rewrite_calls_in_stmts(stmts, cur, fn_ret, expected, &mut inner_scope)?;
+                Ok(ty)
+            }
             Expr::If { cond, then, els } => {
-                self.rewrite_calls_in_expr(cond, cur)?;
-                self.rewrite_calls_in_stmts(then, cur)?;
+                self.rewrite_calls_in_expr(cond, cur, None, fn_ret, scope)?;
+                let mut then_scope = scope.clone();
+                let then_ty = self.rewrite_calls_in_stmts(then, cur, fn_ret, expected, &mut then_scope)?;
+                let mut else_ty = None;
                 if let Some(els) = els {
-                    self.rewrite_calls_in_expr(els, cur)?;
+                    let mut else_scope = scope.clone();
+                    else_ty = self.rewrite_calls_in_expr(els, cur, expected, fn_ret, &mut else_scope)?;
                 }
-                Ok(())
+                Ok(match (then_ty, else_ty) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                })
             }
-            Expr::Loop(stmts) => self.rewrite_calls_in_stmts(stmts, cur),
+            Expr::Loop(stmts) => {
+                let mut inner_scope = scope.clone();
+                self.rewrite_calls_in_stmts(stmts, cur, fn_ret, None, &mut inner_scope)?;
+                Ok(None)
+            }
             Expr::While { cond, body } => {
-                self.rewrite_calls_in_expr(cond, cur)?;
-                self.rewrite_calls_in_stmts(body, cur)
+                self.rewrite_calls_in_expr(cond, cur, None, fn_ret, scope)?;
+                let mut inner_scope = scope.clone();
+                self.rewrite_calls_in_stmts(body, cur, fn_ret, None, &mut inner_scope)?;
+                Ok(None)
             }
-            Expr::For { iter, body, .. } => {
-                self.rewrite_calls_in_expr(iter, cur)?;
-                self.rewrite_calls_in_stmts(body, cur)
-            }
-            Expr::Match { scrutinee, arms } => {
-                self.rewrite_calls_in_expr(scrutinee, cur)?;
-                for arm in arms {
-                    self.rewrite_calls_in_stmts(&mut arm.stmts, cur)?;
-                    if let Some(t) = &mut arm.tail {
-                        self.rewrite_calls_in_expr(t, cur)?;
+            Expr::For { var, iter, body } => {
+                let iter_ty = self.rewrite_calls_in_expr(iter, cur, None, fn_ret, scope)?;
+                let mut inner_scope = scope.clone();
+                if let Some(t) = iter_ty {
+                    let n = norm_ty(&t);
+                    let n = strip_borrow(&n).map(|(_, i)| i.to_string()).unwrap_or(n);
+                    if let Some((base, args)) = split_generic(&n) {
+                        if base == "Vec" && args.len() == 1 {
+                            inner_scope.insert(var.clone(), args[0].clone());
+                        }
+                    } else if let Some((elem, _)) = split_array_ty(&n) {
+                        inner_scope.insert(var.clone(), elem);
                     }
                 }
-                Ok(())
+                self.rewrite_calls_in_stmts(body, cur, fn_ret, None, &mut inner_scope)?;
+                Ok(None)
             }
-            Expr::StructLit { fields, .. } => {
+            Expr::Match { scrutinee, arms } => {
+                self.rewrite_calls_in_expr(scrutinee, cur, None, fn_ret, scope)?;
+                let mut arm_tys: Vec<Option<String>> = Vec::new();
+                for arm in arms {
+                    let mut arm_scope = scope.clone();
+                    let stmts_ty = self.rewrite_calls_in_stmts(
+                        &mut arm.stmts,
+                        cur,
+                        fn_ret,
+                        expected,
+                        &mut arm_scope,
+                    )?;
+                    let tail_ty = match &mut arm.tail {
+                        Some(t) => {
+                            self.rewrite_calls_in_expr(t, cur, expected, fn_ret, &mut arm_scope)?
+                        }
+                        None => None,
+                    };
+                    arm_tys.push(tail_ty.or(stmts_ty));
+                }
+                let mut it = arm_tys.into_iter();
+                let first = it.next().unwrap_or(None);
+                Ok(match first {
+                    Some(t) if it.all(|x| x.as_deref() == Some(t.as_str())) => Some(t),
+                    _ => None,
+                })
+            }
+            Expr::StructLit { name, fields } => {
                 for (_, v) in fields {
-                    self.rewrite_calls_in_expr(v, cur)?;
+                    self.rewrite_calls_in_expr(v, cur, None, fn_ret, scope)?;
                 }
-                Ok(())
+                Ok(Some(name.clone()))
             }
-            Expr::BuiltinPrint { args, .. } => {
-                for a in args {
-                    self.rewrite_calls_in_expr(a, cur)?;
+            Expr::BuiltinPrint { name, args } => {
+                for a in args.iter_mut() {
+                    self.rewrite_calls_in_expr(a, cur, None, fn_ret, scope)?;
                 }
-                Ok(())
+                Ok(if name.as_str() == "format" {
+                    Some("String".to_string())
+                } else {
+                    None
+                })
             }
-            Expr::Tuple(es) | Expr::Array(es) => {
-                for x in es {
-                    self.rewrite_calls_in_expr(x, cur)?;
+            Expr::Tuple(es) => {
+                let mut tys = Vec::with_capacity(es.len());
+                for x in es.iter_mut() {
+                    tys.push(self.rewrite_calls_in_expr(x, cur, None, fn_ret, scope)?);
                 }
-                Ok(())
+                if tys.iter().all(|t| t.is_some()) {
+                    let inner: Vec<String> = tys.into_iter().map(|t| t.unwrap()).collect();
+                    Ok(Some(format!("({})", inner.join(", "))))
+                } else {
+                    Ok(None)
+                }
+            }
+            Expr::Array(es) => {
+                let mut tys = Vec::with_capacity(es.len());
+                for x in es.iter_mut() {
+                    tys.push(self.rewrite_calls_in_expr(x, cur, None, fn_ret, scope)?);
+                }
+                let first = tys.first().cloned().flatten();
+                match first {
+                    Some(t)
+                        if !tys.is_empty()
+                            && tys.iter().all(|x| x.as_deref() == Some(t.as_str())) =>
+                    {
+                        Ok(Some(format!("[{}; {}]", t, tys.len())))
+                    }
+                    _ => Ok(None),
+                }
             }
         }
     }
 }
 
 /// Monomorphize a crate: instantiate every generic fn named by a
-/// turbofish call site in the same module, rewrite the call sites,
-/// drop instantiated templates and append the monomorphized fns.
-/// A crate with no turbofish calls comes back unchanged.
+/// turbofish call site, or by an inferable plain call (D11 Step 4,
+/// muse 41115, A2), in the same module; rewrite the call sites, drop
+/// instantiated templates and append the monomorphized fns.
+/// A crate with no generic calls comes back unchanged.
 fn monomorphize(krate: &Crate, cx: &Cx) -> RsaResult<Crate> {
     let mut st = MonoState::new(krate, cx);
     let mut out = krate.clone();
@@ -773,7 +1337,14 @@ fn monomorphize(krate: &Crate, cx: &Cx) -> RsaResult<Crate> {
                 Item::Fn(f) => f.clone(),
                 _ => unreachable!(),
             };
-            st.rewrite_calls_in_stmts(&mut f.body, &cur)?;
+            // D11 Step 4: seed the walk scope with the fn's parameter
+            // types and pass its return type for `return` positions.
+            let mut scope: HashMap<String, String> = HashMap::new();
+            for p in &f.params {
+                scope.insert(p.name.clone(), norm_ty(&p.ty));
+            }
+            let fn_ret = f.ret.clone();
+            st.rewrite_calls_in_stmts(&mut f.body, &cur, fn_ret.as_deref(), None, &mut scope)?;
             out.modules[mi].items[fi] = Item::Fn(f);
         }
     }
@@ -8743,7 +9314,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
         return Err(RsaError::lower(format!(
-            "in fn '{mangled}': generic fn without a turbofish instantiation is not in the D11 Step 3 subset (instantiate it with f::<T>(...) in the same module)"
+            "in fn '{mangled}': generic fn without a turbofish instantiation or an inferable plain call is not in the D11 Step 4 subset (instantiate it with f::<T>(...) in the same module, or call it with arguments whose types determine its type parameters)"
         )));
     }
     // S05 fix (muse 34483): hoist `format!` results out of
@@ -11167,9 +11738,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_turbofish_plain_call() {
+    fn rejects_uncalled_generic_fn() {
+        // A generic fn with no instantiation at all is still loudly
+        // rejected by `lower_fn` (Step 4 changes plain calls with
+        // inferable arguments, not uncalled templates).
         let f = parse_source(
-            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id(&a); println!(\"r={}\", *r); return 0; }",
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -11246,6 +11820,143 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("nested borrow"), "{e}");
+    }
+
+    // --- D11 Step 4: call-site inference (muse 41115, A2) ---
+
+    #[test]
+    fn infer_plain_call_literal_lowers() {
+        // Argument inference from an integer literal: `id(5)` infers T = i32.
+        let sla = emit(
+            "fn id<T>(x: T) -> T { return x; }\nfn main() -> i32 { let a = id(5); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: i32) -> i32"), "{sla}");
+        assert!(sla.contains("let a = id__mono__i32(5);"), "{sla}");
+    }
+
+    #[test]
+    fn infer_plain_call_borrow_lowers() {
+        // p4 shape: `let a = 5; id(&a)` — the literal-typed `let`
+        // gives `a: i32`, so `&a: &i32` infers T = i32.
+        let sla = emit(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id(&a); println!(\"r={}\", *r); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: &i32) -> &i32"), "{sla}");
+        assert!(sla.contains("let r = id__mono__i32(&a);"), "{sla}");
+    }
+
+    #[test]
+    fn infer_plain_call_annotated_let_lowers() {
+        // p17 shape: annotated `let a: i32` pins `&a: &i32`.
+        let sla = emit(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a: i32 = 5; let r = id(&a); println!(\"r={}\", *r); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: &i32) -> &i32"), "{sla}");
+    }
+
+    #[test]
+    fn infer_plain_call_vec_pattern_lowers() {
+        // p5 shape: `&Vec<T>` against `&Vec<i32>` binds T = i32.
+        let sla = emit(
+            "fn vlen<T>(v: &Vec<T>) -> i32 { return v.len() as i32; }\nfn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); println!(\"len={}\", vlen(&v)); return 0; }",
+        );
+        assert!(sla.contains("fn vlen__mono__i32(v: &Vec<i32>) -> i32"), "{sla}");
+        assert!(sla.contains("vlen__mono__i32(&v)"), "{sla}");
+    }
+
+    #[test]
+    fn infer_return_only_annotated_let_lowers() {
+        // Return-only type parameter: T appears only in the return
+        // type, so the annotated `let` is the only inference source.
+        let sla = emit(
+            "fn empty<T>() -> Vec<T> { return Vec::new(); }\nfn main() -> i32 { let mut v: Vec<i32> = empty(); v.push(7); println!(\"n={}\", v.len() as i32); return 0; }",
+        );
+        assert!(sla.contains("fn empty__mono__i32() -> Vec<i32>"), "{sla}");
+        assert!(sla.contains("let v: Vec<i32> = empty__mono__i32();"), "{sla}");
+    }
+
+    #[test]
+    fn infer_return_only_return_pos_lowers() {
+        // Return-only parameter inferred from the `return` position's
+        // expected type.
+        let sla = emit(
+            "fn empty<T>() -> Vec<T> { return Vec::new(); }\nfn get() -> Vec<i32> { return empty(); }\nfn main() -> i32 { let v = get(); println!(\"n={}\", v.len() as i32); return 0; }",
+        );
+        assert!(sla.contains("fn empty__mono__i32() -> Vec<i32>"), "{sla}");
+        assert!(sla.contains("return empty__mono__i32();"), "{sla}");
+    }
+
+    #[test]
+    fn infer_return_only_known_param_lowers() {
+        // Return-only parameter inferred from a known-parameter
+        // argument position of a concrete callee.
+        let sla = emit(
+            "fn empty<T>() -> Vec<T> { return Vec::new(); }\nfn take(v: Vec<i32>) -> i32 { return v.len() as i32; }\nfn main() -> i32 { println!(\"n={}\", take(empty())); return 0; }",
+        );
+        assert!(sla.contains("fn empty__mono__i32() -> Vec<i32>"), "{sla}");
+        assert!(sla.contains("take(empty__mono__i32())"), "{sla}");
+    }
+
+    #[test]
+    fn infer_nested_call_lowers() {
+        // Chained inference: the inner call's inferred return type
+        // feeds the outer call's argument inference.
+        let sla = emit(
+            "fn id<T>(x: T) -> T { return x; }\nfn main() -> i32 { let a = id(id(5)); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: i32) -> i32"), "{sla}");
+        assert!(sla.contains("id__mono__i32(id__mono__i32(5))"), "{sla}");
+    }
+
+    #[test]
+    fn infer_multi_param_agree_lowers() {
+        // Two arguments agreeing on T = i32.
+        let sla = emit(
+            "fn pair<T>(a: T, b: T) -> T { return a; }\nfn main() -> i32 { let a = pair(5, 6); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("fn pair__mono__i32(a: i32, b: i32) -> i32"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_plain_call_uninferable() {
+        // Return-only parameter with no annotation anywhere: nothing
+        // determines T, so the call is loudly rejected.
+        let f = parse_source(
+            "fn empty<T>() -> Vec<T> { return Vec::new(); }\nfn main() -> i32 { let v = empty(); println!(\"n={}\", v.len() as i32); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot infer type arguments"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_plain_call_conflict() {
+        // Two arguments disagree on T: ambiguous, loud rejection.
+        let f = parse_source(
+            "fn pair<T>(a: T, b: T) -> T { return a; }\nfn main() -> i32 { let a = pair(5, \"s\"); println!(\"a={}\", a); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot infer type arguments"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_plain_call_cross_module() {
+        let k = krate(&[
+            (
+                &[],
+                "mod helper;\nfn main() -> i32 { let a = 5; let r = helper::id(&a); println!(\"r={}\", *r); return 0; }",
+            ),
+            (&["helper"], "pub fn id<T>(x: &T) -> &T { return x; }"),
+        ]);
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("cross-module"), "{e}");
     }
 
     #[test]

@@ -1,0 +1,11 @@
+// expect: cannot infer type arguments
+// D11 Step 4 (muse 41115): two arguments disagree on T — ambiguous.
+fn pair<T>(a: T, b: T) -> T {
+    return a;
+}
+
+fn main() -> i32 {
+    let a = pair(5, "s");
+    println!("a={}", a);
+    return 0;
+}

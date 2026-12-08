@@ -1,0 +1,10 @@
+// D11 Step 4 (muse 41115): chained inference — the inner call's inferred return type feeds the outer call.
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = id(id(5));
+    println!("a={}", a);
+    return 0;
+}

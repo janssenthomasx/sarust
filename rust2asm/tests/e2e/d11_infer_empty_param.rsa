@@ -1,0 +1,13 @@
+// D11 Step 4 (muse 41115): return-only type parameter inferred from a known-parameter argument position.
+fn empty<T>() -> Vec<T> {
+    return Vec::new();
+}
+
+fn take(v: Vec<i32>) -> i32 {
+    return v.len() as i32;
+}
+
+fn main() -> i32 {
+    println!("n={}", take(empty()));
+    return 0;
+}

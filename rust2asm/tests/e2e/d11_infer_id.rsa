@@ -1,0 +1,16 @@
+// D11 Step 4 (muse 41115): plain-call inference — value + borrow.
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn idb<T>(x: &T) -> &T {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = id(5);
+    let b = 6;
+    let r = idb(&b);
+    println!("a={} r={}", a, *r);
+    return 0;
+}

@@ -1,0 +1,12 @@
+// D11 Step 4 (muse 41115): return-only type parameter inferred from an annotated let.
+fn empty<T>() -> Vec<T> {
+    return Vec::new();
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i32> = empty();
+    v.push(7);
+    v.push(8);
+    println!("n={}", v.len() as i32);
+    return 0;
+}
