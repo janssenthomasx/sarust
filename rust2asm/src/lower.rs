@@ -2811,6 +2811,16 @@ impl Cx {
                 if matches!(name.as_str(), "push" | "pop" | "remove" | "len") {
                     self.uses_vec = true;
                 }
+                // D-IMPL-3 (muse 42420): `push_str` lowers to
+                // `format!` (raw String receiver) or `str_concat`
+                // (Str receiver), so it needs the print/fmt imports
+                // plus the str imports for the concat route.
+                if name == "push_str" {
+                    self.uses_print = true;
+                    self.uses_format = true;
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -9946,6 +9956,14 @@ fn lower_expr_stmt(
                 lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             ))
         }
+        // D-IMPL-3 (muse 42420): `s.push_str(x)` is a statement
+        // (it returns `()`); it lowers to an assignment, so it is
+        // handled here rather than in `lower_expr`, which rejects
+        // it in value position.
+        Expr::MethodCall { recv, name, args } if name == "push_str" => Ok(format!(
+            "{pad}{};\n",
+            lower_push_str(recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+        )),
         // `f()?;` lowers through the same match expansion as value
         // `?` (SLA accepts a match with value arms as a statement —
         // probed in probe_stmt.sla). It must not go through the
@@ -10003,6 +10021,84 @@ fn lower_expr_stmt(
             "{pad}{};\n",
             lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
+    }
+}
+
+/// Lower `s.push_str(x)` (D-IMPL-3, muse 42420) as a statement: it
+/// returns `()`, so it lowers to an assignment to the receiver.
+/// The receiver must be a bare local with a proven string kind;
+/// a field/index receiver is loudly rejected (the frontend cannot
+/// prove its type, and the lowering evaluates the receiver twice).
+/// - Raw receiver (a `format!` result or string local): the
+///   `format!` route keeps the value raw — `s = format("{}{}", s, x)`
+///   (probed: p_s02b_format_route, `hi!`). The `str_concat` route
+///   cannot reassign into a raw-String local: SLA rejects it with
+///   `TypeMismatch: expected String, actual Str` (probed:
+///   p_s02a_concat_view).
+/// - Str receiver (an annotated `String` / `&str` binding): the
+///   `str_concat` route keeps the value a Str —
+///   `s = str_concat(s, <view of x>)` (probed: string-probe s02,
+///   `hi!`). The `format!` route would assign a raw String to a
+///   Str local and is rejected the same way.
+/// The argument must be a `&str`: a string literal, a `&`-borrow
+/// of a String (which lowers to the Str view, S05), or an already-
+/// `&str` value. A bare String value (`s.push_str(t)` where `t`
+/// is a String) is invalid Rust — it is loudly rejected, not
+/// silently accepted via `format!` (which would take the value).
+#[allow(clippy::too_many_arguments)]
+fn lower_push_str(
+    recv: &Expr,
+    args: &[Expr],
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    if args.len() != 1 {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': '.push_str()' takes exactly one argument"
+        )));
+    }
+    let recv_name = match recv {
+        Expr::Path(p) if !p.contains("::") && locals.contains(p) => p.clone(),
+        _ => {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': `.push_str()` receiver must be a local String binding in the D-IMPL-3 slice (a field/index receiver has no proven string type here)"
+            )));
+        }
+    };
+    let arg = &args[0];
+    let arg_is_str = match arg {
+        Expr::Str(_) => true,
+        Expr::Ref { .. } => true,
+        _ => expr_str_kind(arg, local_strs, cur, cx) == Some(StrKind::Str),
+    };
+    if !arg_is_str {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': `.push_str()` takes a `&str` argument: pass a string literal, a `&str` value, or `&s` (a bare String value needs `&`)"
+        )));
+    }
+    let arg_s = lower_expr(arg, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+    match expr_str_kind(recv, local_strs, cur, cx) {
+        Some(StrKind::Raw) => Ok(format!(
+            "{recv_name} = format(\"{{}}{{}}\", {recv_name}, {arg_s})"
+        )),
+        Some(StrKind::Str) => {
+            // A literal arg takes the direct Str view (probed:
+            // string-probe s02); a `&str` / `&`-borrow arg already
+            // lowers to a Str value.
+            let arg_str = match arg {
+                Expr::Str(_) => str_view_of(&arg_s),
+                _ => arg_s,
+            };
+            Ok(format!("{recv_name} = str_concat({recv_name}, {arg_str})"))
+        }
+        _ => Err(RsaError::lower(format!(
+            "in fn '{fname}': `.push_str()` receiver '{recv_name}' has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+        ))),
     }
 }
 
@@ -10349,6 +10445,15 @@ fn lower_expr(
                         }
                     }
                 }
+            }
+            // D-IMPL-3 (muse 42420): `.push_str()` returns
+            // `()` and lowers to an assignment, so it is only handled
+            // as a statement (see `lower_expr_stmt`); in value
+            // position it is a loud rejection, not a whitelist miss.
+            if name == "push_str" {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.push_str()` returns `()`; use it as a statement, not a value"
+                )));
             }
             // M3 Vec whitelist (m3-vec-probe/REPORT.md): the SLA text
             // backend (a29ba05) surfaces exactly push / pop / remove /
@@ -12731,6 +12836,61 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains("'Vec::with_capacity()' is not on the M3 Vec whitelist"),
+            "{e}"
+        );
+    }
+
+    // --- D-IMPL-3 (muse 42420): String methods ---
+
+    #[test]
+    fn emits_push_str_raw_receiver_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let mut s = format!(\"hi\"); s.push_str(\"!\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("s = format(\"{}{}\", s, \"!\");"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_push_str_str_receiver_via_concat() {
+        let sla = emit(
+            "fn main() -> i32 { let mut s: String = format!(\"hi\"); s.push_str(\"!\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(
+            sla.contains("s = str_concat(s, Str { ptr: STR_PTR(\"!\") as u64, len: STR_LEN(\"!\") });"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn rejects_push_str_string_value_arg() {
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = format!(\"hi\"); let t = format!(\"yo\"); s.push_str(t); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("takes a `&str` argument"), "{e}");
+    }
+
+    #[test]
+    fn rejects_push_str_as_value() {
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = format!(\"hi\"); let x = s.push_str(\"!\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("use it as a statement"), "{e}");
+    }
+
+    #[test]
+    fn rejects_push_str_field_receiver() {
+        let f = parse_source(
+            "struct Pair { s: String } fn main() -> i32 { let mut p = Pair { s: format!(\"hi\") }; p.s.push_str(\"!\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("must be a local String binding"),
             "{e}"
         );
     }
