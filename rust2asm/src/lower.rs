@@ -3035,6 +3035,13 @@ struct BorrowBind {
     /// through this reborrow may exempt its source from the
     /// write-vs-live check in `check_assign`.
     reborrow_of: Option<String>,
+    /// D10 Step 7 (L27, muse 40952): true when this binding was
+    /// created from a call result (`let m2 = f(...)` / `m2 = f(...)`)
+    /// whose callee returns a borrow with a known single origin.
+    /// Only such a binding can be inlined at an escaping return;
+    /// `check_return` (3a) rejects the other call-result returns
+    /// loudly instead of emitting a cell-backed borrow SLA rejects.
+    from_call: bool,
 }
 
 /// Root local name of a Path / Field / Index / Deref chain, if any.
@@ -4371,6 +4378,7 @@ impl<'a> BorrowPass<'a> {
                                         created: 0,
                                         created_here: true,
                                         reborrow_of: reborrow_source(inner, &scope),
+                                        from_call: false,
                                     },
                                 );
                             }
@@ -5283,6 +5291,8 @@ impl<'a> BorrowPass<'a> {
         &self,
         e: &Expr,
         live: &HashMap<String, BorrowBind>,
+        i: usize,
+        stmts: &[Stmt],
     ) -> RsaResult<()> {
         // D10 Step 2 (2e): `return f(...)` where `f` returns a borrow
         // — the D8 precheck never judged return position, and the
@@ -5321,6 +5331,18 @@ impl<'a> BorrowPass<'a> {
                         None => false,
                     };
                     if cross_ok {
+                        // D10 Step 7 (L27, muse 40952): a call-result
+                        // borrow is only returnable in the shape the
+                        // emitter can inline at the return (a `let
+                        // <name> = <call>` in this list, used nowhere
+                        // before this return). Anything else would be
+                        // emitted cell-backed and rejected by `sla
+                        // check` (its borrow points at the dead
+                        // cell), so reject it here, loudly, instead
+                        // of passing it downstream.
+                        if live.get(name).map(|b| b.from_call).unwrap_or(false) {
+                            self.check_escaping_call_result_return(name, i, stmts, live)?;
+                        }
                         return Ok(());
                     }
                     return Err(self.lower_err(format!(
@@ -5344,6 +5366,124 @@ impl<'a> BorrowPass<'a> {
             )));
         }
         Ok(())
+    }
+
+    /// D10 Step 7 (L27, muse 40952): the rewritability gate for a
+    /// returned call-result borrow. Accepts only the shape the
+    /// emitter inlines at the return (see
+    /// `try_inline_escaping_call_result`): a `let <name> = <call>` in
+    /// this list, used nowhere before this return. Every other shape
+    /// rejects loudly here — emitting it cell-backed would only move
+    /// the failure to `sla check` (BorrowConflict on the dead cell).
+    fn check_escaping_call_result_return(
+        &self,
+        name: &str,
+        i: usize,
+        stmts: &[Stmt],
+        live: &HashMap<String, BorrowBind>,
+    ) -> RsaResult<()> {
+        let Some(b) = live.get(name) else {
+            return Ok(());
+        };
+        let reject = |why: &str| {
+            self.lower_err(format!(
+                "in fn '{}': cannot return call-result borrow `{name}`: {why} (D10-L27: the call cannot be inlined at the return, so the borrow would point at a dead cell; bind the borrow to a place first, or do not return it)",
+                self.fname
+            ))
+        };
+        if !b.created_here {
+            return Err(reject(
+                "the binding was created in an enclosing list, so its call cannot be inlined here",
+            ));
+        }
+        let (func, args, j) = match stmts.get(b.created) {
+            Some(Stmt::Let {
+                name: n,
+                init: Some(Expr::Call { func, args }),
+                ..
+            }) if n == name => match call_result_flip(func, args, self.cur, self.cx) {
+                Some((_, j, _)) => (func, args, j),
+                None => {
+                    return Err(reject(
+                        "the binding was not created by a `let <name> = <call>` in this list",
+                    ))
+                }
+            },
+            _ => {
+                return Err(reject(
+                    "the binding was not created by a `let <name> = <call>` in this list",
+                ))
+            }
+        };
+        if let Some(why) = self.escaping_call_result_inlinable(b, func, args, j) {
+            return Err(reject(why));
+        }
+        match self.first_use_at_or_after(stmts, b, b.created + 1) {
+            Some(k) if k < i => Err(reject("the binding is used before the return")),
+            _ => Ok(()),
+        }
+    }
+
+    /// D10 Step 7 (L27): can this call-result borrow be inlined at
+    /// its return? `func` / `args` are the PRE-rewrite call (from the
+    /// defining `let`, so no cell names appear yet). Returns None when
+    /// inlinable, else the reason it is not. Three soundness guards,
+    /// all about what the inline would move past:
+    /// (b) the origin must not be a reborrow of another borrow — its
+    /// source binding is released after the call-let, so the inlined
+    /// call would use it after release (and a cell-backed source
+    /// would dangle);
+    /// (c) no other borrow binding may be mentioned in the call — for
+    /// the same release reason (params are never released, so they
+    /// are exempt);
+    /// (d) no other cell-backed argument may appear — a non-origin
+    /// cell's copy-back is emitted after the call-let, i.e. before
+    /// the inlined call, so the callee's write through it would be
+    /// lost.
+    fn escaping_call_result_inlinable(
+        &self,
+        b: &BorrowBind,
+        func: &Expr,
+        args: &[Expr],
+        j: usize,
+    ) -> Option<&'static str> {
+        if b.reborrow_of.is_some() {
+            return Some("the origin argument is a reborrow of another borrow");
+        }
+        for name in &self.borrow_names {
+            if self.param_borrows.contains_key(name) {
+                continue;
+            }
+            if expr_uses_name(func, name)
+                || args.iter().any(|a| expr_uses_name(a, name))
+            {
+                return Some("the call mentions another borrow binding");
+            }
+        }
+        for (k, a) in args.iter().enumerate() {
+            let has_other_cell = if k == j {
+                // Only the top-level Ref of the origin argument
+                // itself may be a `&mut <field/index>` (that is the
+                // origin cell the inline removes); anything nested
+                // inside it is another cell.
+                match a {
+                    Expr::Ref { inner, .. } => {
+                        Self::expr_has_field_mut(inner)
+                            || Self::expr_has_index_borrow(inner, true)
+                    }
+                    _ => {
+                        Self::expr_has_field_mut(a)
+                            || Self::expr_has_index_borrow(a, true)
+                    }
+                }
+            } else {
+                Self::expr_has_field_mut(a) || Self::expr_has_index_borrow(a, true)
+            };
+            if has_other_cell {
+                return Some("the call has another cell-backed argument");
+            }
+        }
+        None
     }
 
     /// D10 Step 2 (2e): judge `return f(...)` where `f` returns a
@@ -5480,7 +5620,7 @@ impl<'a> BorrowPass<'a> {
         self.check_mutating_method(stmt, i, stmts, live)?;
         self.check_nested(stmt, i, stmts, live)?;
         if let Stmt::Return(Some(e)) = stmt {
-            self.check_return(e, live)?;
+            self.check_return(e, live, i, stmts)?;
         }
         Ok(())
     }
@@ -5733,6 +5873,7 @@ impl<'a> BorrowPass<'a> {
                                 created: i,
                                 created_here: true,
                                 reborrow_of,
+                                from_call: false,
                             };
                             self.borrow_names.insert(name.clone());
                             live.insert(name.clone(), bind);
@@ -5780,6 +5921,7 @@ impl<'a> BorrowPass<'a> {
                                 created: i,
                                 created_here: true,
                                 reborrow_of,
+                                from_call: true,
                             };
                             self.borrow_names.insert(name.clone());
                             live.insert(name.clone(), bind);
@@ -5877,6 +6019,7 @@ impl<'a> BorrowPass<'a> {
                             created: i,
                             created_here: true,
                             reborrow_of,
+                            from_call: false,
                         };
                         self.borrow_names.insert(tname.clone());
                         live.insert(tname, bind);
@@ -5926,6 +6069,7 @@ impl<'a> BorrowPass<'a> {
                             created: i,
                             created_here: true,
                             reborrow_of,
+                            from_call: true,
                         };
                         self.borrow_names.insert(tname.clone());
                         live.insert(tname, bind);
@@ -6134,6 +6278,120 @@ impl<'a> BorrowPass<'a> {
         Ok(())
     }
 
+    /// D10 Step 7 (L27, muse 40952): inline an escaping call-result
+    /// borrow at its return, so the emitted `.sla` carries the call
+    /// (whose origin argument names the true root place) instead of a
+    /// cell-backed local `m2` that `sla check` rejects (BorrowConflict
+    /// on the dead cell). Returns the rewritten `return <call>;` when
+    /// the shape applies, else None (the original return is kept).
+    /// The caller already ran `check_return` (3a), so the borrow is
+    /// param-rooted and the cross-check passed; this only fires for
+    /// the rewritable shape (same conditions as
+    /// `check_escaping_call_result_return`): created by a `let <name>
+    /// = <call>` in this list, used nowhere before this return. The
+    /// cell-let (if any) is removed from `out` and the origin argument
+    /// is re-pointed at the place the cell was copied from; a
+    /// cell-less call (`let m2 = id(&p)`) just drops the let. Other
+    /// guard-lets in `out` are left untouched.
+    fn try_inline_escaping_call_result(
+        &self,
+        out: &mut Vec<Stmt>,
+        lookup: &[Stmt],
+        i: usize,
+        live: &HashMap<String, BorrowBind>,
+        stmt: &Stmt,
+    ) -> Option<Stmt> {
+        let Stmt::Return(Some(Expr::Path(name))) = stmt else {
+            return None;
+        };
+        let b = live.get(name)?;
+        if !b.from_call || !b.created_here {
+            return None;
+        }
+        // Pure return: no use of the binding before this return.
+        match self.first_use_at_or_after(lookup, b, b.created + 1) {
+            Some(k) if k < i => return None,
+            _ => {}
+        }
+        // The pre-rewrite call (from the defining `let`) decides the
+        // soundness guards; the post-rewrite call in `out` below is
+        // only used for the emission.
+        let (func, args, j) = match lookup.get(b.created) {
+            Some(Stmt::Let {
+                name: n,
+                init: Some(Expr::Call { func, args }),
+                ..
+            }) if n == name => match call_result_flip(func, args, self.cur, self.cx) {
+                Some((_, j, _)) => (func, args, j),
+                None => return None,
+            },
+            _ => return None,
+        };
+        if self
+            .escaping_call_result_inlinable(b, func, args, j)
+            .is_some()
+        {
+            return None;
+        }
+        // The defining `let <name> = <call>` must already be in this
+        // list's output (an earlier iteration emitted it).
+        let call_pos = out
+            .iter()
+            .position(|s| matches!(s, Stmt::Let { name: n, .. } if n == name))?;
+        let (func, args) = match &out[call_pos] {
+            Stmt::Let {
+                init: Some(Expr::Call { func, args }),
+                ..
+            } => (func.clone(), args.clone()),
+            _ => return None,
+        };
+        let mut call_args = args;
+        if let Some(cell) = &b.cell {
+            // The cell must not be mentioned anywhere else in this
+            // list's output (only the call reads it); otherwise the
+            // rewrite would strand a use.
+            let cell_used_elsewhere = out.iter().enumerate().any(|(k, s)| {
+                k != call_pos && stmt_uses_name(s, &cell.name)
+            });
+            if cell_used_elsewhere {
+                return None;
+            }
+            let cell_pos = out
+                .iter()
+                .position(|s| matches!(s, Stmt::Let { name: n, .. } if n == &cell.name))?;
+            let place = match &out[cell_pos] {
+                Stmt::Let {
+                    init: Some(place), ..
+                } => place.clone(),
+                _ => return None,
+            };
+            let arg = call_args.get_mut(j)?;
+            let Expr::Ref { inner, .. } = arg else {
+                return None;
+            };
+            let Expr::Path(cell_name) = inner.as_mut() else {
+                return None;
+            };
+            if cell_name != &cell.name {
+                return None;
+            }
+            *inner = Box::new(place);
+            out.remove(cell_pos);
+            let call_pos = if cell_pos < call_pos {
+                call_pos - 1
+            } else {
+                call_pos
+            };
+            out.remove(call_pos);
+        } else {
+            out.remove(call_pos);
+        }
+        Some(Stmt::Return(Some(Expr::Call {
+            func,
+            args: call_args,
+        })))
+    }
+
     /// Process one statement list: check each statement, transform
     /// it (releases / cells / registrations), and emit releases
     /// after each statement's last uses. `live_entry` is the borrow
@@ -6215,7 +6473,15 @@ impl<'a> BorrowPass<'a> {
             let mut post: Vec<Stmt> = Vec::new();
             self.transform_stmt(&mut stmt, i, &mut live_here, loop_depth, &mut pre, &mut post)?;
             out.append(&mut pre);
-            out.push(stmt);
+            // D10 Step 7 (L27, muse 40952): an escaping call-result
+            // borrow leaves through the call itself (the origin place
+            // as its argument), not through the cell-backed local.
+            match self.try_inline_escaping_call_result(
+                &mut out, &lookup, i, &live_here, &stmt,
+            ) {
+                Some(new_ret) => out.push(new_ret),
+                None => out.push(stmt),
+            }
             out.append(&mut post);
             self.emit_releases(i, &lookup, &mut live_here, &mut out)?;
             let cur_released = std::mem::take(&mut self.released_below);
@@ -9741,6 +10007,93 @@ mod tests {
         .unwrap();
         let sla = emit_sla(&f).unwrap();
         assert!(sla.contains("fn get("), "{sla}");
+    }
+
+    #[test]
+    fn return_call_result_borrow_param_rooted_emits_inline_call() {
+        // D10 Step 7 (L27, muse 40952, A案): the escaping
+        // call-result borrow is emitted as the call itself at the
+        // return — no cell, no `let m2` — so `sla check` sees the
+        // origin place (`&p.a`) instead of a cell-backed local.
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn id(m: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let m2 = id(&mut p.a); return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("return id(&p.a);"), "{sla}");
+        assert!(!sla.contains("let m2 ="), "{sla}");
+        assert!(!sla.contains("__m4_cell_"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_return_call_result_borrow_reborrow_origin() {
+        // D10 Step 7 (L27 boundary): a reborrow origin (`&*r`) stays
+        // rejected — its source binding is released after the
+        // call-let, so the inlined call would use it after release.
+        // (A `&mut` reborrow of a cell-backed borrow is rejected even
+        // earlier, upstream: "the cell copy-back cannot see through
+        // the reborrow".) Follow-up: whitelist param sources, which
+        // are never released (D10-L31).
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn id(m: &i32) -> &i32 { return m; } fn get(p: &Pair) -> &i32 { let r = &p.a; let m2 = id(&*r); return m2; } fn main() -> i32 { let q = Pair { a: 5, b: 6 }; let x = get(&q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot return call-result borrow `m2`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_return_call_result_borrow_other_cell_arg() {
+        // D10 Step 7 (L27 boundary): another cell-backed argument
+        // (`&mut p.b`) stays rejected — its copy-back is emitted
+        // after the call-let, i.e. before the inlined call, so the
+        // callee's write through it would be lost.
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn f(m: &mut i32, n: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let m2 = f(&mut p.a, &mut p.b); return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot return call-result borrow `m2`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_return_call_result_borrow_used_before_return() {
+        // D10 Step 7 (L27 boundary): a call-result borrow used
+        // before the return cannot be inlined (the cell copy-back
+        // would be lost and the borrow would dangle), so the return
+        // is rejected loudly here instead of failing in `sla check`.
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn id(m: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let m2 = id(&mut p.a); *m2 = 7; return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot return call-result borrow `m2`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_return_call_result_borrow_rebind() {
+        // D10 Step 7 (L27 boundary): a rebind-created call-result
+        // borrow (`m2 = id(...)`) has no `let` to inline from, so
+        // its return is rejected loudly (follow-up: extend the
+        // inline to rebinds, D10-L31).
+        let f = parse_source(
+            "struct Pair { a: i32, b: i32 } fn id(m: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let mut m2 = id(&mut p.a); m2 = id(&mut p.b); return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot return call-result borrow `m2`"),
+            "{e}"
+        );
     }
 
     #[test]
