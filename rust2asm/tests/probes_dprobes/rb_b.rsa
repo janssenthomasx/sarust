@@ -1,5 +1,9 @@
 // D-PROBES rb-b (muse 41147): two-level &mut reborrow chain; use the middle while the leaf is live.
-// Rust (NLL): REJECT - t = &mut *s reborrows s; using s while t is live conflicts.
+// Rust (NLL): ACCEPT - D-IMPL-2 correction (muse 41268): the probes doc's
+// "Rust: reject" was wrong; muse measured rustc 1.75 rc=0 on this shape.
+// t's region ends after `*t = 9` (its last use), so `*s = 8` after it is
+// legal. The write-through last-use fix covers the two-level chain
+// (see reborrow_write_two_level_chain_lowers in lower.rs).
 fn main() -> i32 {
     let mut x = 5;
     let r = &mut x;

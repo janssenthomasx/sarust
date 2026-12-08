@@ -5450,16 +5450,21 @@ impl<'a> BorrowPass<'a> {
 
     /// D-core (r_a2): does a write through reborrow `w` at statement
     /// `i` exempt the borrow `b` on `w`'s reborrow chain from the
-    /// write-vs-live conflict? Yes iff (a) `w` is used after this
-    /// statement — the write is not `w`'s last use, so the reborrow
-    /// provably outlives it — and (b) `b`'s next use at or after this
-    /// statement comes strictly after the last use of every chain
-    /// member from `w` down to `b`'s child, so `b` is only used again
-    /// once the whole reborrow chain is dead (its region was
-    /// suspended while the chain lived). Without (a) the write would
-    /// be the reborrow's own last use and D0 R-a keeps rejecting
-    /// (D-core-L1: a write-through does not end the reborrow for
-    /// this check).
+    /// write-vs-live conflict? Yes iff (a) `w` is used at or after
+    /// this statement — the write itself counts as a use of `w`, so
+    /// a write-through that IS `w`'s last use still exempts — and
+    /// (b) `b`'s next use at or after this statement comes strictly
+    /// after the last use of every chain member from `w` down to
+    /// `b`'s child, so `b` is only used again once the whole
+    /// reborrow chain is dead (its region was suspended while the
+    /// chain lived). D-IMPL-2 (muse 41268): (a) was `lw > i` under
+    /// D-core-L1 (a write-through does not end the reborrow); the
+    /// L1 lock is superseded by the rustc 1.75 oracle — muse
+    /// measured rc=0 for both the D0 r_a shape and the probes rb_b
+    /// shape — so the write-through now counts as the reborrow's
+    /// last use (`lw >= i`). (b) is unchanged and still guards the
+    /// exemption: a source used again before the chain is dead
+    /// still rejects.
     fn reborrow_write_exempts(
         &self,
         stmts: &[Stmt],
@@ -5499,7 +5504,9 @@ impl<'a> BorrowPass<'a> {
         let Some(lw) = self.last_use_of(stmts, w) else {
             return false;
         };
-        if lw <= i {
+        // D-IMPL-2 (muse 41268): `lw >= i` — the write-through at
+        // `i` is itself a use of `w`, so it may be `w`'s last use.
+        if lw < i {
             return false;
         }
         let Some(max_last) = max_last else {
@@ -11120,16 +11127,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_reborrow_write_then_use_source_without_later_use() {
-        // D-core-L1 / D0 R-a: the write through `s` IS `s`'s last
-        // use, so the source exemption does not apply and the
-        // `*r = 1` still rejects.
+    fn reborrow_write_as_last_use_then_use_source_lowers() {
+        // D-IMPL-2 (muse 41268, supersedes D-core-L1 / D0 R-a):
+        // the write through `s` IS `s`'s last use, and that still
+        // exempts the source `r` — rustc 1.75 accepts this shape
+        // (rc=0, muse oracle). The .sla releases `s` after the
+        // write and `r` after the assign.
         let f = parse_source(
             "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; *r = 1; println!(\"{}\", x); return 0; }",
         )
         .unwrap();
-        let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("borrow `r` is still live"), "{e}");
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("&(*r)"), "{sla}");
+        let w = sla.find("*s = 9").expect("write through s");
+        let rs = sla.find("!s;").expect("release s");
+        let ra = sla.find("*r = 1").expect("assign through r");
+        let rr = sla.find("!r;").expect("release r");
+        assert!(w < rs && rs < ra && ra < rr, "{sla}");
     }
 
     #[test]
@@ -11215,19 +11229,42 @@ mod tests {
 
     #[test]
     fn reborrow_write_names_chain_in_diagnostic() {
-        // D-IMPL (P4 / D probes rb_b): the write goes through
-        // reborrow `t` while its source `s` is used after — the
-        // diagnostic names the reborrow chain `t -> s`; the verdict
-        // stays a rejection.
+        // D-IMPL (P4): the write goes through reborrow `s` while
+        // its source `r` is used again before the chain is dead
+        // (`*s` is printed after `*r = 1`) — the diagnostic names
+        // the reborrow chain `s -> r`; the verdict stays a
+        // rejection. (The original rb_b shape no longer rejects:
+        // see `reborrow_write_two_level_chain_lowers`, muse 41268.)
         let f = parse_source(
-            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; let t = &mut *s; *t = 9; *s = 8; println!(\"x={}\", x); return 0; }",
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; *s = 9; *r = 1; println!(\"{}\", *s); return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("reborrow chain `t -> s`"),
+            e.to_string().contains("reborrow chain `s -> r`"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn reborrow_write_two_level_chain_lowers() {
+        // D-IMPL-2 (muse 41268 / D probes rb_b): two-level `&mut`
+        // reborrow chain; the leaf write `*t = 9` is `t`'s last
+        // use, so the middle layer `*s = 8` is legal — rustc 1.75
+        // accepts (rc=0, muse oracle; `t`'s region ends after
+        // `*t = 9`). The existing `reborrow_write_exempts` chain
+        // walk covers the two-level chain; no new machinery.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; let t = &mut *s; *t = 9; *s = 8; println!(\"x={}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("&(*s)"), "{sla}");
+        let wt = sla.find("*t = 9").expect("write through t");
+        let rt = sla.find("!t;").expect("release t");
+        let ws = sla.find("*s = 8").expect("write through s");
+        let rs = sla.find("!s;").expect("release s");
+        assert!(wt < rt && rt < ws && ws < rs, "{sla}");
     }
 
     #[test]

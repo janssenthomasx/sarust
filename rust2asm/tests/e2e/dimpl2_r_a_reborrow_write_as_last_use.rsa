@@ -1,0 +1,15 @@
+// D-IMPL-2 (muse 41268): D0 R-a flipped to accept — the write through
+// the reborrow (`*s = 9`) IS `s`'s last use, so `s` is dead at `*r = 1`.
+// rustc 1.75 accepts this shape (rc=0, muse oracle); the D-core-L1 lock
+// (a write-through does not end the reborrow) is superseded.
+// Was tests/lower_reject/neg_d0_r_a_reborrow_use_source.rsa.
+// Expect: lowers, builds, runs rc=0, out=[x=1|].
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
