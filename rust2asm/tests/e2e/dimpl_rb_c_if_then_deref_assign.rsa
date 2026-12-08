@@ -1,0 +1,22 @@
+// D-IMPL (P3, muse 41201): D probes rb_c — `if ... { }` followed by
+// `*r = 1;`. The `*` after the if-statement is the deref-assign
+// statement, not multiplication of the if-expression. Before P3 this
+// was PARSE-FAIL ("cannot assign to this expression"). Expect: lowers,
+// builds, runs rc=0, out=[t=s=9|x=1|0|f=x=1|0|].
+fn f(c: bool) -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    if c {
+        println!("s={}", *s);
+    }
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

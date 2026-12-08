@@ -1004,7 +1004,7 @@ impl Parser {
                 _ => {}
             }
         }
-        let e = self.parse_expr()?;
+        let (e, _) = self.parse_stmt_expr()?;
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
@@ -1088,12 +1088,40 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> RsaResult<Expr> {
-        self.parse_binary(0)
+        self.parse_binary(0, false)
     }
 
-    fn parse_binary(&mut self, min_prec: u8) -> RsaResult<Expr> {
+    /// D-IMPL (P3, muse 41201): statement-level expression parse.
+    /// Rust parses an expression statement that starts with a
+    /// block-like expression (`if` / `while` / `loop` / `for` /
+    /// `match` / block) as just that expression: a binary operator
+    /// after it does NOT continue the expression, so `if c { ... }`
+    /// followed by `*r = 1;` is the if-statement and then the
+    /// deref-assign statement. The unrestricted `parse_expr` would
+    /// swallow the `*` as multiplication (`Binary(if, r)`) and the
+    /// `=` would then fail at the `if` token. Returns the
+    /// expression and whether it ended on a block-like expression.
+    /// Value positions (`let` init, `return`, conditions, call
+    /// args) keep `parse_expr`: there `if ... * r` IS multiplication.
+    fn parse_stmt_expr(&mut self) -> RsaResult<(Expr, bool)> {
+        let e = self.parse_binary(0, true)?;
+        let blocked = expr_is_block_like(&e);
+        Ok((e, blocked))
+    }
+
+    fn parse_binary(&mut self, min_prec: u8, stmt_level: bool) -> RsaResult<Expr> {
         let mut lhs = self.parse_unary()?;
         loop {
+            // D-IMPL (P3): at statement level a block-like lhs ends
+            // the expression here; the operator after it belongs to
+            // the next statement. Only the six direct block-like
+            // variants count (the same list as the statement-ending
+            // matches in parse_stmt / parse_block_tail): a unary or
+            // `?` wrapper makes the expression non-block-like, and
+            // its binary operators still continue (as in Rust).
+            if stmt_level && expr_is_block_like(&lhs) {
+                break;
+            }
             // Inclusive range is not in the M3 slice (SLA has no
             // `..=` surface); reject it by name instead of letting
             // it fall out as a stray `=` error.
@@ -1115,7 +1143,7 @@ impl Parser {
                 break;
             }
             self.next();
-            let rhs = self.parse_binary(prec + 1)?;
+            let rhs = self.parse_binary(prec + 1, stmt_level)?;
             lhs = if op == ".." {
                 Expr::Range(Box::new(lhs), Box::new(rhs))
             } else {
@@ -1698,7 +1726,7 @@ impl Parser {
             for a in self.parse_attrs()? {
                 crate::attr::classify(&a)?;
             }
-            let e = self.parse_expr()?;
+            let (e, _) = self.parse_stmt_expr()?;
             if self.eat_punct(";") {
                 stmts.push(Stmt::Expr(e));
                 continue;
@@ -1727,6 +1755,23 @@ impl Parser {
         }
         Ok((stmts, None))
     }
+}
+
+/// D-IMPL (P3, muse 41201): is `e` a block-like expression in the
+/// statement sense — `if` / `while` / `loop` / `for` / `match` / block?
+/// Only the six direct variants count: a unary (`!`, `-`, `*`, `&`)
+/// or `?` wrapper makes the expression non-block-like, and binary
+/// operators after such a wrapper still continue (as in Rust).
+fn expr_is_block_like(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Block(_)
+            | Expr::If { .. }
+            | Expr::Loop(_)
+            | Expr::While { .. }
+            | Expr::For { .. }
+            | Expr::Match { .. }
+    )
 }
 
 /// The expression that reads the place an `AssignTarget` denotes
@@ -2119,5 +2164,83 @@ mod tests {
             e.to_string().contains("compound assignment target contains a call"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn parses_block_expr_then_deref_assign() {
+        // D-IMPL (P3 / D probes rb_c): `if ... { }` followed by
+        // `*r = 1;` parses as the if-statement and then the
+        // deref-assign statement — the `*` is NOT multiplication
+        // of the if-expression.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; if x > 0 { println!(\"pos\"); } *r = 1; println!(\"x={}\", x); return 0; }",
+        )
+        .unwrap();
+        let body = match &f.items[0] {
+            Item::Fn(fun) => &fun.body,
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert_eq!(body.len(), 6);
+        assert!(matches!(body[2], Stmt::Expr(Expr::If { .. })));
+        assert!(matches!(
+            body[3],
+            Stmt::Assign {
+                target: AssignTarget::Deref(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_block_expr_then_deref_stmt_in_match_arm() {
+        // D-IMPL (P3): the same adjacency inside a match arm body
+        // (parse_block_tail) — `if ... { }` followed by `*p;` is
+        // the if-statement and then the deref expression statement,
+        // not `if * p` multiplication; the arm tail is `4`.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 1; let p = &mut x; let y = match x { _ => { if true { println!(\"a\"); } else { println!(\"b\"); } *p; 4 } }; println!(\"{}\", y); return 0; }",
+        )
+        .unwrap();
+        let arms = match &f.items[0] {
+            Item::Fn(fun) => match &fun.body[2] {
+                Stmt::Let {
+                    init: Some(Expr::Match { arms, .. }),
+                    ..
+                } => arms,
+                other => panic!("unexpected stmt: {other:?}"),
+            },
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert_eq!(arms.len(), 1);
+        assert_eq!(arms[0].stmts.len(), 2);
+        assert!(matches!(arms[0].stmts[0], Stmt::Expr(Expr::If { .. })));
+        assert!(matches!(
+            arms[0].stmts[1],
+            Stmt::Expr(Expr::Deref(_))
+        ));
+        assert!(matches!(arms[0].tail, Some(Expr::Int(ref s)) if s == "4"));
+    }
+
+    #[test]
+    fn parses_if_times_in_value_position() {
+        // D-IMPL (P3): value positions keep the unrestricted parse —
+        // `if ... * 3` in a `let` init IS multiplication (only the
+        // parse shape is asserted here; if-arms are statement blocks
+        // in this subset, so the arms hold prints, not tail values).
+        let f = parse_source(
+            "fn main() -> i32 { let x = if true { println!(\"a\"); } else { println!(\"b\"); } * 3; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let body = match &f.items[0] {
+            Item::Fn(fun) => &fun.body,
+            other => panic!("unexpected item: {other:?}"),
+        };
+        assert!(matches!(
+            body[0],
+            Stmt::Let {
+                init: Some(Expr::Binary(ref op, _, _)),
+                ..
+            } if op.as_str() == "*"
+        ));
     }
 }

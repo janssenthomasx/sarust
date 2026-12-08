@@ -1,0 +1,19 @@
+// D-IMPL (P3, muse 41201): `while ... { }` followed by `*r = 1;` —
+// the `*` after the loop is the deref-assign statement, not
+// multiplication of the loop expression. Expect: lowers, builds,
+// runs rc=0, out=[n=0|n=1|x=1|0|].
+fn f() -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let mut n = 0;
+    while n < 2 {
+        println!("n={}", n);
+        n = n + 1;
+    }
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    return f();
+}
