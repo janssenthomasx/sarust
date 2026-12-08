@@ -1719,6 +1719,49 @@ fn split_generic(norm: &str) -> Option<(String, Vec<String>)> {
 
 fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let norm = norm_ty(ty);
+    // Exact scalar / Str mappings first. `&str` / `&String` map to
+    // `Str` here (PLAN.md §2; M4 s05f: a &String value is the Str view)
+    // -- ahead of the borrow arm below, which would otherwise recurse
+    // into bare `str` and fail.
+    match norm.as_str() {
+        "i32" | "i64" | "u32" | "u64" | "bool" => return Ok(norm),
+        // PLAN.md §2: String -> Str. &str / &String params map to
+        // Str the same way (M4 s05f: a &String value is the Str view).
+        "String" | "&str" | "&String" => return Ok("Str".to_string()),
+        "char" => return Ok("i32".to_string()),
+        // D10 Step 4 (muse 38375, Q5): the slice type `[u8]` maps to SLA
+        // `[u8]` -- the only slice type with a mapping, because the Zig
+        // v1 borrow-annotation contract accepts only `&[u8]` / `&ptr`
+        // returns. Other `[T]` still have no mapping (they fail at
+        // `resolve_name` below, as before).
+        "[u8]" => return Ok("[u8]".to_string()),
+        _ => {}
+    }
+    // D11 Step 1 (muse 41011/41012): borrow of a concrete generic
+    // (`&Vec<T>`, `&Option<T>`, `&Result<T, E>`) -- strip the borrow
+    // before `split_generic` below, which would otherwise see base
+    // `&Vec` and reject. M4: borrow types lower to SLA `&T` (SLA `&`
+    // covers read and write; there is no `&mut` in SLA -- the P07/P08
+    // checks that tell them apart live in the frontend borrow pass).
+    // `&mut String` / `&mut str` have no story (a Str view cannot
+    // be written through) and are rejected; nested `&&T` lands later.
+    if norm.starts_with('&') {
+        let inner = norm
+            .strip_prefix("&mut")
+            .or_else(|| norm.strip_prefix('&'))
+            .unwrap_or(&norm);
+        if inner.starts_with('&') {
+            return Err(RsaError::lower(format!(
+                "in {ctx}: nested borrow type '{ty}' lands after M4 in rust2asm v1"
+            )));
+        }
+        if norm.starts_with("&mut") && (inner == "String" || inner == "str") {
+            return Err(RsaError::lower(format!(
+                "in {ctx}: `&mut {inner}` has no lowering in the M4 slice: a Str view cannot be written through (see s05-view-coercion/REPORT.md)"
+            )));
+        }
+        return Ok(format!("&{}", map_ty(inner, ctx, cur, cx)?));
+    }
     if let Some((base, args)) = split_generic(&norm) {
         return match base.as_str() {
             "Option" => {
@@ -1754,61 +1797,26 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
             ))),
         };
     }
-    match norm.as_str() {
-        "i32" | "i64" | "u32" | "u64" | "bool" => Ok(norm),
-        // PLAN.md §2: String -> Str. &str / &String params map to
-        // Str the same way (M4 s05f: a &String value is the Str view).
-        "String" | "&str" | "&String" => Ok("Str".to_string()),
-        "char" => Ok("i32".to_string()),
-        // D10 Step 4 (muse 38375, Q5): the slice type `[u8]` maps to SLA
-        // `[u8]` — the only slice type with a mapping, because the Zig
-        // v1 borrow-annotation contract accepts only `&[u8]` / `&ptr`
-        // returns. Other `[T]` still have no mapping (they fail at
-        // `resolve_name` below, as before).
-        "[u8]" => Ok("[u8]".to_string()),
-        // M4: borrow types lower to SLA `&T` (SLA `&` covers read and
-        // write; there is no `&mut` in SLA — the P07/P08 checks that
-        // tell them apart live in the frontend borrow pass).
-        // `&mut String` / `&mut str` have no story (a Str view cannot
-        // be written through) and are rejected; nested `&&T` lands later.
-        _ if norm.starts_with('&') => {
-            let inner = norm
-                .strip_prefix("&mut")
-                .or_else(|| norm.strip_prefix('&'))
-                .unwrap_or(&norm);
-            if inner.starts_with('&') {
-                return Err(RsaError::lower(format!(
-                    "in {ctx}: nested borrow type '{ty}' lands after M4 in rust2asm v1"
-                )));
+    match cx.resolve_name(cur, &norm) {
+        Ok(Resolved::Local(mangled)) => {
+            let is_type = cx
+                .items
+                .values()
+                .any(|info| info.mangled == mangled && info.kind != Kind::Fn);
+            if is_type {
+                Ok(mangled)
+            } else {
+                Err(RsaError::lower(format!(
+                    "in {ctx}: '{ty}' names a function, not a type"
+                )))
             }
-            if norm.starts_with("&mut") && (inner == "String" || inner == "str") {
-                return Err(RsaError::lower(format!(
-                    "in {ctx}: `&mut {inner}` has no lowering in the M4 slice: a Str view cannot be written through (see s05-view-coercion/REPORT.md)"
-                )));
-            }
-            Ok(format!("&{}", map_ty(inner, ctx, cur, cx)?))
         }
-        _ => match cx.resolve_name(cur, &norm) {
-            Ok(Resolved::Local(mangled)) => {
-                let is_type = cx
-                    .items
-                    .values()
-                    .any(|info| info.mangled == mangled && info.kind != Kind::Fn);
-                if is_type {
-                    Ok(mangled)
-                } else {
-                    Err(RsaError::lower(format!(
-                        "in {ctx}: '{ty}' names a function, not a type"
-                    )))
-                }
-            }
-            Ok(Resolved::External(bare)) => Err(RsaError::lower(format!(
-                "in {ctx}: package item '{bare}' is not a type (packages export fns only in v1)"
-            ))),
-            Err(_) => Err(RsaError::lower(format!(
-                "in {ctx}: type '{ty}' has no SLA mapping in the M2 second step"
-            ))),
-        },
+        Ok(Resolved::External(bare)) => Err(RsaError::lower(format!(
+            "in {ctx}: package item '{bare}' is not a type (packages export fns only in v1)"
+        ))),
+        Err(_) => Err(RsaError::lower(format!(
+            "in {ctx}: type '{ty}' has no SLA mapping in the M2 second step"
+        ))),
     }
 }
 
@@ -9966,9 +9974,7 @@ mod tests {
         // D10 Step 3 (muse 38375, 3a): `return r` where `r` is a live
         // borrow rooted at a parameter is accepted — the return origin
         // cross-check agrees (the summary pins the same parameter).
-        // (A `&Vec<i32>` parameter does not map in the M2 first slice
-        // — `map_ty` rejects generic `&Vec<...>` — so the shape uses
-        // a struct field borrow instead.)
+        // (Struct field shape; a `&Vec<i32>` parameter also maps since D11 Step 1.)
         let f = parse_source(
             "struct Pair { a: i32, b: i32 } fn first(p: &Pair) -> &i32 { let r = &p.a; return r; } fn main() -> i32 { let q = Pair { a: 7, b: 8 }; let x = first(&q); println!(\"{}\", *x); return 0; }",
         )
@@ -9982,8 +9988,7 @@ mod tests {
         // D10 Step 3 (muse 38375, 3a): a reborrow chain rooted at a
         // parameter is accepted — `s = &*r` takes `r`'s target, so the
         // trace reaches the parameter (directly and via reborrow_of).
-        // (Struct field shape: `&Vec<i32>` parameters do not map in
-        // the M2 first slice.)
+        // (Struct field shape; `&Vec<i32>` parameters map since D11 Step 1.)
         let f = parse_source(
             "struct Pair { a: i32, b: i32 } fn first(p: &Pair) -> &i32 { let r = &p.a; let s = &*r; return s; } fn main() -> i32 { let q = Pair { a: 7, b: 8 }; let x = first(&q); println!(\"{}\", *x); return 0; }",
         )
@@ -9999,8 +10004,7 @@ mod tests {
         // targets the logical origin place `p.a` and the summary
         // cross-check agrees. (Step 6 must verify what SLA does with
         // the cell-backed borrow on the return path; D10-L22. Struct
-        // field shape: `&Vec<i32>` parameters do not map in the M2
-        // first slice.)
+        // field shape; `&Vec<i32>` parameters map since D11 Step 1.)
         let f = parse_source(
             "struct Pair { a: i32, b: i32 } fn id(m: &mut i32) -> &mut i32 { return m; } fn get(p: &mut Pair) -> &mut i32 { let m2 = id(&mut p.a); return m2; } fn main() -> i32 { let mut q = Pair { a: 5, b: 6 }; let x = get(&mut q); println!(\"{}\", *x); return 0; }",
         )
@@ -10191,19 +10195,69 @@ mod tests {
     }
 
     #[test]
-    fn ret_borrow_annotation_vec_u8_unmapped() {
-        // D10 Step 4 (muse 38375, Q5): `&Vec<u8>` has no SLA mapping
-        // (generic under a borrow is rejected by the M2 first slice),
-        // so it can never be an annotation form — it fails at `map_ty`
-        // before any annotation decision.
+    fn ret_borrow_annotation_vec_i32_bare() {
+        // D11 Step 1 (muse 41011/41012): `&Vec<i32>` now maps (borrow
+        // of a concrete generic), so a param-rooted `&Vec<i32>` return
+        // lowers — and stays bare, like scalar borrows: only `&[u8]` /
+        // `&ptr` take an annotation (D10 Step 4, Q1=A).
         let f = parse_source(
-            "fn get_vec(v: &Vec<u8>) -> &Vec<u8> { return v; } fn main() -> i32 { return 0; }",
+            "fn get_vec(v: &Vec<i32>) -> &Vec<i32> { return v; } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("-> &Vec<i32> {"), "{sla}");
+        assert!(!sla.contains("-> &Vec<i32>["), "{sla}");
+    }
+
+    #[test]
+    fn borrow_of_vec_param_lowers() {
+        // D11 Step 1 (muse 41011/41012): a `&Vec<i32>` parameter maps
+        // (borrow of a concrete generic) and `.len()` lowers through it.
+        let f = parse_source(
+            "fn vlen(v: &Vec<i32>) -> i32 { return v.len() as i32; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); println!(\"{}\", vlen(&v)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn vlen(v: &Vec<i32>) -> i32 {"), "{sla}");
+    }
+
+    #[test]
+    fn borrow_of_vec_index_read_lowers() {
+        // D11 Step 1 (muse 41011/41012): index read through a
+        // `&Vec<i32>` parameter lowers verbatim.
+        let f = parse_source(
+            "fn first(v: &Vec<i32>) -> i32 { return v[0]; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); println!(\"{}\", first(&v)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn first(v: &Vec<i32>) -> i32 {"), "{sla}");
+        assert!(sla.contains("v[0]"), "{sla}");
+    }
+
+    #[test]
+    fn borrow_of_option_and_result_params_map() {
+        // D11 Step 1 (muse 41011/41012): `&Option<T>` / `&Result<T, E>`
+        // parameters map the same way as `&Vec<T>`.
+        let f = parse_source(
+            "fn opt_len(o: &Option<i32>) -> i32 { return 0; } fn res_len(r: &Result<i32, i32>) -> i32 { return 0; } fn main() -> i32 { let o: Option<i32> = Some(7); let r: Result<i32, i32> = Ok(7); println!(\"{}\", opt_len(&o)); println!(\"{}\", res_len(&r)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn opt_len(o: &Option<i32>) -> i32 {"), "{sla}");
+        assert!(sla.contains("fn res_len(r: &Result<i32, i32>) -> i32 {"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_mut_string_param() {
+        // D11 Step 1 (muse 41011/41012): `&mut String` still has no
+        // lowering — a Str view cannot be written through (M4 s05f).
+        let f = parse_source(
+            "fn f(s: &mut String) -> i32 { return 0; } fn main() -> i32 { return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string()
-                .contains("has no SLA mapping in the M2 first slice"),
+            e.to_string().contains("`&mut String` has no lowering in the M4 slice"),
             "{e}"
         );
     }

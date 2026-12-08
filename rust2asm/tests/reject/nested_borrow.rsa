@@ -1,0 +1,10 @@
+// expect: expected a type
+// D11 Step 1 (muse 41011/41012): nested borrow &&i32 stays rejected —
+// the type parser does not accept a borrow of a borrow (ANALYSIS-D §6.2).
+fn f(x: &&i32) -> i32 {
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}

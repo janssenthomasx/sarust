@@ -1,0 +1,10 @@
+// D11 Step 1 (muse 41011/41012): borrow behind concrete generic — &Option<i32> param.
+fn opt_len(o: &Option<i32>) -> i32 {
+    return 0;
+}
+
+fn main() -> i32 {
+    let o: Option<i32> = Some(7);
+    println!("x={}", opt_len(&o));
+    return 0;
+}

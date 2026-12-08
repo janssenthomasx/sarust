@@ -1,0 +1,10 @@
+// expect: `&mut String` has no lowering in the M4 slice
+// D11 Step 1 (muse 41011/41012): &mut String still has no lowering —
+// a Str view cannot be written through (M4 s05f).
+fn f(s: &mut String) -> i32 {
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}
