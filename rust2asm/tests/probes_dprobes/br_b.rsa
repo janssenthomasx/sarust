@@ -1,0 +1,19 @@
+// D-PROBES br-b (muse 41147): write in the then-arm, use AFTER the join.
+// Rust (NLL): REJECT - the post-join use is reachable from the write in either arm,
+// so r is live at the write.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        x = 1;
+    } else {
+        println!("x={}", x);
+    }
+    println!("{}", *r);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

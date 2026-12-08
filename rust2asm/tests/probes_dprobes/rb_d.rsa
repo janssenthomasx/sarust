@@ -1,0 +1,21 @@
+// D-PROBES rb-d (muse 41147): write-through the reborrow is its ONLY use;
+// the original is written right after.
+// Rust (NLL): ACCEPT - `*s = 9` IS a use of s (a write through the reborrow)
+// and ends s's region; s is dead at `*r = 1`.
+// rsa TODAY: LOWER-FAIL (M4) - the write-through does not count as s's last
+// use, so s is still considered live and blocks `*r = 1`. Contrast v4/r_a2
+// (a READ of s after the write-through lowers fine) and v5 (unused s is fine).
+// Bisect v1 in dseg-dprobes/bisect/.
+fn f(c: bool) -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    return 0;
+}

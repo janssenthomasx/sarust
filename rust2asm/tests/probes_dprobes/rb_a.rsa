@@ -1,0 +1,11 @@
+// D-PROBES rb-a (muse 41147): shared reborrow; write BEFORE the reborrow last use.
+// Rust (NLL): REJECT - s = &*r is live at the write (used after it).
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &x;
+    let s = &*r;
+    x = 1;
+    println!("s={}", *s);
+    println!("x={}", x);
+    return 0;
+}

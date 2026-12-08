@@ -1,0 +1,15 @@
+// D-PROBES lp-ok (muse 41147, control): borrow used in the body each iteration;
+// write AFTER the loop.
+// Rust (NLL): ACCEPT - r last use is in the body; the write is after loop exit.
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    let mut i = 0;
+    while i < 3 {
+        println!("{}", *r);
+        i = i + 1;
+    }
+    x = 1;
+    println!("x={}", x);
+    return 0;
+}

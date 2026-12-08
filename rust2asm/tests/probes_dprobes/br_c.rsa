@@ -1,0 +1,22 @@
+// D-PROBES br-c (muse 41147): use nested in an inner then-arm; write in the outer
+// else-arm; no use after join.
+// Rust (NLL): ACCEPT - same reason as br-a: no use of r is reachable from the write.
+fn f(c: bool, d: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        if d {
+            println!("{}", *r);
+        }
+    } else {
+        x = 1;
+    }
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("a={}", f(true, true));
+    println!("b={}", f(true, false));
+    println!("c={}", f(false, true));
+    return 0;
+}

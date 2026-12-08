@@ -1,0 +1,11 @@
+// D-PROBES rb-ok (muse 41147, control): shared reborrow; write AFTER the reborrow last use.
+// Rust (NLL): ACCEPT - s is dead at the write.
+fn main() -> i32 {
+    let mut x = 5;
+    let r = &x;
+    let s = &*r;
+    println!("s={}", *s);
+    x = 1;
+    println!("x={}", x);
+    return 0;
+}

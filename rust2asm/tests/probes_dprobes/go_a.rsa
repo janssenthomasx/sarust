@@ -1,0 +1,14 @@
+// D-PROBES go-a (muse 41147): go spawn of a named fn with a borrowed argument.
+// Subset fact (lower.rs:8683): rsa has no spawn/go/closures - expect PARSE-FAIL.
+// Rust analog: a non-'static borrow cannot be handed to a spawned thread
+// (std::thread::spawn requires 'static; only scoped threads may borrow) - REJECT.
+fn worker(r: &i32) -> i32 {
+    return *r;
+}
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    let h = go worker(r);
+    println!("{}", *r);
+    return 0;
+}

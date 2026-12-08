@@ -1,0 +1,19 @@
+// D-PROBES br-ok (muse 41147, control): use in the then-arm only; write AFTER the join.
+// Rust (NLL): ACCEPT - no use of r after the join; the write is after r last use.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        println!("{}", *r);
+    } else {
+        println!("x={}", x);
+    }
+    x = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

@@ -1,0 +1,25 @@
+// D-PROBES rb-c2 (muse 41147): same borrow question as rb-c, but a plain
+// statement sits between the if and *r = 1, working around the parser quirk
+// (an if-statement immediately followed by a deref-assign mis-parses, see
+// rb-c / bisect h1-h3: the parser reads `(if-expr) * r` as a multiply).
+// Rust (NLL): ACCEPT - s last use is in the then-arm; no use of s is reachable
+// from *r = 1 after the join, so s is dead there.
+fn f(c: bool) -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    if c {
+        println!("s={}", *s);
+    }
+    let y = 0;
+    println!("y={}", y);
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

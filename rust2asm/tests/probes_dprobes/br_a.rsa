@@ -1,0 +1,20 @@
+// D-PROBES br-a (muse 41147): use in the then-arm, write in the else-arm, no use after join.
+// Rust (NLL): ACCEPT - r is live only on paths to a use; the else-arm write cannot
+// reach any use of r (the only use is in the mutually exclusive then-arm, and
+// nothing uses r after the join).
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        println!("{}", *r);
+    } else {
+        x = 1;
+    }
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

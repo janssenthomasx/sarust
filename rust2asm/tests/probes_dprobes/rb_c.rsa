@@ -1,0 +1,20 @@
+// D-PROBES rb-c (muse 41147): reborrow used only in the then-arm; original used AFTER the join.
+// Rust (NLL): ACCEPT - s last use is in the then-arm; no use of s is reachable
+// from *r = 1 after the join, so s is dead there.
+fn f(c: bool) -> i32 {
+    let mut x = 5;
+    let r = &mut x;
+    let s = &mut *r;
+    *s = 9;
+    if c {
+        println!("s={}", *s);
+    }
+    *r = 1;
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

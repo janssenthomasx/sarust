@@ -1,0 +1,12 @@
+// D-PROBES go-ok (muse 41147, control): the legal non-go way - pass the borrow to a plain call.
+// Rust (NLL): ACCEPT - ordinary call, borrow ends at the call last use.
+fn worker(r: &i32) -> i32 {
+    return *r;
+}
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    let v = worker(r);
+    println!("v={}", v);
+    return 0;
+}

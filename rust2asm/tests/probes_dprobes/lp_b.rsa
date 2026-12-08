@@ -1,0 +1,19 @@
+// D-PROBES lp-b (muse 41147): borrow used only under a first-iteration guard;
+// write textually AFTER the guard in the same body.
+// Rust (NLL): REJECT - liveness is flow-based, not value-based: from the write the
+// back edge reaches the guarded use, so r is live at the write even though
+// i == 0 can only hold on the first iteration.
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    let mut i = 0;
+    while i < 3 {
+        if i == 0 {
+            println!("{}", *r);
+        }
+        x = 1;
+        i = i + 1;
+    }
+    println!("x={}", x);
+    return 0;
+}

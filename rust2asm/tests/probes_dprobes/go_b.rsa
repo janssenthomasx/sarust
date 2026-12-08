@@ -1,0 +1,12 @@
+// D-PROBES go-b (muse 41147): go spawn of a closure capturing a borrow.
+// Subset fact: no closures, no go - expect PARSE-FAIL.
+// Rust analog: a move closure capturing &x is not 'static - REJECT for spawn.
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    let h = go || {
+        println!("{}", *r);
+    };
+    println!("{}", *r);
+    return 0;
+}

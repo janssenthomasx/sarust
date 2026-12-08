@@ -1,0 +1,14 @@
+// D-PROBES go-c (muse 41147): bare `spawn` of a named fn with a borrowed argument.
+// Distinct from D0 c_c_spawn (thread::spawn(move || ...)): bare spawn keyword form.
+// Subset fact: no spawn form - expect PARSE-FAIL.
+// Rust analog: same as go-a - REJECT for a non-scoped spawn.
+fn worker(r: &i32) -> i32 {
+    return *r;
+}
+fn main() -> i32 {
+    let x = 1;
+    let r = &x;
+    let h = spawn worker(r);
+    println!("{}", *r);
+    return 0;
+}

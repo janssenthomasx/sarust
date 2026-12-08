@@ -1,0 +1,12 @@
+// D-PROBES lp-a (muse 41147): borrow used in the loop CONDITION, write in the body.
+// Rust (NLL): REJECT - r is used in the condition each iteration; from the write,
+// the back edge reaches the condition use, so r is live at the write.
+fn main() -> i32 {
+    let mut x = 0;
+    let r = &x;
+    while *r < 3 {
+        x = x + 1;
+    }
+    println!("x={}", x);
+    return 0;
+}
