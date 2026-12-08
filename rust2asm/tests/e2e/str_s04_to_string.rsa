@@ -1,5 +1,5 @@
-// S04 positive (SLA side): int to_string. Expect .rsa: LOWER-REJECTED
-// (to_string not on the M3 Vec whitelist).
+// S04 positive (SLA side): int to_string. Lowers via format on an
+// integer literal/expression receiver; runs and prints `42` (D-IMPL-3, muse 42420).
 fn main() -> i32 {
     let s = 42.to_string();
     println!("{}", s);

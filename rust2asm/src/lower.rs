@@ -2821,6 +2821,14 @@ impl Cx {
                     self.uses_str = true;
                     self.uses_str_view = true;
                 }
+                // D-IMPL-3 (muse 42420): `.to_string()` on an integer
+                // lowers to `format!`, so it needs the fmt import;
+                // the str import arrives with it (STRING_BUF_AS_STR
+                // for printing the result, string-probe S04).
+                if name == "to_string" {
+                    self.uses_format = true;
+                    self.uses_str = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -3228,6 +3236,17 @@ fn ty_is_str(ty: &str) -> bool {
     matches!(norm_ty(ty).as_str(), "String" | "&str" | "&String")
 }
 
+/// Whether `ty` is an integer type (S04, D-IMPL-3): the signed/unsigned
+/// Rust integer types. Used by `expr_is_int` to prove a `.to_string()`
+/// receiver (cast target / fn return type) is an integer.
+fn ty_is_int(ty: &str) -> bool {
+    matches!(
+        norm_ty(ty).as_str(),
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
+            | "usize"
+    )
+}
+
 /// A type string names a Str value, in either spelling (S06 fix,
 /// muse 35183): `.rsa` spellings (`String` / `&str` / `&String`)
 /// and the already-mapped SLA spellings (`Str` / `&Str`). Return
@@ -3305,6 +3324,18 @@ fn expr_str_kind(
             }
             None
         }
+        // D-IMPL-3 (muse 42420): `.to_string()` on an integer lowers
+        // to `format!`, which yields a raw String — so a let-init (or
+        // assignment) from it proves the local Raw. Only when the
+        // receiver is provably an integer; otherwise the lowering
+        // rejects the call itself and no kind is recorded.
+        Expr::MethodCall { recv, name, .. } if name == "to_string" => {
+            if expr_is_int(recv, cur, cx) {
+                Some(StrKind::Raw)
+            } else {
+                None
+            }
+        }
         Expr::Cast(_, ty) => {
             if ty_is_str(ty) {
                 Some(StrKind::Str)
@@ -3324,6 +3355,37 @@ fn expr_str_kind(
             }
         }
         _ => None,
+    }
+}
+
+/// Whether `e` can be proven an integer (S04, D-IMPL-3): an integer
+/// literal, an arithmetic expression of integers, a unary minus of an
+/// integer, a cast to an integer type, or a call to a fn returning an
+/// integer. Bare locals are NOT provable here: the lowering carries no
+/// local-int map (threading one through `lower_expr` would touch every
+/// call site — see D-IMPL-3-L3), so a variable receiver is loudly
+/// rejected at the `.to_string()` site instead of silently assumed.
+fn expr_is_int(e: &Expr, cur: &[String], cx: &Cx) -> bool {
+    match e {
+        Expr::Int(_) => true,
+        Expr::Binary(op, l, r) => {
+            matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
+                && expr_is_int(l, cur, cx)
+                && expr_is_int(r, cur, cx)
+        }
+        Expr::Unary(op, inner) => op == "-" && expr_is_int(inner, cur, cx),
+        Expr::Cast(_, ty) => ty_is_int(ty),
+        Expr::Call { func, .. } => {
+            if let Expr::Path(p) = func.as_ref() {
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if let Some(Some(ret)) = cx.fn_ret(&mangled) {
+                        return ty_is_int(&ret);
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -10446,6 +10508,27 @@ fn lower_expr(
                     }
                 }
             }
+            // D-IMPL-3 (muse 42420): `.to_string()` on an integer
+            // lowers to `format!` (string-probe S04: SLA
+            // `format!("{}", 42)` runs `42`). The receiver must be
+            // provably an integer (`expr_is_int`); anything else is
+            // a loud rejection, not a whitelist miss — the lowering
+            // carries no local-int map (D-IMPL-3-L3), so a bare
+            // variable receiver is not yet in this slice.
+            if name == "to_string" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.to_string()` takes no arguments"
+                    )));
+                }
+                if !expr_is_int(recv, cur, cx) {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.to_string()` in the D-IMPL-3 slice takes an integer literal or integer expression receiver (a bare variable, bool, or String receiver is not yet in this slice - see D-IMPL-3-L3)"
+                    )));
+                }
+                let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                return Ok(format!("format(\"{{}}\", {recv_s})"));
+            }
             // D-IMPL-3 (muse 42420): `.push_str()` returns
             // `()` and lowers to an assignment, so it is only handled
             // as a statement (see `lower_expr_stmt`); in value
@@ -12893,6 +12976,61 @@ mod tests {
             e.to_string().contains("must be a local String binding"),
             "{e}"
         );
+    }
+
+    // --- D-IMPL-3 (muse 42420): `.to_string()` ---
+
+    #[test]
+    fn emits_to_string_int_literal_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let s = 42.to_string(); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"{}\", 42);"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_to_string_int_expr_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let s = (40 + 2).to_string(); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"{}\", (40 + 2));"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_to_string_bool_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = true.to_string(); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("integer literal or integer expression"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_to_string_variable_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let n = 42; let s = n.to_string(); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("integer literal or integer expression"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_to_string_with_args() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = 42.to_string(1); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("takes no arguments"), "{e}");
     }
 
     #[test]
