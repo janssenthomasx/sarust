@@ -84,9 +84,16 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     for m in &krate.modules {
         crate::attr::assert_no_attrs_items(&m.items)?;
     }
-    let mut cx = Cx::build(krate)?;
+    // D11 Step 3 (muse 41060): turbofish monomorphization runs
+    // between the first `Cx::build` (whose resolution the pass uses)
+    // and the summaries; `Cx` is rebuilt from the monomorphized
+    // crate so the scan pass, summaries and lowering see only
+    // concrete fns.
+    let cx0 = Cx::build(krate)?;
+    let mono = monomorphize(krate, &cx0)?;
+    let mut cx = Cx::build(&mono)?;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
-    for m in &krate.modules {
+    for m in &mono.modules {
         for item in &m.items {
             if let Item::Fn(f) = item {
                 cx.scan_fn(f, &m.path);
@@ -96,7 +103,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // D8 (muse 37928): per-function summaries to a fixpoint over the
     // call graph; the call-result-borrow precheck in `desugar_borrows`
     // consumes them, so they must be ready before the lower loop.
-    compute_fn_summaries(&mut cx, krate);
+    compute_fn_summaries(&mut cx, &mono);
     // Lower items into the body. All import flags are already set by
     // the scan pass above.
     // Two passes: type declarations (struct/enum) first, then fns.
@@ -107,7 +114,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // field naming a type declared in a later module is a registered
     // gap (see the step REPORT), not silently worked around.
     let mut body = String::new();
-    for m in &krate.modules {
+    for m in &mono.modules {
         for item in &m.items {
             match item {
                 Item::Struct { name, fields, .. } => {
@@ -122,7 +129,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             }
         }
     }
-    for m in &krate.modules {
+    for m in &mono.modules {
         for item in &m.items {
             match item {
                 Item::Fn(f) => {
@@ -201,6 +208,585 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         out.push('\n');
     }
     out.push_str(&body);
+    Ok(out)
+}
+
+/// D11 Step 3 (muse 41060): turbofish monomorphization.
+///
+/// A generic fn is instantiated only by a turbofish call site
+/// (`f::<T>(...)`) in the same module; the type arguments come from
+/// the call site alone (no call-site inference in this step). The
+/// pass runs between the first `Cx::build` (whose resolution the
+/// pass uses to find the callee) and `compute_fn_summaries`, and
+/// `emit_sla_crate` rebuilds `Cx` from the monomorphized crate so
+/// the scan pass, summaries and lowering see only concrete fns:
+///
+/// - each instantiation becomes a concrete `FnItem` named
+///   `<fn>__mono__<arg>(__<arg>)*` (type args sanitized), with the
+///   generic parameters substituted in params / return type / body;
+/// - every turbofish call site is rewritten to a plain call of the
+///   monomorphized name; the template is dropped once instantiated;
+/// - a generic fn with no instantiation stays in the crate and is
+///   still loudly rejected by `lower_fn` (unchanged behaviour);
+/// - cross-module generic calls, turbofish on a non-generic fn,
+///   arity mismatches, recursive generic fns, self-referential
+///   type arguments and uninstantiable types are loud rejections.
+///   Two different instantiations whose sanitized names collide are
+///   a loud duplicate-item error at the second `Cx::build`, never a
+///   silent overwrite.
+const MONO_MAX_DEPTH: usize = 32;
+
+/// Sanitize one normalized type argument for a monomorphized name:
+/// alphanumerics and `_` stay, everything else becomes `_`.
+fn mono_arg_name(arg: &str) -> String {
+    norm_ty(arg)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect()
+}
+
+/// Monomorphized fn name: `id::<i32>` -> `id__mono__i32`,
+/// `pair::<i32, String>` -> `pair__mono__i32__String`.
+fn mono_name(base: &str, args: &[String]) -> String {
+    let parts: Vec<String> = args.iter().map(|a| mono_arg_name(a)).collect();
+    format!("{}__mono__{}", base, parts.join("__"))
+}
+
+/// `module::name::<arg, ...>` for diagnostics.
+fn describe_inst(module: &[String], name: &str, args: &[String]) -> String {
+    let mut q = module.join("::");
+    if !q.is_empty() {
+        q.push_str("::");
+    }
+    q.push_str(name);
+    format!("{}::<{}>", q, args.join(", "))
+}
+
+/// Substitute generic parameter names with concrete types in a type
+/// string: whole-identifier replacement on the normalized form
+/// (`Vec<T>` -> `Vec<i32>`, `&T` -> `&i32`); `TT` does not match `T`.
+fn subst_ty(ty: &str, subst: &[(String, String)]) -> String {
+    let norm = norm_ty(ty);
+    if subst.is_empty() {
+        return norm;
+    }
+    let mut out = String::new();
+    let mut cur = String::new();
+    for ch in norm.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else {
+            if !cur.is_empty() {
+                match subst.iter().find(|(p, _)| *p == cur) {
+                    Some((_, concrete)) => out.push_str(concrete),
+                    None => out.push_str(&cur),
+                }
+                cur.clear();
+            }
+            out.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        match subst.iter().find(|(p, _)| *p == cur) {
+            Some((_, concrete)) => out.push_str(concrete),
+            None => out.push_str(&cur),
+        }
+    }
+    out
+}
+
+/// Does normalized type `ty` mention identifier `ident` as a whole
+/// identifier (same tokenization as `subst_ty`)?
+fn ty_mentions_ident(ty: &str, ident: &str) -> bool {
+    let norm = norm_ty(ty);
+    let mut cur = String::new();
+    for ch in norm.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else {
+            if cur == ident {
+                return true;
+            }
+            cur.clear();
+        }
+    }
+    cur == ident
+}
+
+/// Substitute type parameters in every type position of statements:
+/// `let` annotations, casts, and turbofish argument lists.
+fn subst_ty_stmts(stmts: &mut [Stmt], subst: &[(String, String)]) {
+    for s in stmts {
+        subst_ty_stmt(s, subst);
+    }
+}
+
+fn subst_ty_stmt(s: &mut Stmt, subst: &[(String, String)]) {
+    match s {
+        Stmt::Let { ty, init, .. } => {
+            if let Some(t) = ty {
+                *t = subst_ty(t, subst);
+            }
+            if let Some(e) = init {
+                subst_ty_expr(e, subst);
+            }
+        }
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                subst_ty_expr(e, subst);
+            }
+        }
+        Stmt::Expr(e) => subst_ty_expr(e, subst),
+        Stmt::Assign { target, value } => {
+            subst_ty_expr(value, subst);
+            match target {
+                AssignTarget::Field { recv, .. } => subst_ty_expr(recv, subst),
+                AssignTarget::Index { recv, idx } => {
+                    subst_ty_expr(recv, subst);
+                    subst_ty_expr(idx, subst);
+                }
+                AssignTarget::Deref(x) => subst_ty_expr(x, subst),
+                AssignTarget::Path(_) => {}
+            }
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+    }
+}
+
+fn subst_ty_expr(e: &mut Expr, subst: &[(String, String)]) {
+    match e {
+        Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => {}
+        Expr::Call {
+            func,
+            ty_args,
+            args,
+        } => {
+            subst_ty_expr(func, subst);
+            for t in ty_args {
+                *t = subst_ty(t, subst);
+            }
+            for a in args {
+                subst_ty_expr(a, subst);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            subst_ty_expr(recv, subst);
+            for a in args {
+                subst_ty_expr(a, subst);
+            }
+        }
+        Expr::Field { recv, .. } => subst_ty_expr(recv, subst),
+        Expr::Index { recv, idx } => {
+            subst_ty_expr(recv, subst);
+            subst_ty_expr(idx, subst);
+        }
+        Expr::Ref { inner, .. }
+        | Expr::Deref(inner)
+        | Expr::Unary(_, inner)
+        | Expr::Try(inner) => subst_ty_expr(inner, subst),
+        Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            subst_ty_expr(l, subst);
+            subst_ty_expr(r, subst);
+        }
+        Expr::Cast(inner, ty) => {
+            subst_ty_expr(inner, subst);
+            *ty = subst_ty(ty, subst);
+        }
+        Expr::Block(stmts) => subst_ty_stmts(stmts, subst),
+        Expr::If { cond, then, els } => {
+            subst_ty_expr(cond, subst);
+            subst_ty_stmts(then, subst);
+            if let Some(els) = els {
+                subst_ty_expr(els, subst);
+            }
+        }
+        Expr::Loop(stmts) => subst_ty_stmts(stmts, subst),
+        Expr::While { cond, body } => {
+            subst_ty_expr(cond, subst);
+            subst_ty_stmts(body, subst);
+        }
+        Expr::For { iter, body, .. } => {
+            subst_ty_expr(iter, subst);
+            subst_ty_stmts(body, subst);
+        }
+        Expr::Match { scrutinee, arms } => {
+            subst_ty_expr(scrutinee, subst);
+            for arm in arms {
+                subst_ty_stmts(&mut arm.stmts, subst);
+                if let Some(t) = &mut arm.tail {
+                    subst_ty_expr(t, subst);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                subst_ty_expr(v, subst);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                subst_ty_expr(a, subst);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                subst_ty_expr(x, subst);
+            }
+        }
+    }
+}
+
+/// Monomorphization state: the generic templates of the original
+/// crate, the instantiation cache, the in-progress stack (cycle
+/// detection) and the produced monomorphized fns.
+struct MonoState<'a> {
+    cx: &'a Cx,
+    templates: HashMap<(Vec<String>, String), FnItem>,
+    by_mangled: HashMap<String, (Vec<String>, String)>,
+    done: HashMap<(Vec<String>, String, Vec<String>), String>,
+    in_progress: Vec<(Vec<String>, String, Vec<String>)>,
+    monos: Vec<(Vec<String>, FnItem)>,
+}
+
+impl<'a> MonoState<'a> {
+    fn new(krate: &Crate, cx: &'a Cx) -> Self {
+        let mut templates = HashMap::new();
+        let mut by_mangled = HashMap::new();
+        for m in &krate.modules {
+            for item in &m.items {
+                if let Item::Fn(f) = item {
+                    by_mangled.insert(mangle(&m.path, &f.name), (m.path.clone(), f.name.clone()));
+                    if !f.generics.is_empty() {
+                        templates.insert((m.path.clone(), f.name.clone()), f.clone());
+                    }
+                }
+            }
+        }
+        MonoState {
+            cx,
+            templates,
+            by_mangled,
+            done: HashMap::new(),
+            in_progress: Vec::new(),
+            monos: Vec::new(),
+        }
+    }
+
+    /// Templates that gained at least one instantiation.
+    fn instantiated_templates(&self) -> Vec<(Vec<String>, String)> {
+        let mut out: Vec<(Vec<String>, String)> = self
+            .done
+            .keys()
+            .map(|(m, n, _)| (m.clone(), n.clone()))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Instantiate (module, name) at normalized concrete `args`;
+    /// returns the monomorphized fn name. Cached: the second call
+    /// with the same key reuses the first instance.
+    fn instantiate(&mut self, module: &[String], name: &str, args: &[String]) -> RsaResult<String> {
+        let args: Vec<String> = args.iter().map(|a| norm_ty(a)).collect();
+        let key = (module.to_vec(), name.to_string(), args.clone());
+        if let Some(mono) = self.done.get(&key) {
+            return Ok(mono.clone());
+        }
+        if self.in_progress.contains(&key) {
+            let mut chain: Vec<String> = self
+                .in_progress
+                .iter()
+                .map(|(m, n, a)| describe_inst(m, n, a))
+                .collect();
+            chain.push(describe_inst(module, name, &args));
+            return Err(RsaError::lower(format!(
+                "recursive generic fn '{}': monomorphization cycle {}",
+                describe_inst(module, name, &args),
+                chain.join(" -> ")
+            )));
+        }
+        if self.in_progress.len() >= MONO_MAX_DEPTH {
+            return Err(RsaError::lower(format!(
+                "monomorphization depth exceeded ({}): instantiation chain too deep (recursive generic fn?)",
+                MONO_MAX_DEPTH
+            )));
+        }
+        let template = self
+            .templates
+            .get(&(module.to_vec(), name.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                RsaError::lower(format!(
+                    "generic fn '{name}' in module '{}' is not a template (internal error)",
+                    module.join("::")
+                ))
+            })?;
+        let subst: Vec<(String, String)> = template
+            .generics
+            .iter()
+            .zip(args.iter())
+            .map(|(g, a)| (g.name.clone(), a.clone()))
+            .collect();
+        self.in_progress.push(key.clone());
+        let mut f = template.clone();
+        f.name = mono_name(name, &args);
+        f.generics = Vec::new();
+        for p in &mut f.params {
+            p.ty = subst_ty(&p.ty, &subst);
+        }
+        if let Some(r) = &mut f.ret {
+            *r = subst_ty(r, &subst);
+        }
+        subst_ty_stmts(&mut f.body, &subst);
+        let cur = module.to_vec();
+        let r = self.rewrite_calls_in_stmts(&mut f.body, &cur);
+        self.in_progress.pop();
+        r?;
+        let mono = f.name.clone();
+        self.done.insert(key, mono.clone());
+        self.monos.push((module.to_vec(), f));
+        Ok(mono)
+    }
+
+    /// Resolve one turbofish call site to its instantiation: the
+    /// callee must be a generic fn in the caller's own module, the
+    /// arity must match, and no argument may name the callee's own
+    /// type parameter (instantiation needs a concrete type).
+    fn instantiate_call(
+        &mut self,
+        cur: &[String],
+        func: &Expr,
+        ty_args: &[String],
+    ) -> RsaResult<String> {
+        let p = match func {
+            Expr::Path(p) => p.clone(),
+            _ => {
+                return Err(RsaError::lower(
+                    "turbofish call target must be a plain function path".to_string(),
+                ));
+            }
+        };
+        let mangled = match self.cx.resolve_name(cur, &p) {
+            Ok(Resolved::Local(m)) => m,
+            Ok(Resolved::External(bare)) => {
+                return Err(RsaError::lower(format!(
+                    "turbofish call '{p}' names package fn '{bare}': turbofish on imported fns lands after D11 Step 3"
+                )));
+            }
+            Err(e) => {
+                return Err(RsaError::lower(format!("turbofish call '{p}': {e}")));
+            }
+        };
+        let (tmodule, tname) = match self.by_mangled.get(&mangled) {
+            Some((m, n)) => (m.clone(), n.clone()),
+            None => {
+                return Err(RsaError::lower(format!(
+                    "turbofish call '{p}' does not name a function (found '{mangled}')"
+                )));
+            }
+        };
+        let template = match self.templates.get(&(tmodule.clone(), tname.clone())) {
+            Some(t) => t.clone(),
+            None => {
+                return Err(RsaError::lower(format!(
+                    "turbofish call '{p}' targets non-generic fn '{tname}': only generic fns take turbofish arguments"
+                )));
+            }
+        };
+        if tmodule != cur {
+            return Err(RsaError::lower(format!(
+                "turbofish call '{p}' targets generic fn '{tname}' in module '{}' from module '{}': cross-module generic calls land after D11 Step 3 (same-module only)",
+                tmodule.join("::"),
+                cur.join("::")
+            )));
+        }
+        if ty_args.len() != template.generics.len() {
+            return Err(RsaError::lower(format!(
+                "turbofish call '{p}' has {} type argument(s) but generic fn '{tname}' takes {} type parameter(s) (arity mismatch)",
+                ty_args.len(),
+                template.generics.len()
+            )));
+        }
+        let args: Vec<String> = ty_args.iter().map(|a| norm_ty(a)).collect();
+        for a in &args {
+            for g in &template.generics {
+                if ty_mentions_ident(a, &g.name) {
+                    return Err(RsaError::lower(format!(
+                        "turbofish argument '{a}' names a type parameter of the callee '{tname}' itself (instantiation needs a concrete type)"
+                    )));
+                }
+            }
+        }
+        self.instantiate(&tmodule, &tname, &args)
+    }
+
+    /// Rewrite every turbofish call in statements to a plain call of
+    /// its monomorphized instance (instantiating on demand).
+    fn rewrite_calls_in_stmts(&mut self, stmts: &mut [Stmt], cur: &[String]) -> RsaResult<()> {
+        for s in stmts {
+            self.rewrite_calls_in_stmt(s, cur)?;
+        }
+        Ok(())
+    }
+
+    fn rewrite_calls_in_stmt(&mut self, s: &mut Stmt, cur: &[String]) -> RsaResult<()> {
+        match s {
+            Stmt::Let { init, .. } => {
+                if let Some(e) = init {
+                    self.rewrite_calls_in_expr(e, cur)?;
+                }
+                Ok(())
+            }
+            Stmt::Return(e) => {
+                if let Some(e) = e {
+                    self.rewrite_calls_in_expr(e, cur)?;
+                }
+                Ok(())
+            }
+            Stmt::Expr(e) => self.rewrite_calls_in_expr(e, cur),
+            Stmt::Assign { target, value } => {
+                self.rewrite_calls_in_expr(value, cur)?;
+                match target {
+                    AssignTarget::Field { recv, .. } => self.rewrite_calls_in_expr(recv, cur),
+                    AssignTarget::Index { recv, idx } => {
+                        self.rewrite_calls_in_expr(recv, cur)?;
+                        self.rewrite_calls_in_expr(idx, cur)
+                    }
+                    AssignTarget::Deref(x) => self.rewrite_calls_in_expr(x, cur),
+                    AssignTarget::Path(_) => Ok(()),
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Release(_) => Ok(()),
+        }
+    }
+
+    fn rewrite_calls_in_expr(&mut self, e: &mut Expr, cur: &[String]) -> RsaResult<()> {
+        match e {
+            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => Ok(()),
+            Expr::Call {
+                func,
+                ty_args,
+                args,
+            } => {
+                if !ty_args.is_empty() {
+                    let mono = self.instantiate_call(cur, func, ty_args)?;
+                    *func = Box::new(Expr::Path(mono));
+                    ty_args.clear();
+                }
+                self.rewrite_calls_in_expr(func, cur)?;
+                for a in args {
+                    self.rewrite_calls_in_expr(a, cur)?;
+                }
+                Ok(())
+            }
+            Expr::MethodCall { recv, args, .. } => {
+                self.rewrite_calls_in_expr(recv, cur)?;
+                for a in args {
+                    self.rewrite_calls_in_expr(a, cur)?;
+                }
+                Ok(())
+            }
+            Expr::Field { recv, .. } => self.rewrite_calls_in_expr(recv, cur),
+            Expr::Index { recv, idx } => {
+                self.rewrite_calls_in_expr(recv, cur)?;
+                self.rewrite_calls_in_expr(idx, cur)
+            }
+            Expr::Ref { inner, .. }
+            | Expr::Deref(inner)
+            | Expr::Unary(_, inner)
+            | Expr::Try(inner) => self.rewrite_calls_in_expr(inner, cur),
+            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+                self.rewrite_calls_in_expr(l, cur)?;
+                self.rewrite_calls_in_expr(r, cur)
+            }
+            Expr::Cast(inner, _) => self.rewrite_calls_in_expr(inner, cur),
+            Expr::Block(stmts) => self.rewrite_calls_in_stmts(stmts, cur),
+            Expr::If { cond, then, els } => {
+                self.rewrite_calls_in_expr(cond, cur)?;
+                self.rewrite_calls_in_stmts(then, cur)?;
+                if let Some(els) = els {
+                    self.rewrite_calls_in_expr(els, cur)?;
+                }
+                Ok(())
+            }
+            Expr::Loop(stmts) => self.rewrite_calls_in_stmts(stmts, cur),
+            Expr::While { cond, body } => {
+                self.rewrite_calls_in_expr(cond, cur)?;
+                self.rewrite_calls_in_stmts(body, cur)
+            }
+            Expr::For { iter, body, .. } => {
+                self.rewrite_calls_in_expr(iter, cur)?;
+                self.rewrite_calls_in_stmts(body, cur)
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.rewrite_calls_in_expr(scrutinee, cur)?;
+                for arm in arms {
+                    self.rewrite_calls_in_stmts(&mut arm.stmts, cur)?;
+                    if let Some(t) = &mut arm.tail {
+                        self.rewrite_calls_in_expr(t, cur)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.rewrite_calls_in_expr(v, cur)?;
+                }
+                Ok(())
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.rewrite_calls_in_expr(a, cur)?;
+                }
+                Ok(())
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.rewrite_calls_in_expr(x, cur)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Monomorphize a crate: instantiate every generic fn named by a
+/// turbofish call site in the same module, rewrite the call sites,
+/// drop instantiated templates and append the monomorphized fns.
+/// A crate with no turbofish calls comes back unchanged.
+fn monomorphize(krate: &Crate, cx: &Cx) -> RsaResult<Crate> {
+    let mut st = MonoState::new(krate, cx);
+    let mut out = krate.clone();
+    // Seed: every non-generic fn body may hold turbofish calls.
+    // Generic templates are not seeded; their bodies are walked when
+    // (and only when) they are instantiated, after substitution.
+    for mi in 0..out.modules.len() {
+        let cur = out.modules[mi].path.clone();
+        for fi in 0..out.modules[mi].items.len() {
+            let is_plain =
+                matches!(&out.modules[mi].items[fi], Item::Fn(f) if f.generics.is_empty());
+            if !is_plain {
+                continue;
+            }
+            let mut f = match &out.modules[mi].items[fi] {
+                Item::Fn(f) => f.clone(),
+                _ => unreachable!(),
+            };
+            st.rewrite_calls_in_stmts(&mut f.body, &cur)?;
+            out.modules[mi].items[fi] = Item::Fn(f);
+        }
+    }
+    for (module, name) in st.instantiated_templates() {
+        if let Some(m) = out.modules.iter_mut().find(|m| m.path == module) {
+            m.items.retain(|it| !matches!(it, Item::Fn(f) if f.name == name));
+        }
+    }
+    for (module, f) in st.monos {
+        if let Some(m) = out.modules.iter_mut().find(|m| m.path == module) {
+            m.items.push(Item::Fn(f));
+        }
+    }
     Ok(out)
 }
 
@@ -1284,7 +1870,7 @@ impl Cx {
                 self.scan_str_eq_expr(l, kinds, cur);
                 self.scan_str_eq_expr(r, kinds, cur);
             }
-            Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+            Expr::Call { func, args, .. } | Expr::MethodCall { recv: func, args, .. } => {
                 self.scan_str_eq_expr(func, kinds, cur);
                 for a in args {
                     self.scan_str_eq_expr(a, kinds, cur);
@@ -1430,7 +2016,7 @@ impl Cx {
         ret_is_str: bool,
     ) {
         match e {
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 if let Expr::Path(p) = func.as_ref() {
                     // S06 fix (muse 35183): a Some/Ok/Err payload
                     // that is a proven string may take a view or a
@@ -1639,7 +2225,7 @@ impl Cx {
             }
             Expr::MethodCall { recv, name, args } => {
                 if name == "count" && args.is_empty() {
-                    if let Expr::Call { func, args: cargs } = recv.as_ref() {
+                    if let Expr::Call { func, args: cargs, .. } = recv.as_ref() {
                         if let Expr::Path(p) = func.as_ref() {
                             if p == "std::env::args" && cargs.is_empty() {
                                 self.uses_args = true;
@@ -1662,7 +2248,7 @@ impl Cx {
                     self.scan_expr(a);
                 }
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 if let Expr::Path(p) = func.as_ref() {
                     match p.as_str() {
                         "Some" | "None" => self.uses_option = true,
@@ -1968,7 +2554,7 @@ fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
 
 fn collect_locals_expr(e: &Expr, out: &mut HashSet<String>) {
     match e {
-        Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+        Expr::Call { func, args, .. } | Expr::MethodCall { recv: func, args, .. } => {
             collect_locals_expr(func, out);
             for a in args {
                 collect_locals_expr(a, out);
@@ -2293,7 +2879,7 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
-    if let Expr::Call { func, args } = e {
+    if let Expr::Call { func, args, .. } = e {
         if let Expr::Path(p) = func.as_ref() {
             if matches!(p.as_str(), "Some" | "Ok" | "Err")
                 && args.len() == 1
@@ -2357,7 +2943,7 @@ fn lower_expr_ret(
         Expr::StructLit { name, fields } => {
             lower_struct_lit(name, fields, StrSite::Copy, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
-        Expr::Call { func, args } => match func.as_ref() {
+        Expr::Call { func, args, .. } => match func.as_ref() {
             Expr::Path(p) if p == "Some" || p == "Ok" || p == "Err" => {
                 if args.len() == 1 && ctor_payload_is_str(p, expected_ty) {
                     lower_result_ctor(
@@ -2527,7 +3113,7 @@ fn collect_local_strs_expr(
     cx: &Cx,
 ) {
     match e {
-        Expr::Call { func, args } | Expr::MethodCall { recv: func, args, .. } => {
+        Expr::Call { func, args, .. } | Expr::MethodCall { recv: func, args, .. } => {
             collect_local_strs_expr(func, out, cur, cx);
             for a in args {
                 collect_local_strs_expr(a, out, cur, cx);
@@ -2791,7 +3377,7 @@ fn hoist_expr(
     next: &mut usize,
 ) {
     match e {
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             hoist_expr(func, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
             for a in args.iter_mut() {
                 hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
@@ -3223,7 +3809,7 @@ fn effective_place(e: &Expr, live: &HashMap<String, BorrowBind>) -> Option<Place
 pub(crate) fn expr_uses_name(e: &Expr, name: &str) -> bool {
     match e {
         Expr::Path(n) => n == name,
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             expr_uses_name(func, name) || args.iter().any(|a| expr_uses_name(a, name))
         }
         Expr::MethodCall { recv, args, .. } => {
@@ -3596,7 +4182,7 @@ impl<'a> BorrowPass<'a> {
                     out.push((place, m));
                 }
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 self.collect_temps_in_expr(func, live, out)?;
                 for a in args {
                     self.collect_temps_in_expr(a, live, out)?;
@@ -3669,7 +4255,7 @@ impl<'a> BorrowPass<'a> {
                 inner,
             } => matches!(inner.as_ref(), Expr::Field { .. }),
             Expr::Ref { inner, .. } => Self::expr_has_field_mut(inner),
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 Self::expr_has_field_mut(func)
                     || args.iter().any(Self::expr_has_field_mut)
             }
@@ -3784,7 +4370,7 @@ impl<'a> BorrowPass<'a> {
                 ((!mutable_only || *mutable) && matches!(inner.as_ref(), Expr::Index { .. }))
                     || Self::expr_has_index_borrow(inner, mutable_only)
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 Self::expr_has_index_borrow(func, mutable_only)
                     || args
                         .iter()
@@ -3895,7 +4481,7 @@ impl<'a> BorrowPass<'a> {
                     guards.push(guard);
                 }
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 self.rewrite_field_mut_cells_inner(func, live, cells, guards)?;
                 for a in args {
                     self.rewrite_field_mut_cells_inner(a, live, cells, guards)?;
@@ -4142,7 +4728,7 @@ impl<'a> BorrowPass<'a> {
                 }
                 self.expr_contains_escaping_borrow(inner, in_call_arg)
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 self.expr_contains_escaping_borrow(func, false)
                     || args
                         .iter()
@@ -4594,7 +5180,7 @@ impl<'a> BorrowPass<'a> {
                 self.collect_conflict_places_in_list(body, live, writes, borrows)?;
                 self.collect_nested_lists_places_in_expr(iter, live, writes, borrows)?;
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 self.collect_nested_lists_places_in_expr(func, live, writes, borrows)?;
                 for a in args {
                     self.collect_nested_lists_places_in_expr(a, live, writes, borrows)?;
@@ -5403,7 +5989,7 @@ impl<'a> BorrowPass<'a> {
         // value currently passes silently. Judge it here (see
         // `check_return_call`); anything else falls through to the
         // existing M4 checks below.
-        if let Expr::Call { func, args } = e {
+        if let Expr::Call { func, args, .. } = e {
             if let Expr::Path(name) = func.as_ref() {
                 if !name.contains("::") {
                     if let Some((mangled, info)) =
@@ -5503,7 +6089,7 @@ impl<'a> BorrowPass<'a> {
         let (func, args, j) = match stmts.get(b.created) {
             Some(Stmt::Let {
                 name: n,
-                init: Some(Expr::Call { func, args }),
+                init: Some(Expr::Call { func, args, .. }),
                 ..
             }) if n == name => match call_result_flip(func, args, self.cur, self.cx) {
                 Some((_, j, _)) => (func, args, j),
@@ -5698,7 +6284,7 @@ impl<'a> BorrowPass<'a> {
             } => Some(n),
             Stmt::Assign {
                 target: AssignTarget::Path(n),
-                value: Expr::Call { func, args },
+                value: Expr::Call { func, args, .. },
             } if call_result_flip(func, args, self.cur, self.cx).is_some() => Some(n),
             _ => None,
         };
@@ -5779,7 +6365,7 @@ impl<'a> BorrowPass<'a> {
                 self.loop_entry.pop();
                 r?;
             }
-            Expr::Call { func, args } => {
+            Expr::Call { func, args, .. } => {
                 self.process_expr(func, live, loop_depth)?;
                 for a in args {
                     self.process_expr(a, live, loop_depth)?;
@@ -5852,7 +6438,7 @@ impl<'a> BorrowPass<'a> {
         init: &Expr,
         live: &HashMap<String, BorrowBind>,
     ) -> RsaResult<Option<(Place, Option<String>, bool, usize)>> {
-        let Expr::Call { func, args } = init else {
+        let Expr::Call { func, args, .. } = init else {
             return Ok(None);
         };
         let Some((_, j, mutable)) = call_result_flip(func, args, self.cur, self.cx) else {
@@ -6423,7 +7009,7 @@ impl<'a> BorrowPass<'a> {
         let (func, args, j) = match lookup.get(b.created) {
             Some(Stmt::Let {
                 name: n,
-                init: Some(Expr::Call { func, args }),
+                init: Some(Expr::Call { func, args, .. }),
                 ..
             }) if n == name => match call_result_flip(func, args, self.cur, self.cx) {
                 Some((_, j, _)) => (func, args, j),
@@ -6444,7 +7030,7 @@ impl<'a> BorrowPass<'a> {
             .position(|s| matches!(s, Stmt::Let { name: n, .. } if n == name))?;
         let (func, args) = match &out[call_pos] {
             Stmt::Let {
-                init: Some(Expr::Call { func, args }),
+                init: Some(Expr::Call { func, args, .. }),
                 ..
             } => (func.clone(), args.clone()),
             _ => return None,
@@ -6492,6 +7078,7 @@ impl<'a> BorrowPass<'a> {
         }
         Some(Stmt::Return(Some(Expr::Call {
             func,
+            ty_args: Vec::new(),
             args: call_args,
         })))
     }
@@ -6637,7 +7224,7 @@ fn collect_muts_expr(e: &Expr, out: &mut HashMap<String, bool>) {
                 }
             }
         }
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             collect_muts_expr(func, out);
             for a in args {
                 collect_muts_expr(a, out);
@@ -6960,7 +7547,7 @@ fn alias_source(e: &Expr, s: &SummaryCx) -> AliasSrc {
         Expr::Path(n) => d8_resolve_name(n, s),
         Expr::Ref { inner, .. } | Expr::Deref(inner) => alias_source(inner, s),
         Expr::Field { recv, .. } | Expr::Index { recv, .. } => alias_source(recv, s),
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             let cal = match s.callee_summary(func) {
                 Some(c) => c,
                 None => return AliasSrc::None,
@@ -7149,7 +7736,7 @@ fn build_alias_table_expr(
                 }
             }
         }
-        Expr::Call { func: f, args } => {
+        Expr::Call { func: f, args, .. } => {
             build_alias_table_expr(f, module, func, summaries, cx, aliases);
             for a in args {
                 build_alias_table_expr(a, module, func, summaries, cx, aliases);
@@ -7263,7 +7850,7 @@ fn assign_target_may_write(target: &AssignTarget, idx: usize, s: &SummaryCx) -> 
 fn expr_may_write_through(e: &Expr, idx: usize, s: &SummaryCx) -> bool {
     match e {
         Expr::Path(_) | Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) => false,
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             let cal = s.callee_summary(func);
             for (j, arg) in args.iter().enumerate() {
                 let src = alias_source(arg, s);
@@ -7474,7 +8061,7 @@ fn return_origin_expr(
                 }
             }
         }
-        Expr::Call { func: f, args } => {
+        Expr::Call { func: f, args, .. } => {
             return_origin_expr(f, s, found, unknown);
             for a in args {
                 return_origin_expr(a, s, found, unknown);
@@ -7582,7 +8169,7 @@ fn scan_escapes_assign_target(
 
 fn scan_escapes_expr(e: &Expr, s: &SummaryCx, escapes: &mut [bool], no_spawn: &mut [bool]) {
     match e {
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             let cal = s.callee_summary(func);
             for (j, arg) in args.iter().enumerate() {
                 let src = alias_source(arg, s);
@@ -7726,13 +8313,13 @@ fn check_call_result_borrows_stmt(st: &Stmt, cur: &[String], cx: &Cx) -> RsaResu
             init: Some(init),
             ..
         } => {
-            if let Expr::Call { func, args } = init {
+            if let Expr::Call { func, args, .. } = init {
                 check_call_binding(&format!("let {name}"), func, args, cur, cx, true)?;
             }
             check_call_result_borrows_expr(init, cur, cx)?;
         }
         Stmt::Assign { target, value } => {
-            if let Expr::Call { func, args } = value {
+            if let Expr::Call { func, args, .. } = value {
                 // D10 Step 2 (2a): only a plain-path target is a
                 // trackable rebind; a borrow stored into a field /
                 // index / deref target keeps the D8 rejection.
@@ -7791,7 +8378,7 @@ fn check_call_result_borrows_expr(e: &Expr, cur: &[String], cx: &Cx) -> RsaResul
             }
             Ok(())
         }
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             check_call_result_borrows_expr(func, cur, cx)?;
             for a in args {
                 check_call_result_borrows_expr(a, cur, cx)?;
@@ -8156,7 +8743,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
         return Err(RsaError::lower(format!(
-            "in fn '{mangled}': generics land in M2 (frontend monomorphization)"
+            "in fn '{mangled}': generic fn without a turbofish instantiation is not in the D11 Step 3 subset (instantiate it with f::<T>(...) in the same module)"
         )));
     }
     // S05 fix (muse 34483): hoist `format!` results out of
@@ -8387,7 +8974,7 @@ fn lower_expr_stmt(
     match e {
         // `std::process::exit(code);` as a statement lowers to
         // `return code;` in main (the return value is the exit code).
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             if let Expr::Path(p) = func.as_ref() {
                 if p == "std::process::exit" {
                     if !in_main {
@@ -8630,7 +9217,7 @@ fn lower_expr(
                 ))),
             }
         }
-        Expr::Call { func, args } => match func.as_ref() {
+        Expr::Call { func, args, .. } => match func.as_ref() {
             Expr::Path(p) if p == "std::process::exit" => Err(RsaError::lower(format!(
                 "in fn '{fname}': use std::process::exit(...) as a statement in main"
             ))),
@@ -8807,7 +9394,7 @@ fn lower_expr(
         },
         Expr::MethodCall { recv, name, args } => {
             if name == "count" && args.is_empty() {
-                if let Expr::Call { func, args: cargs } = recv.as_ref() {
+                if let Expr::Call { func, args: cargs, .. } = recv.as_ref() {
                     if let Expr::Path(p) = func.as_ref() {
                         if p == "std::env::args" && cargs.is_empty() {
                             return Ok("rsa_args_count()".to_string());
@@ -10464,8 +11051,9 @@ mod tests {
 
     #[test]
     fn rejects_generic_type_alias() {
-        // D11 Step 2 (muse 41011/41012): generic aliases land with
-        // Step 3 (monomorphization) — parse-time loud reject.
+        // D11 Step 2 (muse 41011/41012): generic aliases are not
+        // in the D11 Step 3 subset (fn monomorphization only) —
+        // parse-time loud reject.
         let e = parse_source("type V<T> = Vec<T>; fn main() -> i32 { return 0; }")
             .unwrap_err();
         assert!(
@@ -10487,6 +11075,177 @@ mod tests {
             e.to_string().contains("shadows a built-in type name"),
             "{e}"
         );
+    }
+
+    // --- D11 Step 3: turbofish monomorphization (muse 41060) ---
+
+    #[test]
+    fn turbofish_id_i32_lowers() {
+        let sla = emit(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id::<i32>(&a); println!(\"r={}\", *r); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: &i32) -> &i32"), "{sla}");
+        assert!(sla.contains("let r = id__mono__i32(&a);"), "{sla}");
+        assert!(!sla.contains("fn id<"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_two_instances_lower() {
+        let sla = emit(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let b: i64 = 6; let ra = id::<i32>(&a); let rb = id::<i64>(&b); println!(\"a={} b={}\", *ra, *rb); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: &i32) -> &i32"), "{sla}");
+        assert!(sla.contains("fn id__mono__i64(x: &i64) -> &i64"), "{sla}");
+        assert!(sla.contains("id__mono__i32(&a)"), "{sla}");
+        assert!(sla.contains("id__mono__i64(&b)"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_value_generic_lowers() {
+        let sla = emit(
+            "fn id<T>(x: T) -> T { return x; }\nfn main() -> i32 { let a = id::<i32>(5); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: i32) -> i32"), "{sla}");
+        assert!(sla.contains("let a = id__mono__i32(5);"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_bound_fn_lowers() {
+        // Bounds are name-parsed only (unchanged); the instantiation
+        // itself is what matters here.
+        let sla = emit(
+            "fn id<T: Clone>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id::<i32>(&a); println!(\"r={}\", *r); return 0; }",
+        );
+        assert!(sla.contains("fn id__mono__i32(x: &i32) -> &i32"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_vec_param_lowers() {
+        let sla = emit(
+            "fn vlen<T>(v: &Vec<T>) -> i32 { return v.len() as i32; }\nfn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); v.push(20); println!(\"len={}\", vlen::<i32>(&v)); return 0; }",
+        );
+        assert!(sla.contains("fn vlen__mono__i32(v: &Vec<i32>) -> i32"), "{sla}");
+        assert!(sla.contains("vlen__mono__i32(&v)"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_nested_arg_lowers() {
+        // Nested generic arg exercises the `>>` split in parse_type.
+        let sla = emit(
+            "fn id<T>(x: T) -> T { return x; }\nfn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(7); let w = id::<Vec<i32>>(v); println!(\"n={}\", w.len() as i32); return 0; }",
+        );
+        assert!(
+            sla.contains("fn id__mono__Vec_i32_(x: Vec<i32>) -> Vec<i32>"),
+            "{sla}"
+        );
+        assert!(sla.contains("id__mono__Vec_i32_(v)"), "{sla}");
+    }
+
+    #[test]
+    fn turbofish_chained_instantiation_lowers() {
+        // g<U> instantiated from main calls f::<U> with its own
+        // parameter: substitution makes it f::<i32> before the
+        // instantiation walk. Value types: threading a borrow through
+        // two fns hits the pre-existing D8 precheck (bare-Path origin
+        // arg), hand-written code fails identically, so the chain is
+        // exercised on values here.
+        let sla = emit(
+            "fn f<T>(x: T) -> T { return x; }\nfn g<U>(x: U) -> U { let y = f::<U>(x); return y; }\nfn main() -> i32 { let a = g::<i32>(5); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("fn f__mono__i32(x: i32) -> i32"), "{sla}");
+        assert!(sla.contains("fn g__mono__i32(x: i32) -> i32"), "{sla}");
+        assert!(sla.contains("f__mono__i32(x)"), "{sla}");
+    }
+
+    #[test]
+    fn nested_generic_type_parses() {
+        // `>>` split in parse_type: Vec<Vec<i32>> parses and lowers.
+        let sla = emit(
+            "fn main() -> i32 { let v: Vec<Vec<i32>> = Vec::new(); return 0; }",
+        );
+        assert!(sla.contains("let v: Vec<Vec<i32>> = Vec::new();"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_turbofish_plain_call() {
+        let f = parse_source(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id(&a); println!(\"r={}\", *r); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("without a turbofish instantiation"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_turbofish_nongeneric() {
+        let f = parse_source(
+            "fn f(x: i32) -> i32 { return x; }\nfn main() -> i32 { let a = f::<i32>(5); println!(\"a={}\", a); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("non-generic fn"), "{e}");
+    }
+
+    #[test]
+    fn rejects_turbofish_arity() {
+        let f = parse_source(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id::<i32, i64>(&a); println!(\"r={}\", *r); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("arity mismatch"), "{e}");
+    }
+
+    #[test]
+    fn rejects_turbofish_recursive() {
+        let f = parse_source(
+            "fn f<T>(x: T) -> T { let y = f::<T>(x); return y; }\nfn main() -> i32 { let a = f::<i32>(5); println!(\"a={}\", a); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("recursive generic fn"), "{e}");
+    }
+
+    #[test]
+    fn rejects_turbofish_cross_module() {
+        let k = krate(&[
+            (
+                &[],
+                "mod helper;\nfn main() -> i32 { let a = 5; let r = helper::id::<i32>(&a); println!(\"r={}\", *r); return 0; }",
+            ),
+            (&["helper"], "pub fn id<T>(x: &T) -> &T { return x; }"),
+        ]);
+        let e = emit_sla_crate(&k).unwrap_err();
+        assert!(e.to_string().contains("cross-module"), "{e}");
+    }
+
+    #[test]
+    fn rejects_turbofish_self_param_arg() {
+        // `f::<T>` inside g<U>: T is the callee's own parameter, not
+        // a concrete type.
+        let f = parse_source(
+            "fn f<T>(x: &T) -> &T { return x; }\nfn g<U>(x: &U) -> &U { let r = f::<T>(x); return r; }\nfn main() -> i32 { let a = 5; let r = g::<i32>(&a); println!(\"r={}\", *r); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("type parameter of the callee"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_turbofish_nested_borrow() {
+        // `id::<&i32>` on `&T` substitutes to `&&i32`: nested borrow.
+        let f = parse_source(
+            "fn id<T>(x: &T) -> &T { return x; }\nfn main() -> i32 { let a = 5; let r = id::<&i32>(&a); println!(\"r={}\", *r); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("nested borrow"), "{e}");
     }
 
     #[test]

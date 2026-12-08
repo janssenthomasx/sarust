@@ -1,0 +1,11 @@
+// D11 Step 3 (muse 41060): turbofish instantiation of a borrow identity fn.
+fn id<T>(x: &T) -> &T {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = 5;
+    let r = id::<i32>(&a);
+    println!("r={}", *r);
+    return 0;
+}

@@ -232,6 +232,12 @@ pub enum Expr {
     Path(String),
     Call {
         func: Box<Expr>,
+        /// D11 Step 3 (muse 41060): turbofish type arguments
+        /// (`f::<T, ...>(...)`). Empty for a plain call. The
+        /// monomorphization pass rewrites every turbofish call to a
+        /// plain call of the monomorphized fn before lowering, so
+        /// lowering never sees a non-empty `ty_args`.
+        ty_args: Vec<String>,
         args: Vec<Expr>,
     },
     MethodCall {

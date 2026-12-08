@@ -1,0 +1,13 @@
+// D11 Step 3 (muse 41060): one generic fn, two turbofish instantiations.
+fn id<T>(x: &T) -> &T {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = 5;
+    let b: i64 = 6;
+    let ra = id::<i32>(&a);
+    let rb = id::<i64>(&b);
+    println!("a={} b={}", *ra, *rb);
+    return 0;
+}

@@ -1,0 +1,11 @@
+// expect: non-generic fn
+// D11 Step 3 (muse 41060): turbofish on a non-generic fn is loud.
+fn f(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    let a = f::<i32>(5);
+    println!("a={}", a);
+    return 0;
+}

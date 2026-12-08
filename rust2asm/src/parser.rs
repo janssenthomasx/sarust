@@ -599,7 +599,7 @@ impl Parser {
                     if self.at_punct("<") {
                         return Err(self.err(
                             &t,
-                            "generic type aliases land with D11 Step 3 (monomorphization)",
+                            "generic type aliases are not in the D11 Step 3 subset (fn monomorphization only)",
                         ));
                     }
                     self.expect_punct("=")?;
@@ -830,6 +830,24 @@ impl Parser {
                     depth += 1;
                     parts.push(p.clone());
                     self.next();
+                }
+                // D11 Step 3 (muse 41060): `>>` lexes as one token
+                // but closes two generic levels (`Vec<Vec<i32>>`,
+                // `f::<Vec<i32>>`). Take one closer here and leave a
+                // synthetic `>` for the next level, so nested generics
+                // parse. At depth 0 `>>` still ends the type (shift).
+                Tok::Punct(p) if p == ">>" && depth > 0 => {
+                    depth -= 1;
+                    parts.push(">".to_string());
+                    let gt = self.next();
+                    self.toks.insert(
+                        self.pos,
+                        Token {
+                            tok: Tok::Punct(">".to_string()),
+                            line: gt.line,
+                            col: gt.col,
+                        },
+                    );
                 }
                 Tok::Punct(p) if p == ">" || p == ")" || p == "]" => {
                     if depth == 0 {
@@ -1225,6 +1243,53 @@ impl Parser {
                 };
                 continue;
             }
+            // D11 Step 3 (muse 41060): turbofish call
+            // `f::<T, ...>(args)`. Only a bare path callee takes `::<>`
+            // here; anything else (method turbofish, `Vec::<T>::new`)
+            // falls through to the ordinary arms and fails loudly there.
+            // A trailing comma in the type list is accepted.
+            if let Expr::Path(_) = &e {
+                if self.at_punct("::")
+                    && matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token {
+                            tok: Tok::Punct(p),
+                            ..
+                        }) if p == "<"
+                    )
+                {
+                    self.next(); // `::`
+                    self.expect_punct("<")?;
+                    let mut ty_args = Vec::new();
+                    loop {
+                        ty_args.push(self.parse_type()?);
+                        if self.eat_punct(",") {
+                            if self.at_punct(">") {
+                                self.next();
+                                break;
+                            }
+                            continue;
+                        }
+                        self.expect_punct(">")?;
+                        break;
+                    }
+                    self.expect_punct("(")?;
+                    let mut args = Vec::new();
+                    while !self.at_punct(")") {
+                        args.push(self.parse_expr()?);
+                        if !self.eat_punct(",") {
+                            break;
+                        }
+                    }
+                    self.expect_punct(")")?;
+                    e = Expr::Call {
+                        func: Box::new(e),
+                        ty_args,
+                        args,
+                    };
+                    continue;
+                }
+            }
             if self.at_punct("(") {
                 self.next();
                 let mut args = Vec::new();
@@ -1237,6 +1302,7 @@ impl Parser {
                 self.expect_punct(")")?;
                 e = Expr::Call {
                     func: Box::new(e),
+                    ty_args: Vec::new(),
                     args,
                 };
                 continue;
@@ -1434,7 +1500,18 @@ impl Parser {
                     _ => {
                         self.next();
                         let mut path = name.clone();
-                        while self.at_punct("::") {
+                        // D11 Step 3 (muse 41060): stop the path before
+                        // `::<` so the turbofish arm in `parse_postfix`
+                        // sees it; `::` + `<` is never a path separator.
+                        while self.at_punct("::")
+                            && !matches!(
+                                self.toks.get(self.pos + 1),
+                                Some(Token {
+                                    tok: Tok::Punct(p),
+                                    ..
+                                }) if p == "<"
+                            )
+                        {
                             self.next();
                             let (seg, _, _) = self.expect_ident()?;
                             path.push_str("::");

@@ -1,0 +1,15 @@
+// D11 Step 3 (muse 41060): chained instantiation on value types (g<U> calls f::<U>).
+fn f<T>(x: T) -> T {
+    return x;
+}
+
+fn g<U>(x: U) -> U {
+    let y = f::<U>(x);
+    return y;
+}
+
+fn main() -> i32 {
+    let a = g::<i32>(5);
+    println!("a={}", a);
+    return 0;
+}

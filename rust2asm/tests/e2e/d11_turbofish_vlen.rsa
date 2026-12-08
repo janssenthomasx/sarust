@@ -1,0 +1,12 @@
+// D11 Step 3 (muse 41060): turbofish instantiation over a borrowed generic container.
+fn vlen<T>(v: &Vec<T>) -> i32 {
+    return v.len() as i32;
+}
+
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(10);
+    v.push(20);
+    println!("len={}", vlen::<i32>(&v));
+    return 0;
+}

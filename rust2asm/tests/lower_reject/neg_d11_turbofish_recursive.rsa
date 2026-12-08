@@ -1,0 +1,12 @@
+// expect: recursive generic fn
+// D11 Step 3 (muse 41060): a generic fn calling itself via turbofish is loud.
+fn f<T>(x: T) -> T {
+    let y = f::<T>(x);
+    return y;
+}
+
+fn main() -> i32 {
+    let a = f::<i32>(5);
+    println!("a={}", a);
+    return 0;
+}

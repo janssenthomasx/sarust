@@ -560,7 +560,7 @@ fn stmt_has_try(s: &Stmt) -> bool {
 fn expr_has_try(e: &Expr) -> bool {
     match e {
         Expr::Try(_) => true,
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             expr_has_try(func) || args.iter().any(expr_has_try)
         }
         Expr::MethodCall { recv, args, .. } => {
@@ -1436,7 +1436,7 @@ fn emit_call_arg_writes(
 /// inside an expression is split by D1).
 fn walk_expr_struct(e: &Expr, emit: &mut dyn FnMut(Effect, EffectLoc), loc: EffectLoc) {
     match e {
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             walk_expr_struct(func, emit, loc);
             for a in args {
                 walk_expr_struct(a, emit, loc);
@@ -2890,7 +2890,7 @@ fn collect_escaping_refs_expr(e: &Expr, escapes: bool, uk: &UseKill, out: &mut V
         }
         // The reference is consumed immediately by the deref.
         Expr::Deref(inner) => collect_escaping_refs_expr(inner, false, uk, out),
-        Expr::Call { func, args } => {
+        Expr::Call { func, args, .. } => {
             collect_escaping_refs_expr(func, false, uk, out);
             for a in args {
                 collect_escaping_refs_expr(a, escapes, uk, out);
