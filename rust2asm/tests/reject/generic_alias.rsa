@@ -1,0 +1,8 @@
+// expect: generic type aliases
+// D11 Step 2 (muse 41011/41012): generic aliases land with Step 3
+// (monomorphization) — parse-time loud reject.
+type V<T> = Vec<T>;
+
+fn main() -> i32 {
+    return 0;
+}

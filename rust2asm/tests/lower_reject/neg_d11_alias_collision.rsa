@@ -1,0 +1,12 @@
+// expect: conflicts with a type alias
+// D11 Step 2 (muse 41011/41012): an item declared after an alias of the
+// same name is loud.
+type Pair = i32;
+
+struct Pair {
+    a: i32,
+}
+
+fn main() -> i32 {
+    return 0;
+}

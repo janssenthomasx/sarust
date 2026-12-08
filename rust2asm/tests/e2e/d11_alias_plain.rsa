@@ -1,0 +1,8 @@
+// D11 Step 2 (muse 41011/41012): type alias to a plain type.
+type MyInt = i32;
+
+fn main() -> i32 {
+    let x: MyInt = 5;
+    println!("x={}", x);
+    return 0;
+}

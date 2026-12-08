@@ -1,0 +1,13 @@
+// D11 Step 2 (muse 41011/41012): type alias to a generic container, borrowed at use.
+type V = Vec<i32>;
+
+fn vlen(v: &V) -> i32 {
+    return v.len() as i32;
+}
+
+fn main() -> i32 {
+    let mut v: V = Vec::new();
+    v.push(10);
+    println!("len={}", vlen(&v));
+    return 0;
+}

@@ -593,6 +593,25 @@ impl Parser {
                     }
                     Ok(Some(Item::Impl { ty, vis, attrs }))
                 }
+                "type" => {
+                    self.next();
+                    let (name, _, _) = self.expect_ident()?;
+                    if self.at_punct("<") {
+                        return Err(self.err(
+                            &t,
+                            "generic type aliases land with D11 Step 3 (monomorphization)",
+                        ));
+                    }
+                    self.expect_punct("=")?;
+                    let target = self.parse_type()?;
+                    self.expect_punct(";")?;
+                    Ok(Some(Item::TypeAlias {
+                        name,
+                        target,
+                        vis,
+                        attrs,
+                    }))
+                }
                 "trait" => Err(self.err(
                     &t,
                     "trait definitions are rejected in rust2asm v1: only bounded-trait name parsing on fn generics is supported",

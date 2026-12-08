@@ -148,6 +148,9 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
                         "impl '{ty}' lowering lands in M2"
                     )));
                 }
+                Item::TypeAlias { .. } => {
+                    /* aliases emit nothing; map_ty expands them */
+                }
             }
         }
     }
@@ -327,6 +330,11 @@ struct Cx {
     mod_vis: HashMap<Vec<String>, Vis>,
     /// Module path -> alias -> target (built by fixpoint over uses).
     aliases: HashMap<Vec<String>, HashMap<String, AliasTarget>>,
+    /// D11 Step 2 (muse 41011/41012): (module path, alias name) ->
+    /// target type string for `type Name = Target;`. Same-module
+    /// aliases only in v1; `map_ty` expands them (depth-guarded)
+    /// before name resolution.
+    type_aliases: HashMap<(Vec<String>, String), String>,
     /// (module path, re-exported name) -> target. `pub use` in a
     /// module makes the alias visible as `module::name` elsewhere.
     reexports: HashMap<(Vec<String>, String), AliasTarget>,
@@ -374,6 +382,7 @@ impl Cx {
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
+            type_aliases: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
             packages: krate
@@ -480,6 +489,9 @@ impl Cx {
                                 .collect(),
                         )?;
                     }
+                    Item::TypeAlias { name, target, .. } => {
+                        cx.register_type_alias(&m.path, name, target)?;
+                    }
                     _ => {}
                 }
             }
@@ -559,6 +571,17 @@ impl Cx {
                 "name '{name}' is reserved in rust2asm v1 (Option/Result constructor)"
             )));
         }
+        // D11 Step 2: an item colliding with a type alias of the
+        // same name is loud (the alias may be declared before the item).
+        if self
+            .type_aliases
+            .contains_key(&(module.to_vec(), name.to_string()))
+        {
+            return Err(RsaError::lower(format!(
+                "item '{name}' in module '{}' conflicts with a type alias of the same name",
+                module.join("::")
+            )));
+        }
         let mangled = mangle(module, name);
         if self.items.values().any(|info| info.mangled == mangled) {
             return Err(RsaError::lower(format!(
@@ -581,6 +604,48 @@ impl Cx {
             },
         );
         Ok(())
+    }
+
+    /// D11 Step 2: register a `type Name = Target;` alias. Built-in
+    /// type names cannot be shadowed; collisions with items (either
+    /// order) and duplicate aliases are loud.
+    fn register_type_alias(
+        &mut self,
+        module: &[String],
+        name: &str,
+        target: &str,
+    ) -> RsaResult<()> {
+        if matches!(
+            name,
+            "i32" | "i64" | "u32" | "u64" | "bool" | "char" | "String" | "str" | "Vec" | "Option" | "Result"
+        ) {
+            return Err(RsaError::lower(format!(
+                "type alias '{name}' shadows a built-in type name in module '{}'",
+                module.join("::")
+            )));
+        }
+        if self.items.contains_key(&(module.to_vec(), name.to_string())) {
+            return Err(RsaError::lower(format!(
+                "type alias '{name}' in module '{}' conflicts with an item of the same name",
+                module.join("::")
+            )));
+        }
+        if self
+            .type_aliases
+            .insert((module.to_vec(), name.to_string()), target.to_string())
+            .is_some()
+        {
+            return Err(RsaError::lower(format!(
+                "duplicate type alias '{name}' in module '{}'",
+                module.join("::")
+            )));
+        }
+        Ok(())
+    }
+
+    /// D11 Step 2: target type string of a same-module type alias, if any.
+    fn type_alias(&self, module: &[String], name: &str) -> Option<&String> {
+        self.type_aliases.get(&(module.to_vec(), name.to_string()))
     }
 
     /// Register one resolved alias in its module. A `pub` / `pub(crate)`
@@ -614,6 +679,17 @@ impl Cx {
         if self.items.contains_key(&(module.to_vec(), alias_name.clone())) {
             return Err(RsaError::lower(format!(
                 "import '{alias_name}' in module '{}' conflicts with an item of the same name",
+                module.join("::")
+            )));
+        }
+        // D11 Step 2: an import colliding with a type alias of the
+        // same name is loud too.
+        if self
+            .type_aliases
+            .contains_key(&(module.to_vec(), alias_name.clone()))
+        {
+            return Err(RsaError::lower(format!(
+                "import '{alias_name}' in module '{}' conflicts with a type alias of the same name",
                 module.join("::")
             )));
         }
@@ -1718,6 +1794,18 @@ fn split_generic(norm: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
+    map_ty_d(ty, ctx, cur, cx, 0)
+}
+
+/// Depth-guarded worker for `map_ty`: `depth` counts type-nesting
+/// levels (borrow / generic / alias hops). A cycle can only pass
+/// through alias hops, so the cap also bounds alias expansion.
+fn map_ty_d(ty: &str, ctx: &str, cur: &[String], cx: &Cx, depth: usize) -> RsaResult<String> {
+    if depth > 32 {
+        return Err(RsaError::lower(format!(
+            "in {ctx}: type expansion is too deep (cyclic type alias?)"
+        )));
+    }
     let norm = norm_ty(ty);
     // Exact scalar / Str mappings first. `&str` / `&String` map to
     // `Str` here (PLAN.md §2; M4 s05f: a &String value is the Str view)
@@ -1760,7 +1848,7 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
                 "in {ctx}: `&mut {inner}` has no lowering in the M4 slice: a Str view cannot be written through (see s05-view-coercion/REPORT.md)"
             )));
         }
-        return Ok(format!("&{}", map_ty(inner, ctx, cur, cx)?));
+        return Ok(format!("&{}", map_ty_d(inner, ctx, cur, cx, depth + 1)?));
     }
     if let Some((base, args)) = split_generic(&norm) {
         return match base.as_str() {
@@ -1770,7 +1858,7 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
                         "in {ctx}: type '{ty}' is not a valid Option<T>"
                     )));
                 }
-                Ok(format!("Option<{}>", map_ty(&args[0], ctx, cur, cx)?))
+                Ok(format!("Option<{}>", map_ty_d(&args[0], ctx, cur, cx, depth + 1)?))
             }
             "Result" => {
                 if args.len() != 2 {
@@ -1780,8 +1868,8 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
                 }
                 Ok(format!(
                     "Result<{}, {}>",
-                    map_ty(&args[0], ctx, cur, cx)?,
-                    map_ty(&args[1], ctx, cur, cx)?
+                    map_ty_d(&args[0], ctx, cur, cx, depth + 1)?,
+                    map_ty_d(&args[1], ctx, cur, cx, depth + 1)?
                 ))
             }
             "Vec" => {
@@ -1790,12 +1878,20 @@ fn map_ty(ty: &str, ctx: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
                         "in {ctx}: type '{ty}' is not a valid Vec<T>"
                     )));
                 }
-                Ok(format!("Vec<{}>", map_ty(&args[0], ctx, cur, cx)?))
+                Ok(format!("Vec<{}>", map_ty_d(&args[0], ctx, cur, cx, depth + 1)?))
             }
             other => Err(RsaError::lower(format!(
                 "in {ctx}: generic type '{other}<...>' has no SLA mapping in the M2 first slice"
             ))),
         };
+    }
+    // D11 Step 2 (muse 41011/41012): same-module type alias — expand
+    // (depth-guarded) before name resolution. `::` paths are not
+    // aliases in v1 (cross-module alias paths land later).
+    if !norm.contains("::") {
+        if let Some(target) = cx.type_alias(cur, &norm).map(|s| s.to_string()) {
+            return map_ty_d(&target, ctx, cur, cx, depth + 1);
+        }
     }
     match cx.resolve_name(cur, &norm) {
         Ok(Resolved::Local(mangled)) => {
@@ -10258,6 +10354,137 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains("`&mut String` has no lowering in the M4 slice"),
+            "{e}"
+        );
+    }
+    #[test]
+    fn type_alias_plain_maps() {
+        // D11 Step 2 (muse 41011/41012): `type MyInt = i32;` expands
+        // in a let annotation.
+        let f = parse_source(
+            "type MyInt = i32; fn main() -> i32 { let x: MyInt = 5; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("let x: i32 = 5;"), "{sla}");
+    }
+
+    #[test]
+    fn type_alias_borrow_param_maps() {
+        // D11 Step 2 (muse 41011/41012): `type R = &i32;` expands in
+        // a parameter type.
+        let f = parse_source(
+            "type R = &i32; fn get(r: R) -> i32 { return *r; } fn main() -> i32 { let a = 5; println!(\"{}\", get(&a)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn get(r: &i32) -> i32 {"), "{sla}");
+    }
+
+    #[test]
+    fn type_alias_generic_borrowed_maps() {
+        // D11 Step 2 (muse 41011/41012): `type V = Vec<i32>;` expands
+        // under a borrow (`&V` -> `&Vec<i32>`, Step 1 + Step 2).
+        let f = parse_source(
+            "type V = Vec<i32>; fn vlen(v: &V) -> i32 { return v.len() as i32; } fn main() -> i32 { let mut v: V = Vec::new(); v.push(10); println!(\"{}\", vlen(&v)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("fn vlen(v: &Vec<i32>) -> i32 {"), "{sla}");
+        assert!(sla.contains("let v: Vec<i32> = Vec::new();"), "{sla}");
+    }
+
+    #[test]
+    fn type_alias_chain_maps() {
+        // D11 Step 2 (muse 41011/41012): alias-to-alias chains expand.
+        let f = parse_source(
+            "type A = i32; type B = A; fn main() -> i32 { let x: B = 5; println!(\"{}\", x); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("let x: i32 = 5;"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_type_alias_cycle() {
+        // D11 Step 2 (muse 41011/41012): a cyclic alias pair is a
+        // loud depth error at first use, not an infinite loop.
+        let f = parse_source(
+            "type A = B; type B = A; fn main() -> i32 { let x: A = 5; return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("type expansion is too deep"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_type_alias() {
+        // D11 Step 2 (muse 41011/41012): two aliases with the same
+        // name in one module are loud.
+        let f = parse_source(
+            "type A = i32; type A = i64; fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("duplicate type alias"), "{e}");
+    }
+
+    #[test]
+    fn rejects_type_alias_item_collision_alias_first() {
+        // D11 Step 2 (muse 41011/41012): an item declared after an
+        // alias of the same name is loud.
+        let f = parse_source(
+            "type Pair = i32; struct Pair { a: i32 } fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("conflicts with a type alias"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_type_alias_item_collision_item_first() {
+        // D11 Step 2 (muse 41011/41012): an alias declared after an
+        // item of the same name is loud.
+        let f = parse_source(
+            "struct Pair { a: i32 } type Pair = i32; fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("conflicts with an item"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_generic_type_alias() {
+        // D11 Step 2 (muse 41011/41012): generic aliases land with
+        // Step 3 (monomorphization) — parse-time loud reject.
+        let e = parse_source("type V<T> = Vec<T>; fn main() -> i32 { return 0; }")
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("generic type aliases"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_alias_builtin_name() {
+        // D11 Step 2 (muse 41011/41012): an alias cannot shadow a
+        // built-in type name.
+        let f = parse_source(
+            "type i32 = bool; fn main() -> i32 { return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("shadows a built-in type name"),
             "{e}"
         );
     }

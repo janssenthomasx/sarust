@@ -1,0 +1,8 @@
+// expect: duplicate type alias
+// D11 Step 2 (muse 41011/41012): two aliases with the same name are loud.
+type A = i32;
+type A = i64;
+
+fn main() -> i32 {
+    return 0;
+}

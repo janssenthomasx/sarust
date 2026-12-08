@@ -1,0 +1,9 @@
+// expect: type expansion is too deep
+// D11 Step 2 (muse 41011/41012): a cyclic alias pair is loud at first use.
+type A = B;
+type B = A;
+
+fn main() -> i32 {
+    let x: A = 5;
+    return 0;
+}

@@ -85,6 +85,17 @@ pub enum Item {
         /// Collected `#[...]` attributes (muse 35453); erased before lowering.
         attrs: Vec<Attr>,
     },
+    /// D11 Step 2 (muse 41011/41012): `type Name = Target;` — a
+    /// same-module type alias, expanded by `map_ty`. Generic aliases
+    /// (`type V<T> = ...`) are rejected by the parser (Step 3).
+    TypeAlias {
+        name: String,
+        /// Target type string, as parsed (whitespace-normalized by `map_ty`).
+        target: String,
+        vis: Vis,
+        /// Collected `#[...]` attributes (muse 35453); erased before lowering.
+        attrs: Vec<Attr>,
+    },
     Static {
         name: String,
         mutable: bool,
