@@ -1,0 +1,20 @@
+// D-IMPL (P1, muse 41201): D0 B-a flipped to accept — write in one arm
+// while the borrow is used in the other arm, no use after the join.
+// NLL: the write cannot reach the use (mutually exclusive arms).
+// Was tests/lower_reject/neg_d0_b_a_write_one_arm.rsa (D0 AFTER-D reject,
+// conservative marking overturned per STEP-D-PROBES.md finding 1:
+// the segment follows original Rust, not the D0 conservative marking).
+// Expect: lowers, builds, runs rc=0.
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        x = 1;
+    } else {
+        println!("{}", *r);
+    }
+    return 0;
+}
+fn main() -> i32 {
+    return f(true);
+}

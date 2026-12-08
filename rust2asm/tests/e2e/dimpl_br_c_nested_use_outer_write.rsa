@@ -1,0 +1,23 @@
+// D-IMPL (P1, muse 41201): D probes br_c — use nested in the inner
+// then-arm, write in the outer else-arm, no use after the join.
+// NLL: accept; the write cannot reach the use.
+// Expect: lowers, builds, runs rc=0, out=[a=0|b=0|c=1|].
+fn f(c: bool, d: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        if d {
+            println!("{}", *r);
+        }
+    } else {
+        x = 1;
+    }
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("a={}", f(true, true));
+    println!("b={}", f(true, false));
+    println!("c={}", f(false, true));
+    return 0;
+}

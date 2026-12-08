@@ -5838,6 +5838,40 @@ impl<'a> BorrowPass<'a> {
         }
     }
 
+    /// D-IMPL (P4, muse 41201): the reborrow chain from `from` down
+    /// to `to` (inclusive), if `to` is on `from`'s `reborrow_of`
+    /// chain. Used to attribute a write-through conflict to the
+    /// reborrow the write goes through, not just to the source
+    /// borrow used after (rb_b: the write goes through `t`, whose
+    /// source `s` is used after — the conflict sits on the chain
+    /// `t -> s`, not on `s` alone).
+    fn reborrow_chain(
+        &self,
+        live: &HashMap<String, BorrowBind>,
+        from: &str,
+        to: &str,
+    ) -> Option<Vec<String>> {
+        if from == to {
+            return Some(vec![from.to_string()]);
+        }
+        let mut chain: Vec<String> = vec![from.to_string()];
+        let mut cur = from.to_string();
+        for _ in 0..live.len().max(1) {
+            let w = live.get(&cur)?;
+            match &w.reborrow_of {
+                Some(src) => {
+                    chain.push(src.clone());
+                    if src == to {
+                        return Some(chain);
+                    }
+                    cur = src.clone();
+                }
+                None => return None,
+            }
+        }
+        None
+    }
+
     /// P07 / P08 / overlap checks for one assignment statement.
     fn check_assign(
         &self,
@@ -5951,12 +5985,26 @@ impl<'a> BorrowPass<'a> {
                 }
                 match self.last_use_of(stmts, b) {
                     Some(j) if j > i => {
+                        // D-IMPL (P4): when the write goes through a
+                        // reborrow `w` and the conflicting borrow is
+                        // on `w`'s chain, name the chain — the write
+                        // goes through the reborrow, and the source
+                        // is the borrow used after.
+                        let chain_note = written_through.as_ref().and_then(|w| {
+                            self.reborrow_chain(live, w, &b.name).map(|c| {
+                                format!(
+                                    "; the write goes through reborrow chain `{}`",
+                                    c.join(" -> ")
+                                )
+                            })
+                        });
                         return Err(self.lower_err(format!(
-                            "in fn '{}': cannot assign to `{}` while borrow `{}` is still live (M4: `{}` is used after this statement; move the assign after its last use)",
+                            "in fn '{}': cannot assign to `{}` while borrow `{}` is still live (M4: `{}` is used after this statement{}; move the assign after its last use)",
                             self.fname,
                             tp.display(),
                             b.name,
-                            b.name
+                            b.name,
+                            chain_note.as_deref().unwrap_or("")
                         )));
                     }
                     // Same-statement use + write (q47: `x = *r + 1;`).
@@ -6291,6 +6339,44 @@ impl<'a> BorrowPass<'a> {
         out
     }
 
+    /// D-IMPL (P1): does branch statement `stmt` have a path that
+    /// bypasses every arm — an `if` / `else if` chain without a
+    /// final `else` (or with a non-block `else` value, which is a
+    /// path with no statement list and hence no arm release)? Such
+    /// a path never releases an entry borrow inside an arm, so a
+    /// conflicting write after the branch cannot be covered by arm
+    /// releases on that path. `match` arms and blocks cover all
+    /// paths (as D5 assumes).
+    fn branch_has_fallthrough(stmt: &Stmt) -> bool {
+        fn if_chain_covered(e: &Expr) -> bool {
+            match e {
+                Expr::If { els, .. } => match els.as_ref() {
+                    None => false,
+                    Some(els) => match els.as_ref() {
+                        Expr::Block(_) => true,
+                        Expr::If { .. } => if_chain_covered(els),
+                        // Non-block `else` value: a path with no
+                        // arm (no release).
+                        _ => false,
+                    },
+                },
+                _ => true,
+            }
+        }
+        let e = match stmt {
+            Stmt::Let { init: Some(init), .. } => Some(init),
+            Stmt::Assign { value, .. } => Some(value),
+            Stmt::Expr(e) => Some(e),
+            Stmt::Return(Some(e)) => Some(e),
+            _ => None,
+        };
+        match e {
+            Some(e @ Expr::If { .. }) => !if_chain_covered(e),
+            Some(Expr::Match { .. }) | Some(Expr::Block(_)) => false,
+            _ => false,
+        }
+    }
+
     /// D5: can the nested conflict of borrow `b` inside statement
     /// `S` (index `i`) be relaxed — i.e. is an in-arm release of `b`
     /// sound, so the inner per-statement checks may decide each
@@ -6429,6 +6515,219 @@ impl<'a> BorrowPass<'a> {
         true
     }
 
+    /// D-IMPL (P1, muse 41201): branch-merge liveness relaxation for
+    /// `check_nested`. A write / borrow inside an arm of branch
+    /// statement `S` (index `i`) conflicts with borrow `b` only when
+    /// a use of `b` is REACHABLE from it: a use in the same arm at or
+    /// after the write's statement, or a use after `S` in this list
+    /// (the post-join use). A use confined to a mutually exclusive
+    /// arm — or in the branch condition, which runs before the arms
+    /// — is not reachable and does not conflict (NLL last-use; D
+    /// probes br_a / br_c accept, br_b rejects via the post-join
+    /// use). A conflicting write / borrow after `S` is covered only
+    /// when every path through `S` releases `b` (no fall-through,
+    /// every arm holds a use or a conflicting write — D5 R2). On
+    /// success, records `(arm, b)` approvals for every arm of `S`
+    /// (as D5 does), so the emitter can release `b` inside the arms;
+    /// returns false (reject as before) when any conflicting write /
+    /// borrow has a reachable use, when a place sits outside every
+    /// arm (condition / head / loop body / value tail), or when the
+    /// arm lists are unmapped (the emitter needs the table to place
+    /// the arm releases).
+    fn try_relax_branch_dead(
+        &mut self,
+        stmt: &Stmt,
+        i: usize,
+        stmts: &[Stmt],
+        live: &HashMap<String, BorrowBind>,
+        b: &BorrowBind,
+        flat_writes: &[Place],
+        flat_borrows: &[(Place, bool)],
+    ) -> bool {
+        let Some(dseg) = self.dseg.as_ref() else {
+            return false;
+        };
+        // A call-result borrow has no generation in the table (D10
+        // Step 2 (2c)) — the per-arm use query cannot see its uses,
+        // so the relaxation cannot judge it.
+        if dseg.uk.gens_of(&b.name).is_empty() {
+            return false;
+        }
+        let arms = Self::branch_arms(stmt);
+        if arms.is_empty() {
+            return false;
+        }
+        // Flat conflicting count (the caller's collection).
+        let mut flat_conflict = 0usize;
+        for w in flat_writes {
+            if b.target.overlaps(w) {
+                flat_conflict += 1;
+            }
+        }
+        for (p, _) in flat_borrows {
+            if b.target.overlaps(p) {
+                flat_conflict += 1;
+            }
+        }
+        if flat_conflict == 0 {
+            return false;
+        }
+        // Per-arm, per-statement positions of the conflicting places.
+        // The per-statement contribution is the suffix a prefix walk
+        // adds (`collect_conflict_places_in_list` appends in statement
+        // order with the scope threaded identically, so the prefix
+        // result is a prefix of the longer walk's result).
+        let mut arm_conflict = 0usize;
+        let mut tail_conflict = 0usize;
+        let mut groups: Vec<(crate::dseg::ListId, &[Stmt], usize)> = Vec::new();
+        let mut arm_ids: Vec<crate::dseg::ListId> = Vec::new();
+        for (arm_stmts, tail) in &arms {
+            let Some(arm_id) = dseg.list_id_of(arm_stmts.as_ptr()) else {
+                // Empty arms hold no statements (and no writes); a
+                // non-empty unmapped arm cannot be reasoned about.
+                if arm_stmts.is_empty() {
+                    continue;
+                }
+                return false;
+            };
+            arm_ids.push(arm_id);
+            let mut prev_w: Vec<Place> = Vec::new();
+            let mut prev_b: Vec<(Place, bool)> = Vec::new();
+            for j in 0..arm_stmts.len() {
+                let mut w: Vec<Place> = Vec::new();
+                let mut bb: Vec<(Place, bool)> = Vec::new();
+                if self
+                    .collect_conflict_places_in_list(&arm_stmts[..=j], live, &mut w, &mut bb)
+                    .is_err()
+                {
+                    return false;
+                }
+                let mut this_stmt = 0usize;
+                for p in &w[prev_w.len()..] {
+                    if b.target.overlaps(p) {
+                        this_stmt += 1;
+                    }
+                }
+                for (p, _) in &bb[prev_b.len()..] {
+                    if b.target.overlaps(p) {
+                        this_stmt += 1;
+                    }
+                }
+                if this_stmt > 0 {
+                    groups.push((arm_id, arm_stmts, j));
+                    arm_conflict += this_stmt;
+                }
+                prev_w = w;
+                prev_b = bb;
+            }
+            // A use of `b` in the arm's tail runs after every
+            // statement of the arm on the same path, so it is
+            // reachable from any write in the arm; a conflicting
+            // place in the tail itself sits in no statement list.
+            // Either way the relaxation does not apply.
+            if let Some(t) = tail {
+                if expr_uses_name(t, &b.name) {
+                    return false;
+                }
+                let mut tw: Vec<Place> = Vec::new();
+                let mut tb: Vec<(Place, bool)> = Vec::new();
+                if self
+                    .collect_conflict_places_in_expr(t, live, &mut tw, &mut tb)
+                    .is_err()
+                {
+                    return false;
+                }
+                for p in &tw {
+                    if b.target.overlaps(p) {
+                        tail_conflict += 1;
+                    }
+                }
+                for (p, _) in &tb {
+                    if b.target.overlaps(p) {
+                        tail_conflict += 1;
+                    }
+                }
+            }
+        }
+        if tail_conflict > 0 || arm_conflict != flat_conflict {
+            return false;
+        }
+        // A use after the branch in this list is reachable from a
+        // write in any arm (br_b): it conflicts regardless of arm.
+        if matches!(self.last_use_of(stmts, b), Some(u) if u > i) {
+            return false;
+        }
+        // Bypass path (D5 R2): a conflicting write / borrow after
+        // the branch executes on paths that skip the arms — including
+        // the fall-through of an `if` without `else` — where no arm
+        // release runs. It is covered only when every path through
+        // the branch releases `b`: no fall-through, and every arm
+        // holds a use of `b` (released after it) or a conflicting
+        // write (released at entry). Otherwise the post-join write
+        // would meet a live borrow on the unreleased path.
+        {
+            let mut bw: Vec<Place> = Vec::new();
+            let mut bb: Vec<(Place, bool)> = Vec::new();
+            if self
+                .collect_conflict_places_in_list(&stmts[i + 1..], live, &mut bw, &mut bb)
+                .is_err()
+            {
+                return false;
+            }
+            let param_root = |p: &Place| self.param_borrows.contains_key(&p.root);
+            let has_bypass = bw.iter().any(|w| b.target.overlaps(w) || param_root(w))
+                || bb
+                    .iter()
+                    .any(|(p, _)| b.target.overlaps(p) || param_root(p));
+            if has_bypass {
+                if Self::branch_has_fallthrough(stmt) {
+                    return false;
+                }
+                for (arm_stmts, _) in &arms {
+                    let Some(arm_id) = dseg.list_id_of(arm_stmts.as_ptr()) else {
+                        // An empty arm releases nothing; a post-join
+                        // write would meet a live borrow on its path.
+                        return false;
+                    };
+                    let to_a = rebind_indices(arm_stmts, &b.name)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(arm_stmts.len());
+                    let has_use = dseg
+                        .last_use_in_list(arm_id, &b.name, 0, to_a)
+                        .is_some();
+                    let has_write = groups.iter().any(|(id, _, _)| *id == arm_id);
+                    if !has_use && !has_write {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Per write: a use in the same arm at or after the write's
+        // statement conflicts (same-statement use + write stays
+        // loud, as in `check_assign`); anything earlier in the arm
+        // is already dead at the write.
+        for (arm_id, arm_stmts, j) in &groups {
+            let to_a = rebind_indices(arm_stmts, &b.name)
+                .into_iter()
+                .next()
+                .unwrap_or(arm_stmts.len());
+            let use_after = dseg
+                .last_use_in_list(*arm_id, &b.name, *j, to_a)
+                .is_some();
+            if use_after {
+                return false;
+            }
+        }
+        for arm_id in arm_ids {
+            self.arm_approval
+                .entry(arm_id)
+                .or_default()
+                .insert(b.name.clone());
+        }
+        true
+    }
+
     fn check_nested(
         &mut self,
         stmt: &Stmt,
@@ -6491,6 +6790,14 @@ impl<'a> BorrowPass<'a> {
             // inner per-statement checks validate the ordering
             // inside each arm. Otherwise reject exactly as before.
             if self.try_relax_nested(stmt, i, stmts, live, b, &writes, &borrows) {
+                continue;
+            }
+            // D-IMPL (P1, muse 41201): branch-merge liveness — a
+            // write / borrow inside an arm conflicts only when a use
+            // of `b` is reachable from it (a use later in the same
+            // arm, or a use after this statement). A use confined to
+            // a mutually exclusive arm does not make the write live.
+            if self.try_relax_branch_dead(stmt, i, stmts, live, b, &writes, &borrows) {
                 continue;
             }
             if has_write {
@@ -7432,7 +7739,10 @@ impl<'a> BorrowPass<'a> {
     /// statement `i` (or that was never used and was created by
     /// statement `i`). No release is emitted after the last
     /// statement of the list or after a `return`: the borrow dies
-    /// there anyway.
+    /// there anyway — except for an entry borrow approved for
+    /// release in this list (D-IMPL P1, see below): it continues
+    /// past the list end, so its release point may be the last
+    /// statement.
     /// D5: emit `!r;` (and `&mut`-cell copy-backs) after statement
     /// `i` for borrows whose release point is here. The DECISION is
     /// dseg-driven when the table is present (see
@@ -7450,7 +7760,19 @@ impl<'a> BorrowPass<'a> {
         live: &mut HashMap<String, BorrowBind>,
         out: &mut Vec<Stmt>,
     ) -> RsaResult<()> {
-        if i + 1 >= stmts.len() {
+        // D-IMPL (P1): after the last statement only an entry
+        // borrow approved for release in this list may release (its
+        // release point is here and it continues past the list end);
+        // created-here borrows die with the list and keep the old
+        // rule (no release after the last statement).
+        let at_last = i + 1 >= stmts.len();
+        if at_last
+            && !live.values().any(|b| {
+                !b.created_here
+                    && self.in_cur_approval(&b.name)
+                    && self.is_release_point_for(stmts, b, i)
+            })
+        {
             return Ok(());
         }
         if matches!(stmts[i], Stmt::Return(_)) {
@@ -7463,6 +7785,11 @@ impl<'a> BorrowPass<'a> {
                     return false;
                 }
                 if self.in_loop_entry(&b.name) {
+                    return false;
+                }
+                // D-IMPL (P1): after the last statement only entry
+                // borrows release (see above).
+                if at_last && b.created_here {
                     return false;
                 }
                 if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
@@ -7520,7 +7847,7 @@ impl<'a> BorrowPass<'a> {
             // here -- it consumes the binding and the rebind becomes
             // a UseAfterMove. A pending cell copy-back still runs
             // before the rebind so the field is updated first.
-            if stmt_rebinds_name(&stmts[i + 1], &b.name) {
+            if i + 1 < stmts.len() && stmt_rebinds_name(&stmts[i + 1], &b.name) {
                 if let Some(cell) = &b.cell {
                     out.push(Self::cell_copyback_stmt(cell));
                 }
@@ -7725,6 +8052,49 @@ impl<'a> BorrowPass<'a> {
         // created inside this list must not leak past it.
         let seen_mark = self.seen_shared.len();
         let seen_mut_mark = self.seen_mut.len();
+        // D-IMPL (P1): arm-entry releases. An entry borrow approved
+        // for this list, with no use anywhere in it and dead at
+        // entry, is released before the first statement when the
+        // list holds a conflicting write / borrow for it: the P1
+        // branch-dead relaxation proved the borrow dead on every
+        // path through this arm, so a write inside the arm needs it
+        // released here (the join release is then suppressed via
+        // `released_below`, as for `emit_releases`). Only nested
+        // lists (`cur_approval` is `Some`); the top list has no
+        // approval set. Loop-entry names never release here.
+        if let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) {
+            if self.cur_approval.is_some() && !lookup.is_empty() {
+                let mut hw: Vec<Place> = Vec::new();
+                let mut hb: Vec<(Place, bool)> = Vec::new();
+                self.collect_conflict_places_in_list(&lookup, &live_here, &mut hw, &mut hb)?;
+                let mut head: Vec<BorrowBind> = live_here
+                    .values()
+                    .filter(|b| {
+                        !b.created_here
+                            && self.in_cur_approval(&b.name)
+                            && !self.in_loop_entry(&b.name)
+                            && !stmt_rebinds_name(&lookup[0], &b.name)
+                            && (hw.iter().any(|w| b.target.overlaps(w))
+                                || hb.iter().any(|(p, _)| b.target.overlaps(p)))
+                            && {
+                                let (from, to) = Self::release_window(&lookup, b);
+                                dseg.last_use_in_list(list, &b.name, from, to).is_none()
+                            }
+                            && !dseg.is_live_at_point(list, 0, &b.name)
+                    })
+                    .cloned()
+                    .collect();
+                head.sort_by(|a, b| a.created.cmp(&b.created).then(a.name.cmp(&b.name)));
+                for b in head {
+                    if let Some(cell) = &b.cell {
+                        out.push(Self::cell_copyback_stmt(cell));
+                    }
+                    out.push(Stmt::Release(b.name.clone()));
+                    live_here.remove(&b.name);
+                    self.released_below.insert(b.name.clone());
+                }
+            }
+        }
         for (i, mut stmt) in orig.into_iter().enumerate() {
             self.check_stmt(&stmt, i, &lookup, &live_here, loop_depth)?;
             // D5: releases inside this statement's subtree are
@@ -10760,6 +11130,104 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("borrow `r` is still live"), "{e}");
+    }
+
+    #[test]
+    fn branch_write_in_other_arm_lowers() {
+        // D-IMPL (P1 / D probes br_a): the only use of `r` is in
+        // the then-arm, the write is in the else-arm, nothing uses
+        // `r` after the join — the write cannot reach a use. The
+        // .sla releases `r` in both arms (after the use in then,
+        // before the write in else) and not after the join.
+        let f = parse_source(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { println!(\"{}\", *r); } else { x = 1; } println!(\"x={}\", x); return 0; } fn main() -> i32 { println!(\"t={}\", f(true)); println!(\"f={}\", f(false)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert_eq!(sla.matches("!r;").count(), 2, "{sla}");
+        let use_r = sla.find("*r").expect("use of r");
+        let rel_then = sla.find("!r;").expect("then-arm release");
+        let write_x = sla.find("x = 1;").expect("else-arm write");
+        let rel_else = sla.rfind("!r;").expect("else-arm release");
+        assert!(use_r < rel_then && rel_then < write_x, "{sla}");
+        assert!(rel_else < write_x, "{sla}");
+    }
+
+    #[test]
+    fn rejects_branch_write_with_post_join_use() {
+        // D-IMPL (P1 / D probes br_b): the write is in the then-arm
+        // and `r` is used after the join — the write can reach that
+        // use, so it still rejects.
+        let f = parse_source(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { x = 1; } else { println!(\"x={}\", x); } println!(\"{}\", *r); return 0; } fn main() -> i32 { println!(\"t={}\", f(true)); println!(\"f={}\", f(false)); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("live across it"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn nested_branch_write_in_outer_else_lowers() {
+        // D-IMPL (P1 / D probes br_c): the use is nested in the
+        // inner then-arm, the write is in the outer else-arm, no use
+        // after the join — the write cannot reach the use.
+        let f = parse_source(
+            "fn f(c: bool, d: bool) -> i32 { let mut x = 0; let r = &x; if c { if d { println!(\"{}\", *r); } } else { x = 1; } println!(\"x={}\", x); return 0; } fn main() -> i32 { println!(\"a={}\", f(true, true)); println!(\"b={}\", f(true, false)); println!(\"c={}\", f(false, true)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert_eq!(sla.matches("!r;").count(), 2, "{sla}");
+    }
+
+    #[test]
+    fn rejects_one_armed_branch_write_with_post_join_write() {
+        // D-IMPL (P1, R2/bypass): one-armed `if` (no `else`) — the
+        // fall-through path never releases `r`, so a conflicting
+        // write after the join cannot be covered by arm releases
+        // and still rejects (conservative; NLL would accept). The
+        // in-arm write itself is fine (use before it in the arm).
+        let f = parse_source(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if c { println!(\"{}\", *r); x = 1; } x = 2; println!(\"x={}\", x); return 0; } fn main() -> i32 { println!(\"t={}\", f(true)); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("live across it"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn branch_cond_use_then_arm_write_lowers() {
+        // D-IMPL (P1): the only use of `r` is in the branch
+        // condition, which runs before the arms — the write in the
+        // arm cannot reach it.
+        let f = parse_source(
+            "fn f(c: bool) -> i32 { let mut x = 0; let r = &x; if *r == 0 { x = 1; } println!(\"x={}\", x); return 0; } fn main() -> i32 { println!(\"t={}\", f(true)); return 0; }",
+        )
+        .unwrap();
+        let sla = emit_sla(&f).unwrap();
+        assert!(sla.contains("!r;"), "{sla}");
+    }
+
+    #[test]
+    fn reborrow_write_names_chain_in_diagnostic() {
+        // D-IMPL (P4 / D probes rb_b): the write goes through
+        // reborrow `t` while its source `s` is used after — the
+        // diagnostic names the reborrow chain `t -> s`; the verdict
+        // stays a rejection.
+        let f = parse_source(
+            "fn main() -> i32 { let mut x = 5; let r = &mut x; let s = &mut *r; let t = &mut *s; *t = 9; *s = 8; println!(\"x={}\", x); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("reborrow chain `t -> s`"),
+            "{e}"
+        );
     }
 
     #[test]
