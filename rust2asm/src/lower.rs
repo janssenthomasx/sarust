@@ -2912,6 +2912,10 @@ impl Cx {
                         "Some" | "None" => self.uses_option = true,
                         "Ok" | "Err" => self.uses_result = true,
                         "Vec::new" => self.uses_vec = true,
+                        "String::new" => {
+                            self.uses_format = true;
+                            self.uses_str = true;
+                        }
                         _ => {}
                     }
                 }
@@ -3381,8 +3385,14 @@ fn expr_str_kind(
         Expr::Str(_) => Some(StrKind::Raw),
         Expr::BuiltinPrint { name, .. } if name == "format" => Some(StrKind::Raw),
         Expr::Path(p) if !p.contains("::") => local_strs.get(p).copied(),
-        Expr::Call { func, .. } => {
+        Expr::Call { func, args, .. } => {
             if let Expr::Path(p) = func.as_ref() {
+                // D-IMPL-3 (muse 42420): `String::new()` lowers to
+                // `format("")`, a raw String — so a let-init from it
+                // proves the local Raw.
+                if p == "String::new" && args.is_empty() {
+                    return Some(StrKind::Raw);
+                }
                 if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
                     if let Some(Some(ret)) = cx.fn_ret(&mangled) {
                         if ty_is_str(&ret) {
@@ -10627,6 +10637,20 @@ fn lower_expr(
                         "in fn '{fname}': 'Vec::{rest}()' is not on the M3 Vec whitelist (SLA Vec surface: Vec::new only; with_capacity/insert/clear/... have no SLA surface — see m3-vec-probe/REPORT.md)"
                     )));
                 }
+                // D-IMPL-3 (muse 42420): `String::new()` lowers to
+                // `format("")` (SLA form, no `!` — L2; probed:
+                // probes-n p_n06a_new — empty string prints an empty
+                // line, str_len=0). `String` is not an in-crate item,
+                // so without this the call falls through to the
+                // unresolved-name error below.
+                if p == "String::new" {
+                    if !args.is_empty() {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `String::new()` takes no arguments"
+                        )));
+                    }
+                    return Ok("format(\"\")".to_string());
+                }
                 // Enum variant construction (`Shape::Circle(5)`).
                 // S06 fix (muse 35183): payload types route through
                 // lower_args, so a raw String payload of a String
@@ -13554,6 +13578,71 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("no proven view"), "{e}");
+    }
+
+    // --- D-IMPL-3 (muse 42420): `String::new()` (N06a) ---
+
+    #[test]
+    fn emits_string_new_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let mut s = String::new(); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"\");"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_string_new_push_str_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let mut s = String::new(); s.push_str(\"hi\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"\");"), "{sla}");
+        assert!(sla.contains("s = format(\"{}{}\", s, \"hi\");"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_string_new_with_args() {
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = String::new(\"x\"); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("`String::new()` takes no arguments"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_new_bare_path() {
+        let f = parse_source(
+            "fn main() -> i32 { let f = String::new; println!(\"{}\", f); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("unresolved name 'String::new'"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_new_annotated_let() {
+        // N06a-L1: the H2 hoist only fires for direct format! calls,
+        // so an annotated String let-init from String::new() reaches
+        // the Str coercion site un-hoisted and is loudly rejected;
+        // the workaround is to bind to a let first (minim m6).
+        let f = parse_source(
+            "fn main() -> i32 { let s: String = String::new(); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("cannot pass a computed String value"),
+            "{e}"
+        );
     }
 
     #[test]

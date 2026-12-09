@@ -1,5 +1,5 @@
-// N06a negative: String::new() construction. Expect .rsa: LOWER-REJECTED
-// (String::new unresolved -- no such item in scope).
+// N06a: `String::new()` lowers to `format("")`
+// (D-IMPL-3, muse 42420): empty String; prints one empty line.
 fn main() -> i32 {
     let mut s = String::new();
     println!("{}", s);
