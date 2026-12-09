@@ -549,7 +549,7 @@ fn strip_borrow(norm: &str) -> Option<(bool, &str)> {
 /// Expand a whole-type same-module alias (D11 Step 2) for matching:
 /// if the normalized type is exactly an alias name, replace it with
 /// the target, depth-guarded. Non-alias types come back unchanged.
-fn expand_alias_ty(ty: &str, module: &[String], cx: &Cx) -> String {
+pub(crate) fn expand_alias_ty(ty: &str, module: &[String], cx: &Cx) -> String {
     let mut cur = norm_ty(ty);
     for _ in 0..32 {
         if cur.contains("::") {
@@ -1609,7 +1609,7 @@ enum Kind {
 
 /// Lowering context: the crate's symbol tables plus the feature
 /// scan flags. Built once by `Cx::build`, then read-only.
-struct Cx {
+pub(crate) struct Cx {
     uses_print: bool,
     uses_format: bool,
     uses_args: bool,
@@ -2531,6 +2531,133 @@ fn lower_enum(
     Ok(s)
 }
 
+
+/// Cluster-1 borrow/move check queries (muse 43632, clxvii): the
+/// `moveck` module reads callee signatures and item tables through
+/// these, so it can tell a by-value call argument from a borrowed
+/// one and a move type from a Copy type.
+impl Cx {
+    /// Resolve an item path (bare or `mod::Name`, `crate::...`
+    /// allowed) to its `ItemInfo`, searching the current module then
+    /// the crate root (mirrors `resolve_borrow_callee`). A bare name
+    /// imported via `use` resolves through the alias table.
+    fn resolve_item(&self, cur: &[String], path: &str) -> Option<&ItemInfo> {
+        let segs: Vec<&str> = path.split("::").collect();
+        let (name, mods): (&str, Vec<String>) = match segs.len() {
+            1 => (segs[0], Vec::new()),
+            _ => {
+                let mut mods: Vec<String> =
+                    segs[..segs.len() - 1].iter().map(|s| s.to_string()).collect();
+                if mods.first().map(|s| s.as_str()) == Some("crate") {
+                    mods.remove(0);
+                }
+                (segs[segs.len() - 1], mods)
+            }
+        };
+        if mods.is_empty() {
+            for m in [cur, &[][..]] {
+                if let Some(info) = self.items.get(&(m.to_vec(), name.to_string())) {
+                    return Some(info);
+                }
+            }
+            // A `use`-imported name: the alias table points at the
+            // defining module.
+            if let Some(t) = self
+                .aliases
+                .get(cur)
+                .and_then(|a| a.get(name))
+                .cloned()
+            {
+                if let AliasTarget::Item(m, n) = t {
+                    return self.items.get(&(m, n));
+                }
+            }
+            None
+        } else {
+            let mut cur_mod = cur.to_vec();
+            cur_mod.extend(mods.iter().cloned());
+            for m in [cur_mod, mods] {
+                if let Some(info) = self.items.get(&(m, name.to_string())) {
+                    return Some(info);
+                }
+            }
+            None
+        }
+    }
+
+    /// Callee signature for a call path: (parameter types, return
+    /// type). In-crate fns resolve by module search; external
+    /// (package) fns are in `external_fn_params` by bare name (no
+    /// return type is recorded there). `None` when the callee is not
+    /// a known fn.
+    pub(crate) fn fn_sig(
+        &self,
+        cur: &[String],
+        path: &str,
+    ) -> Option<(Vec<String>, Option<String>)> {
+        if let Some(params) = self.external_fn_params.get(path) {
+            return Some((params.clone(), None));
+        }
+        let last = path.rsplit("::").next().unwrap_or(path);
+        if let Some(params) = self.external_fn_params.get(last) {
+            return Some((params.clone(), None));
+        }
+        let info = self.resolve_item(cur, path)?;
+        if info.kind != Kind::Fn {
+            return None;
+        }
+        Some((info.params.clone(), info.ret.clone()))
+    }
+
+    /// (field name, field type) pairs of a struct type, if the type
+    /// is a known in-crate struct.
+    pub(crate) fn struct_fields(
+        &self,
+        cur: &[String],
+        ty: &str,
+    ) -> Option<Vec<(String, String)>> {
+        let t = norm_ty(ty);
+        let base = split_generic(&t).map(|(b, _)| b).unwrap_or(t);
+        let info = self.resolve_item(cur, &base)?;
+        if info.kind != Kind::Struct {
+            return None;
+        }
+        Some(
+            info.fields
+                .iter()
+                .cloned()
+                .zip(info.field_tys.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// (variant name, payload types) of an enum type, if the type is
+    /// a known in-crate enum.
+    pub(crate) fn enum_variants(
+        &self,
+        cur: &[String],
+        ty: &str,
+    ) -> Option<Vec<(String, Vec<String>)>> {
+        let t = norm_ty(ty);
+        let base = split_generic(&t).map(|(b, _)| b).unwrap_or(t);
+        let info = self.resolve_item(cur, &base)?;
+        if info.kind != Kind::Enum {
+            return None;
+        }
+        Some(info.variants.clone())
+    }
+
+    /// Is this (normalized) type a known in-crate struct or enum?
+    pub(crate) fn is_struct_or_enum(&self, cur: &[String], ty: &str) -> bool {
+        let t = norm_ty(ty);
+        let base = split_generic(&t).map(|(b, _)| b).unwrap_or(t);
+        match self.resolve_item(cur, &base) {
+            Some(info) => info.kind == Kind::Struct || info.kind == Kind::Enum,
+            None => false,
+        }
+    }
+}
+
 impl Cx {
     /// Scan a type string for Option/Result/Vec import flags. Never
     /// errors; lowering reports unknown types loudly.
@@ -3195,13 +3322,13 @@ impl Cx {
 
 /// Strip all whitespace from a type string: parse_type joins tokens
 /// with spaces (`Option < i32 >`), lowering works on the compact form.
-fn norm_ty(ty: &str) -> String {
+pub(crate) fn norm_ty(ty: &str) -> String {
     ty.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// Split `Base<Arg, ...>` into (base, args) on top-level commas;
 /// returns None for a non-generic type.
-fn split_generic(norm: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn split_generic(norm: &str) -> Option<(String, Vec<String>)> {
     let lt = norm.find('<')?;
     if !norm.ends_with('>') {
         return None;
@@ -10624,6 +10751,11 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     // of a temp local and the value is evaluated exactly once.
     let mut f_owned = f.clone();
     hoist_str_views(&mut f_owned, cur, cx);
+    // Cluster 1 (muse 43632, clxvii): borrow/move check (E0382 /
+    // E0505 / E0506 / E0502) on the hoisted body, before the borrow
+    // desugar — it is the only pass that knows the split / collect /
+    // derived / for holder kinds.
+    crate::moveck::check_fn(&f_owned, mangled, cur, cx)?;
     // M4: borrow desugar + P07/P08 checks (B desugar: shared `&` by
     // last-use minimal scope via `!r;` release; `&mut` field / index
     // borrows via the ref_field_cell_ty cell; shared `&v[i]` with a

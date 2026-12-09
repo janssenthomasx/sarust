@@ -12,6 +12,7 @@ pub mod dseg;
 pub mod error;
 pub mod lexer;
 pub mod lower;
+pub mod moveck;
 pub mod parser;
 
 pub use ast::File;
