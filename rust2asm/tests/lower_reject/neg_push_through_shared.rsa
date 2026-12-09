@@ -1,6 +1,9 @@
-// expect: cannot call mutating method `push` through shared borrow
+// expect: cannot borrow `r` as mutable, as it is not declared as mutable (rustc E0596)
 // q28b shape: push through a shared borrow binding (Rust-illegal;
 // SLA lets it through, so the frontend must reject it).
+// Cluster 2 (clxvii): reported as rustc E0596 now; the old P08
+// wording ("cannot call mutating method `push` through shared
+// borrow") is superseded for this shape.
 fn main() -> i32 {
     let mut v: Vec<i32> = Vec::new();
     v.push(10);

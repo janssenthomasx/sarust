@@ -87,6 +87,36 @@
 //!   marked moved instead, so a second use still errors;
 //! * a match-arm tail after arm statements is not checked and its
 //!   moves do not propagate (see 6).
+//!
+//! Cluster 2 — mutability (muse 43632 follow-up, clxvii): a mutating
+//! method call (`push` / `pop` / `remove` / `push_str` / `next`, all
+//! `&mut self`) on a place whose binding is not declared `mut` and
+//! is not a `&mut` borrow is rustc E0596 — the Hark retest A4 items
+//! (3 probes). This is a lexical check (`check_mutability`, a scoped
+//! walk over the hoisted body, no dataflow): mutability is a property
+//! of the binding declaration, so a scope stack (params, then one
+//! scope per block / arm / loop body) resolves every use to its
+//! declaration, and shadowing / branch-then-join shapes come out
+//! right without a merge rule. A binding's borrow kind comes from
+//! its annotation (alias-expanded) or, unannotated, from the shape
+//! of its initializer (`&mut` / `&`, a copied binding, a known
+//! constructor / method result); anything unresolvable is Unknown
+//! and allowed — a missed rejection is the pre-existing behaviour,
+//! a false rejection would break valid code. `__s05_view_` temps
+//! are compiler-introduced temporaries, not user bindings, and are
+//! exempt. The check runs first in `check_fn`, so the first error
+//! matches rustc's source order.
+//!
+//! Registered v1 gaps (documented, not silent accepts of the 3):
+//! * a binding whose type is only known through a call result, a
+//!   deref, a field / index read, or a value-position `if` / `match`
+//!   / block is Unknown, so a mutating call on it is allowed;
+//! * `for`-loop variables and `match`-arm bindings are Unknown (the
+//!   element / payload type is not tracked here), so a mutating call
+//!   on one is allowed — rustc would reject the immutable case.
+//!   (An alias to a `&mut` type is expanded for annotations and
+//!   params; only an unannotated `let` relies on the initializer's
+//!   shape.)
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -2928,10 +2958,437 @@ impl<'a> Checker<'a> {
     }
 }
 
+// ---------- cluster 2: mutability (rustc E0596) ----------
+
+/// Methods that take `&mut self`: calling one on a place whose
+/// binding is not declared `mut` and is not a `&mut` borrow is rustc
+/// E0596. `MUTATING_METHODS` (E0502) is the same set minus `next` —
+/// `next()` mutates the iterator, not the borrowed string, so it is
+/// not an E0502 conflict, but it does need a mutable iterator.
+const MUT_SELF_METHODS: &[&str] = &["push", "pop", "remove", "push_str", "next"];
+
+/// What a binding holds, as far as a `&mut self` call cares: a
+/// `&mut` borrow can be mutated through, a shared borrow or an owned
+/// value cannot unless the binding is declared `mut`, and Unknown
+/// (unresolvable shape) is allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BorrowKind {
+    Mut,
+    Shared,
+    Owned,
+    Unknown,
+}
+
+/// One binding in a scope: its declared `mut` plus its borrow kind.
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    mutable: bool,
+    kind: BorrowKind,
+}
+
+/// Borrow kind of a declared type string (annotation or param type),
+/// alias-expanded. `expand_alias_ty` normalizes (strips whitespace),
+/// so `&mut` is matched without a trailing space; a shared borrow
+/// of a type literally named `mut...` would also match, but that
+/// only ever allows a call (a missed rejection), never rejects valid
+/// code — a true `&mut T` always has this prefix.
+fn ty_kind(ty: &str, cur: &[String], cx: &Cx) -> BorrowKind {
+    let t = expand_alias_ty(ty, cur, cx);
+    if t.starts_with("&mut") {
+        BorrowKind::Mut
+    } else if t.starts_with('&') {
+        BorrowKind::Shared
+    } else {
+        BorrowKind::Owned
+    }
+}
+
+/// The `__s05_view_` temps `hoist_str_views` introduces stand for
+/// temporary values (a `format!` result), not user bindings, so a
+/// mutating call on one is never E0596.
+fn is_hoist_temp(name: &str) -> bool {
+    name.starts_with("__s05_view_")
+}
+
+/// The lexical mutability checker: one scope stack over the hoisted
+/// body. No dataflow — mutability is a property of the declaration.
+struct MutCk<'a> {
+    scopes: Vec<HashMap<String, Binding>>,
+    cur: &'a [String],
+    cx: &'a Cx,
+}
+
+impl<'a> MutCk<'a> {
+    fn new(f: &FnItem, cur: &'a [String], cx: &'a Cx) -> Self {
+        let mut ck = MutCk {
+            scopes: vec![HashMap::new()],
+            cur,
+            cx,
+        };
+        for p in &f.params {
+            ck.declare(
+                p.name.clone(),
+                Binding {
+                    mutable: p.mutable,
+                    kind: ty_kind(&p.ty, cur, cx),
+                },
+            );
+        }
+        ck
+    }
+
+    fn declare(&mut self, name: String, b: Binding) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, b);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<Binding> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Borrow kind of a `let` from its annotation (which wins) or,
+    /// unannotated, from the shape of its initializer.
+    fn let_kind(&self, ty: &Option<String>, init: &Option<Expr>) -> BorrowKind {
+        if let Some(t) = ty {
+            return ty_kind(t, self.cur, self.cx);
+        }
+        match init {
+            None => BorrowKind::Unknown,
+            Some(e) => self.init_kind(e),
+        }
+    }
+
+    /// Borrow kind of an initializer's value. Method results are
+    /// classified by the method: `trim` yields `&str`, `next` /
+    /// `unwrap` / `unwrap_or` are left Unknown (payload-dependent),
+    /// every other known method yields an owned value; no subset
+    /// method returns a `&mut` borrow.
+    fn init_kind(&self, e: &Expr) -> BorrowKind {
+        match e {
+            Expr::Ref { mutable, .. } => {
+                if *mutable {
+                    BorrowKind::Mut
+                } else {
+                    BorrowKind::Shared
+                }
+            }
+            Expr::Path(n) => self.lookup(n).map_or(BorrowKind::Unknown, |b| b.kind),
+            Expr::MethodCall { name, .. } => match name.as_str() {
+                "trim" => BorrowKind::Shared,
+                "split" | "chars" | "collect" | "to_string" | "push" | "push_str" | "pop"
+                | "remove" | "len" | "get" | "count" | "contains" | "clone" | "next" => {
+                    BorrowKind::Owned
+                }
+                _ => BorrowKind::Unknown,
+            },
+            Expr::Call { func, .. } => match func.as_ref() {
+                Expr::Path(p)
+                    if matches!(
+                        p.as_str(),
+                        "Vec::new" | "String::new" | "String::from" | "Some" | "None" | "Ok"
+                            | "Err"
+                    ) =>
+                {
+                    BorrowKind::Owned
+                }
+                _ => BorrowKind::Unknown,
+            },
+            Expr::Int(_)
+            | Expr::Str(_)
+            | Expr::Char(_)
+            | Expr::Bool(_)
+            | Expr::Tuple(_)
+            | Expr::Array(_)
+            | Expr::StructLit { .. }
+            | Expr::Range(..)
+            | Expr::Binary(..)
+            | Expr::Unary(..)
+            | Expr::Cast(..)
+            | Expr::BuiltinPrint { .. } => BorrowKind::Owned,
+            _ => BorrowKind::Unknown,
+        }
+    }
+
+    /// Is this place mutable for a `&mut self` call: its root
+    /// binding is declared `mut`, or is a `&mut` borrow (possibly
+    /// through field / index steps), or it is a temporary / unknown.
+    fn place_mutable(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Path(n) => {
+                if is_hoist_temp(n) {
+                    return true;
+                }
+                match self.lookup(n) {
+                    None => true,
+                    Some(b) => b.mutable || b.kind == BorrowKind::Mut || b.kind == BorrowKind::Unknown,
+                }
+            }
+            Expr::Field { recv, .. } | Expr::Index { recv, .. } => self.place_mutable(recv),
+            Expr::Deref(inner) => self.borrow_mutable(inner),
+            _ => true,
+        }
+    }
+
+    /// Is `*e` mutable: `e` is a `&mut` borrow (possibly through
+    /// field / index / deref steps). A borrow-typed field is
+    /// untracked, so it is allowed.
+    fn borrow_mutable(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Path(n) => self
+                .lookup(n)
+                .map_or(true, |b| b.kind == BorrowKind::Mut || b.kind == BorrowKind::Unknown),
+            Expr::Deref(inner) => self.borrow_mutable(inner),
+            _ => true,
+        }
+    }
+
+    /// Root binding name of a place, if it has one.
+    fn place_root(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Path(n) => Some(n),
+            Expr::Field { recv, .. } | Expr::Index { recv, .. } => Self::place_root(recv),
+            Expr::Deref(inner) => Self::place_root(inner),
+            _ => None,
+        }
+    }
+
+    /// Display of a place for the diagnostic (`v`, `v[0]`,
+    /// `s.field`, `*r`).
+    fn place_display(e: &Expr) -> String {
+        match e {
+            Expr::Path(n) => n.clone(),
+            Expr::Field { recv, name } => format!("{}.{}", Self::place_display(recv), name),
+            Expr::Index { recv, idx } => {
+                let i = match idx.as_ref() {
+                    Expr::Int(s) => s.clone(),
+                    Expr::Path(n) => n.clone(),
+                    _ => "..".to_string(),
+                };
+                format!("{}[{}]", Self::place_display(recv), i)
+            }
+            Expr::Deref(inner) => format!("*{}", Self::place_display(inner)),
+            _ => "_".to_string(),
+        }
+    }
+
+    fn check_method_call(&self, recv: &Expr, name: &str) -> RsaResult<()> {
+        if !MUT_SELF_METHODS.contains(&name) {
+            return Ok(());
+        }
+        if let Some(root) = Self::place_root(recv) {
+            if is_hoist_temp(root) {
+                return Ok(());
+            }
+        }
+        if !self.place_mutable(recv) {
+            return Err(RsaError::lower(format!(
+                "cannot borrow `{}` as mutable, as it is not declared as mutable (rustc E0596)",
+                Self::place_display(recv)
+            )));
+        }
+        Ok(())
+    }
+
+    fn walk_stmts(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    name,
+                    mutable,
+                    ty,
+                    init,
+                } => {
+                    // The initializer refers to the outer binding of
+                    // the same name (shadowing), so it is walked
+                    // before the new binding is declared.
+                    if let Some(e) = init {
+                        self.walk_expr(e)?;
+                    }
+                    let kind = self.let_kind(ty, init);
+                    self.declare(
+                        name.clone(),
+                        Binding {
+                            mutable: *mutable,
+                            kind,
+                        },
+                    );
+                }
+                Stmt::Return(e) => {
+                    if let Some(e) = e {
+                        self.walk_expr(e)?;
+                    }
+                }
+                Stmt::Expr(e) => self.walk_expr(e)?,
+                Stmt::Assign { target, value } => {
+                    self.walk_expr(value)?;
+                    self.walk_target(target)?;
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_target(&mut self, t: &AssignTarget) -> RsaResult<()> {
+        match t {
+            AssignTarget::Path(_) => Ok(()),
+            AssignTarget::Field { recv, .. } => self.walk_expr(recv),
+            AssignTarget::Index { recv, idx } => {
+                self.walk_expr(recv)?;
+                self.walk_expr(idx)
+            }
+            AssignTarget::Deref(inner) => self.walk_expr(inner),
+        }
+    }
+
+    fn walk_expr(&mut self, e: &Expr) -> RsaResult<()> {
+        match e {
+            Expr::MethodCall { recv, name, args } => {
+                // Evaluation order: receiver, then the call, then
+                // the arguments.
+                self.walk_expr(recv)?;
+                self.check_method_call(recv, name)?;
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::Call { func, args, .. } => {
+                self.walk_expr(func)?;
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::Field { recv, .. } => self.walk_expr(recv),
+            Expr::Index { recv, idx } => {
+                self.walk_expr(recv)?;
+                self.walk_expr(idx)
+            }
+            Expr::Ref { inner, .. }
+            | Expr::Deref(inner)
+            | Expr::Unary(_, inner)
+            | Expr::Cast(inner, _)
+            | Expr::Try(inner) => self.walk_expr(inner),
+            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+                self.walk_expr(l)?;
+                self.walk_expr(r)
+            }
+            Expr::Block(stmts) => {
+                self.push_scope();
+                let r = self.walk_stmts(stmts);
+                self.pop_scope();
+                r
+            }
+            Expr::If { cond, then, els } => {
+                self.walk_expr(cond)?;
+                self.push_scope();
+                let r = self.walk_stmts(then);
+                self.pop_scope();
+                r?;
+                if let Some(e) = els {
+                    self.walk_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Loop(body) => {
+                self.push_scope();
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::While { cond, body } => {
+                self.walk_expr(cond)?;
+                self.push_scope();
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::For { var, iter, body } => {
+                self.walk_expr(iter)?;
+                self.push_scope();
+                self.declare(
+                    var.clone(),
+                    Binding {
+                        mutable: false,
+                        kind: BorrowKind::Unknown,
+                    },
+                );
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.walk_expr(scrutinee)?;
+                for arm in arms {
+                    self.push_scope();
+                    if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                        for b in bindings {
+                            self.declare(
+                                b.clone(),
+                                Binding {
+                                    mutable: false,
+                                    kind: BorrowKind::Unknown,
+                                },
+                            );
+                        }
+                    }
+                    self.walk_stmts(&arm.stmts)?;
+                    if let Some(t) = &arm.tail {
+                        self.walk_expr(t)?;
+                    }
+                    self.pop_scope();
+                }
+                Ok(())
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.walk_expr(v)?;
+                }
+                Ok(())
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.walk_expr(x)?;
+                }
+                Ok(())
+            }
+            Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => Ok(()),
+        }
+    }
+}
+
+/// Cluster 2: reject a `&mut self` method call on a place whose
+/// binding is not declared `mut` and is not a `&mut` borrow (rustc
+/// E0596). Lexical, runs before the dataflow check in `check_fn`.
+fn check_mutability(f: &FnItem, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    let mut ck = MutCk::new(f, cur, cx);
+    ck.walk_stmts(&f.body)
+}
+
 /// Check one function for borrow/move violations (rustc E0382 /
 /// E0505 / E0506 / E0502). Called from `lower_fn` after
 /// `hoist_str_views` and before `desugar_borrows`.
 pub(crate) fn check_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    // Cluster 2 (muse 43632 follow-up, clxvii): mutability check
+    // (rustc E0596) — lexical, runs before the dataflow check so the
+    // first error matches rustc's source order.
+    check_mutability(f, cur, cx)?;
     let an = Analysis::build(f, mangled, cur, cx);
     let ck = Checker::new(&an);
     ck.check()
@@ -3187,4 +3644,126 @@ mod tests {
             "E0506",
         );
     }
+
+    // Cluster 2 (muse 43632 follow-up, clxvii): mutability, rustc
+    // E0596. The three A4 probes verbatim from the diff harness
+    // corpus, plus the four controls, plus scope / borrow shapes.
+
+    #[test]
+    fn c2_push_immut_vec() {
+        expect_code(
+            "fn main() -> i32 { let v: Vec<i32> = Vec::new(); v.push(1); println!(\"{}\", v.len()); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_split_next_immut() {
+        expect_code(
+            "fn main() -> i32 { let s = String::from(\"a,b\"); let it = s.split(\",\"); println!(\"{}\", it.next().unwrap_or(\"-\")); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_immut_param() {
+        expect_code(
+            "fn take(v: Vec<i32>) -> Vec<i32> { v.push(7); return v; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); let w = take(v); println!(\"len={}\", w.len()); println!(\"w0={}\", w[0]); println!(\"w1={}\", w[1]); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_shared_borrow() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &v; r.push(1); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_deref_shared() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &v; (*r).push(1); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_immut_shadow() {
+        // The E0596 fires in `check_fn`, before lowering's bare-block
+        // rejection — the inner immutable shadow is what is rejected.
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); { let v: Vec<i32> = Vec::new(); v.push(1); } return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_after_join_outer_immut() {
+        expect_code(
+            "fn main() -> i32 { let v: Vec<i32> = Vec::new(); if true { let mut v: Vec<i32> = Vec::new(); v.push(1); } v.push(1); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_push_index_immut() {
+        expect_code(
+            "fn main() -> i32 { let v: Vec<Vec<i32>> = Vec::new(); v[0].push(1); return 0; }",
+            "E0596",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_mut_vec() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); println!(\"{}\", v.len()); return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_mut_param() {
+        expect_ok(
+            "fn take(mut v: Vec<i32>) -> Vec<i32> { v.push(7); return v; } fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); let w = take(v); println!(\"len={}\", w.len()); println!(\"w0={}\", w[0]); println!(\"w1={}\", w[1]); return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_through_mut_borrow() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &mut v; r.push(1); println!(\"{}\", v.len()); return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_next_mut_iter() {
+        expect_ok(
+            "fn main() -> i32 { let s = String::from(\"a,b\"); let mut it = s.split(\",\"); println!(\"{}\", it.next().unwrap_or(\"-\")); return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_deref_mut_borrow() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); let r = &mut v; (*r).push(1); println!(\"{}\", v.len()); return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_mut_shadow() {
+        // A bare `{ ... }` block as a statement is not in the M1
+        // slice, so the shadow is placed in an `if` body instead.
+        expect_ok(
+            "fn main() -> i32 { let v: Vec<i32> = Vec::new(); if true { let mut v: Vec<i32> = Vec::new(); v.push(1); } return 0; }",
+        );
+    }
+
+    #[test]
+    fn c2_ctl_push_index_mut() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<Vec<i32>> = Vec::new(); v.push(Vec::new()); v[0].push(1); return 0; }",
+        );
+    }
+
 }

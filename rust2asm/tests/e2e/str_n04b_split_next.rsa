@@ -4,7 +4,7 @@
 // Expect .rsa: LOWER-OK + RUN, output a=a/b=b/c=c/d=none.
 fn main() -> i32 {
     let s = format!("a,b,c");
-    let it = s.split(",");
+    let mut it = s.split(",");
     let a = it.next().unwrap_or("none");
     println!("a={}", a);
     let b = it.next().unwrap_or("none");

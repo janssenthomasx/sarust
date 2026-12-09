@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let s = String::from("a,b");
+    let mut it = s.split(",");
+    println!("{}", it.next().unwrap_or("-"));
+    return 0;
+}

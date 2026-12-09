@@ -1,0 +1,8 @@
+name	rustc_rc	rustc_err_code	rustc_out_b64
+ctl_next_mut_iter	0		YQo=
+ctl_push_mut_param	0		bGVuPTIKdzA9MQp3MT03Cg==
+ctl_push_mut_vec	0		MQo=
+ctl_push_through_mut_borrow	0		MQo=
+own_move_no_mut_param	1	error[E0596]	
+sa_push_immut_vec	1	error[E0596]	
+sa_split_next_immut	1	error[E0596]	

@@ -14831,12 +14831,12 @@ mod tests {
 
     #[test]
     fn emits_split_iter_next() {
-        // `let it = s.split(",")` desugars to the two synthetic
+        // `let mut it = s.split(",")` desugars to the two synthetic
         // bindings; `it.next()` to the if-else expression (P1 probe
         // shape). No binding for `it` itself is emitted, and no
         // `!it;` release reaches the `.sla`.
         let sla = emit(
-            "fn main() -> i32 { let s = format!(\"a,b,c\"); let it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let mut it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
         );
         assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
         assert!(sla.contains("let __g3_it_idx: u64 = 0;"), "{sla}");
@@ -14850,7 +14850,7 @@ mod tests {
     fn emits_split_iter_next_multi_sep() {
         // The multi-rune arm (G1) is reused by the iterator binding.
         let sla = emit(
-            "fn main() -> i32 { let s = format!(\"a::b\"); let it = s.split(\"::\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+            "fn main() -> i32 { let s = format!(\"a::b\"); let mut it = s.split(\"::\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
         );
         assert!(sla.contains("rsa_str_split_collect_multi("), "{sla}");
         assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect_multi("), "{sla}");
@@ -14860,7 +14860,7 @@ mod tests {
     fn emits_split_iter_next_empty_sep() {
         // The empty arm (G2) is reused by the iterator binding.
         let sla = emit(
-            "fn main() -> i32 { let s = format!(\"ab\"); let it = s.split(\"\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+            "fn main() -> i32 { let s = format!(\"ab\"); let mut it = s.split(\"\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
         );
         assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect_empty("), "{sla}");
     }
@@ -14871,7 +14871,7 @@ mod tests {
         // next() if-expression; the string-literal default takes the
         // Str view in the None arm (P6 probe shape).
         let sla = emit(
-            "fn main() -> i32 { let s = format!(\"a,b\"); let it = s.split(\",\"); let a = it.next().unwrap_or(\"none\"); println!(\"a={}\", a); return 0; }",
+            "fn main() -> i32 { let s = format!(\"a,b\"); let mut it = s.split(\",\"); let a = it.next().unwrap_or(\"none\"); println!(\"a={}\", a); return 0; }",
         );
         assert!(sla.contains("match if __g3_it_idx < __g3_it_parts.len()"), "{sla}");
         assert!(sla.contains("Some(__g3_uo_v) => { __g3_uo_v },"), "{sla}");
@@ -14885,7 +14885,7 @@ mod tests {
         // rejection — the borrow pass registers `it` as a shared
         // borrow of `s`.
         let f = parse_source(
-            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); s.push_str(\",c\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let mut it = s.split(\",\"); s.push_str(\",c\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -14897,7 +14897,7 @@ mod tests {
         // A rebind of the receiver while `it` is live is the same
         // hard condition through `check_assign` (M4 write-vs-live).
         let f = parse_source(
-            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); s = format!(\"x,y\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let mut it = s.split(\",\"); s = format!(\"x,y\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -14910,7 +14910,7 @@ mod tests {
         // `s.push_str(..)` lowers fine — and no `!it;` release
         // reaches the `.sla`.
         let sla = emit(
-            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } s.push_str(\",c\"); println!(\"{}\", s); return 0; }",
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let mut it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } s.push_str(\",c\"); println!(\"{}\", s); return 0; }",
         );
         assert!(sla.contains("s = format(\"{}{}\", s, \",c\");"), "{sla}");
         assert!(!sla.contains("!it;"), "{sla}");
