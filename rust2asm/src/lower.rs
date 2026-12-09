@@ -12250,6 +12250,31 @@ fn lower_expr(
             lower_expr(x, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
         Expr::Binary(op, l, r) => {
+            // Cluster 5 (muse 44318): SLA `&&`/`||` evaluate both
+            // sides (eager), but Rust short-circuits: the right side
+            // must not run when the left decides the result (Hark B1:
+            // `t(false) && t(true)` printed `eval true` on the chain;
+            // `v.len() > 0 && v[0] > 0` indexed out of bounds on an
+            // empty Vec). Desugar to an SLA `if` expression, which
+            // only evaluates the taken arm (probed in
+            // /media/vdb/ruili/cluster5/probe_if_value.sla and
+            // probe_if_positions.sla: `if` as a value works in
+            // let-init, condition, return, call-arg and while-condition
+            // positions). `a && b` -> `(if a { b } else { false })`,
+            // `a || b` -> `(if a { true } else { b })`. Operands are
+            // bool (typeck enforces it), so no move/borrow hazard is
+            // introduced; moveck/typeck still see the original `&&`.
+            if op == "&&" || op == "||" {
+                let ls =
+                    lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                let rs =
+                    lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                return Ok(if op == "&&" {
+                    format!("(if {ls} {{ {rs} }} else {{ false }})")
+                } else {
+                    format!("(if {ls} {{ true }} else {{ {rs} }})")
+                });
+            }
             // S07 fix (muse 34135): SLA `==` on strings compares
             // handles, so a string `==`/`!=` must lower to a content
             // comparison - `str_eq` for raw Strings, `str_equal`
@@ -12904,6 +12929,35 @@ mod tests {
         assert!(sla.contains("println(\"hi\");"), "{sla}");
         assert!(sla.contains("return 0;"), "{sla}");
         assert!(sla.contains("@import \"sa_std/io/print.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn and_or_desugar_to_lazy_if() {
+        let sla = emit(
+            "fn t(x: bool) -> bool { return x; }\nfn main() -> i32 { let r = t(false) && t(true); let s = t(true) || t(false); println!(\"{}\", r); println!(\"{}\", s); return 0; }",
+        );
+        assert!(
+            sla.contains("let r = (if t(false) { t(true) } else { false });"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("let s = (if t(true) { true } else { t(false) });"),
+            "{sla}"
+        );
+        assert!(!sla.contains("&&"), "{sla}");
+        assert!(!sla.contains("||"), "{sla}");
+    }
+
+    #[test]
+    fn and_guard_in_if_condition() {
+        let sla = emit(
+            "fn first_pos(v: &Vec<i32>) -> i32 { if v.len() > 0 && v[0] > 0 { return 1; } return 0; }\nfn main() -> i32 { let v: Vec<i32> = Vec::new(); println!(\"{}\", first_pos(&v)); return 0; }",
+        );
+        assert!(
+            sla.contains("if (if (v.len() > 0) { (v[0] > 0) } else { false }) {"),
+            "{sla}"
+        );
+        assert!(!sla.contains("&&"), "{sla}");
     }
 
     #[test]

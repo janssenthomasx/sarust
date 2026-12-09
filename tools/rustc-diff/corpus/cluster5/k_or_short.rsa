@@ -1,0 +1,9 @@
+fn t(x: bool) -> bool {
+    println!("eval {}", x);
+    return x;
+}
+fn main() -> i32 {
+    let r = t(true) || t(false);
+    println!("{}", r);
+    return 0;
+}
