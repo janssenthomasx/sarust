@@ -4287,10 +4287,12 @@ fn collect_local_strs_expr(
 /// Positions: (H1) an arg of a plain call whose callee parameter is
 /// `String`/`&str`; (H2) the init of an annotated `String`/`&str` let;
 /// (H3) the return expression of a fn returning `String`/`&str`.
-/// The only non-trivial raw form today is a direct `format!` call
-/// (`expr_str_kind`: literals and locals are trivial, calls returning
-/// `String`/`&str` are already Str); anything else reaching a
-/// coercion site is rejected loudly by `lower_str_view_arg`.
+/// (H2) hoists any value `needs_str_temp` proves (L5, muse 42972):
+/// a computed String init (`String::new()` / `String::from(...)` /
+/// `.to_string()` / a `String`-returning call / ...) is bound to a
+/// temp first, so the annotated let takes the view of a bare local;
+/// anything `needs_str_temp` cannot prove still reaches a coercion
+/// site and is rejected loudly by `lower_str_view_arg`.
 ///
 /// Sink discipline: temps are collected into the enclosing statement's
 /// pre-list, so only subexpressions evaluated exactly once before the
@@ -4345,7 +4347,8 @@ fn hoist_stmts(
         match &mut s {
             Stmt::Let { ty, init, .. } => {
                 if let Some(init_expr) = init.as_mut() {
-                    if ty.as_deref().map(ty_is_str).unwrap_or(false) && is_format_call(init_expr)
+                    if ty.as_deref().map(ty_is_str).unwrap_or(false)
+                        && needs_str_temp(init_expr, kinds, cur, cx)
                     {
                         let name = fresh_view_temp(taken, next);
                         let orig = std::mem::replace(init_expr, Expr::Path(name.clone()));
@@ -14120,20 +14123,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_string_new_annotated_let() {
-        // N06a-L1: the H2 hoist only fires for direct format! calls,
-        // so an annotated String let-init from String::new() reaches
-        // the Str coercion site un-hoisted and is loudly rejected;
-        // the workaround is to bind to a let first (minim m6).
-        let f = parse_source(
+    fn emits_string_new_annotated_let() {
+        // L5 (muse 42972): H2 hoists any needs_str_temp init, so an
+        // annotated String let-init from String::new() binds the
+        // format("") buffer to a temp and takes the buf view of it.
+        let sla = emit(
             "fn main() -> i32 { let s: String = String::new(); println!(\"{}\", s); return 0; }",
-        )
-        .unwrap();
-        let e = emit_sla(&f).unwrap_err();
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"\");"), "{sla}");
         assert!(
-            e.to_string()
-                .contains("cannot pass a computed String value"),
-            "{e}"
+            sla.contains("let s: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) };"),
+            "{sla}"
         );
     }
 
@@ -14224,21 +14224,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_string_from_annotated_let() {
-        // N06b-L1 (= N06a-L1): the H2 hoist only fires for direct
-        // format! calls, so an annotated String let-init from
-        // String::from(...) reaches the Str coercion site un-hoisted
-        // and is loudly rejected; the workaround is to bind to a let
-        // first (minim m10).
-        let f = parse_source(
+    fn emits_string_from_annotated_let() {
+        // L5 (muse 42972): same H2 expansion for String::from("hi"):
+        // the format("hi") buffer is temp-bound, the annotated let
+        // takes the buf view of the temp.
+        let sla = emit(
             "fn main() -> i32 { let s: String = String::from(\"hi\"); println!(\"{}\", s); return 0; }",
-        )
-        .unwrap();
-        let e = emit_sla(&f).unwrap_err();
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            e.to_string()
-                .contains("cannot pass a computed String value"),
-            "{e}"
+            sla.contains("let s: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) };"),
+            "{sla}"
         );
     }
 
@@ -14742,13 +14738,17 @@ mod tests {
     #[test]
     fn f1_view_borrow_interpolated_format_uses_buf_form() {
         // The &str shape: borrowing an interpolated format! result.
+        // L5 (muse 42972): the `&t` init is a needs_str_temp value, so
+        // H2 binds the buf-form view to a temp first and v takes the
+        // temp; the view itself still goes through STRING_BUF_AS_STR.
         let sla = emit(
             "fn main() -> i32 { let t = format!(\"{}{}\", \"a\", \"b\"); let v: &str = &t; println!(\"{}\", v); return 0; }",
         );
         assert!(
-            sla.contains("let v: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(t)) as u64, len: STR_LEN(STRING_BUF_AS_STR(t)) };"),
+            sla.contains("let __s05_view_0 = Str { ptr: STR_PTR(STRING_BUF_AS_STR(t)) as u64, len: STR_LEN(STRING_BUF_AS_STR(t)) };"),
             "{sla}"
         );
+        assert!(sla.contains("let v: Str = __s05_view_0;"), "{sla}");
         assert!(!sla.contains("STR_LEN(t)"), "{sla}");
     }
 

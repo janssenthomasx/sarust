@@ -1,0 +1,7 @@
+// L5 (muse 42972): annotated String let-init from 42.to_string().
+// Prints 42.
+fn main() -> i32 {
+    let s: String = 42.to_string();
+    println!("{}", s);
+    return 0;
+}

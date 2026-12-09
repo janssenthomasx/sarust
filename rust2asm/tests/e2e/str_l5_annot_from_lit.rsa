@@ -1,0 +1,7 @@
+// L5 (muse 42972): annotated String let-init from String::from("hi").
+// Prints hi.
+fn main() -> i32 {
+    let s: String = String::from("hi");
+    println!("{}", s);
+    return 0;
+}

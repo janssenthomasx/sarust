@@ -1,0 +1,7 @@
+// L5 (muse 42972): annotated String let-init from String::new().
+// H2 hoists the computed String init to a temp; prints one empty line.
+fn main() -> i32 {
+    let s: String = String::new();
+    println!("{}", s);
+    return 0;
+}

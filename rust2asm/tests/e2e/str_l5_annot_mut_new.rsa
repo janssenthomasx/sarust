@@ -1,0 +1,7 @@
+// L5 (muse 42972): `mut` annotated String let-init from String::new().
+// Prints one empty line.
+fn main() -> i32 {
+    let mut s: String = String::new();
+    println!("{}", s);
+    return 0;
+}
