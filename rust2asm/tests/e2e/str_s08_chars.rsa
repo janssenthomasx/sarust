@@ -1,5 +1,6 @@
-// S08 positive (SLA side): chars() traversal. Expect .rsa: LOWER-REJECTED
-// (chars not on the M3 Vec whitelist).
+// S08 positive (SLA side): chars() traversal. Lowers to a str_rune_step
+// while loop; the loop var is a Str (str_from_rune), so it prints the
+// character — `h / é / l / l / o` (D-IMPL-3, muse 42420).
 fn main() -> i32 {
     let s = format!("héllo");
     for c in s.chars() {

@@ -2829,6 +2829,15 @@ impl Cx {
                     self.uses_format = true;
                     self.uses_str = true;
                 }
+                // D-IMPL-3 (muse 42420): `.chars()` lowers to a
+                // `str_rune_step` traversal, so it needs the str
+                // import (str_len / str_rune_step / str_from_rune)
+                // plus the string.sa macros (STR_PTR/STR_LEN for the
+                // receiver view).
+                if name == "chars" {
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -3784,7 +3793,18 @@ fn collect_local_strs_expr(
             collect_local_strs_expr(cond, out, cur, cx);
             collect_local_strs_stmts(body, out, cur, cx);
         }
-        Expr::For { iter, body, .. } => {
+        Expr::For { var, iter, body } => {
+            // D-IMPL-3 (muse 42420): a `for c in s.chars()` loop
+            // variable is a Str (a single char via str_from_rune),
+            // so the body sees it as a string.
+            if let Expr::MethodCall { recv, name, args } = iter.as_ref() {
+                if name == "chars"
+                    && args.is_empty()
+                    && expr_str_kind(recv, out, cur, cx).is_some()
+                {
+                    out.insert(var.clone(), StrKind::Str);
+                }
+            }
             collect_local_strs_expr(iter, out, cur, cx);
             collect_local_strs_stmts(body, out, cur, cx);
         }
@@ -10219,6 +10239,72 @@ fn lower_for(
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
+        Expr::MethodCall { recv, name, args } if name == "chars" => {
+            if !args.is_empty() {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.chars()` takes no arguments"
+                )));
+            }
+            // D-IMPL-3 (muse 42420): `for c in s.chars()` desugars
+            // to a `str_rune_step` while loop (string-probe S08).
+            // The receiver must be a proven string: a Str receiver
+            // is used directly, a raw String receiver is viewed
+            // (a literal or bare local only — anything else would
+            // evaluate twice). The loop variable is a Str (a single
+            // char via `str_from_rune`), so `println!("{}", c)`
+            // prints the character, matching Rust.
+            let kind = match expr_str_kind(recv, local_strs, cur, cx) {
+                Some(k) => k,
+                None => {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.chars()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                    )));
+                }
+            };
+            let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+            let view = match kind {
+                StrKind::Str => recv_s,
+                StrKind::Raw => {
+                    if !is_view_coercible(recv) {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `.chars()` receiver must be a local String binding or a string literal (a computed String value has no proven view here)"
+                        )));
+                    }
+                    str_view_of(&recv_s)
+                }
+            };
+            let mut idx = format!("__s08_{var}_idx");
+            let mut n = 2;
+            while locals.contains(&idx) {
+                idx = format!("__s08_{var}_idx_{n}");
+                n += 1;
+            }
+            let mut st = format!("__s08_{var}_st");
+            let mut m = 2;
+            while locals.contains(&st) || st == idx {
+                st = format!("__s08_{var}_st_{m}");
+                m += 1;
+            }
+            // The body sees the loop variable as a Str.
+            let mut body_strs = local_strs.clone();
+            body_strs.insert(var.to_string(), StrKind::Str);
+            let mut s = format!("{pad}let {idx}: u64 = 0;\n");
+            s.push_str(&format!("{pad}while {idx} < str_len({view}) {{\n"));
+            s.push_str(&format!(
+                "{pad}    let {st} = str_rune_step({view}, {idx});\n"
+            ));
+            s.push_str(&format!(
+                "{pad}    let {var} = str_from_rune({st}.r);\n"
+            ));
+            for stmt in body {
+                s.push_str(&lower_stmt(
+                    stmt, ind + 1, in_main, ret_ty, fname, cur, locals, &body_strs, cx,
+                )?);
+            }
+            s.push_str(&format!("{pad}    {idx} = {idx} + {st}.w;\n"));
+            s.push_str(&format!("{pad}}}\n"));
+            Ok(s)
+        }
         _ => Err(RsaError::lower(format!(
             "in fn '{fname}': `for..in` over this iterable is not in the M3 slice: iterate a Vec binding/field or a range 'a..b' (iterators and call results land later)"
         ))),
@@ -10528,6 +10614,14 @@ fn lower_expr(
                 }
                 let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
                 return Ok(format!("format(\"{{}}\", {recv_s})"));
+            }
+            // D-IMPL-3 (muse 42420): `.chars()` only lowers as a
+            // `for..in` iterable (see `lower_for`); in value position
+            // it is a loud rejection, not a whitelist miss.
+            if name == "chars" {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.chars()` only lowers as a `for..in` iterable, not as a value"
+                )));
             }
             // D-IMPL-3 (muse 42420): `.push_str()` returns
             // `()` and lowers to an assignment, so it is only handled
@@ -13031,6 +13125,56 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("takes no arguments"), "{e}");
+    }
+
+    // --- D-IMPL-3 (muse 42420): `.chars()` ---
+
+    #[test]
+    fn emits_chars_raw_receiver_via_rune_step() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"h\u{e9}llo\"); for c in s.chars() { println!(\"{}\", c); } return 0; }",
+        );
+        assert!(sla.contains("str_rune_step("), "{sla}");
+        assert!(sla.contains("let c = str_from_rune("), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_chars_str_receiver_direct() {
+        let sla = emit(
+            "fn main() -> i32 { let s: String = format!(\"hi\"); for c in s.chars() { println!(\"{}\", c); } return 0; }",
+        );
+        assert!(sla.contains("str_rune_step(s, "), "{sla}");
+    }
+
+    #[test]
+    fn rejects_chars_int_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let n = 42; for c in n.chars() { println!(\"{}\", c); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    #[test]
+    fn rejects_chars_with_args() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"hi\"); for c in s.chars(1) { println!(\"{}\", c); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("takes no arguments"), "{e}");
+    }
+
+    #[test]
+    fn rejects_chars_vec_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); for c in v.chars() { println!(\"{}\", c); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven string type"), "{e}");
     }
 
     #[test]
