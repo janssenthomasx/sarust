@@ -10831,6 +10831,491 @@ fn ret_borrow_annotation(
     Some(format!("[{name}]"))
 }
 
+// ---------- Cluster 6 (muse 44477/44585): println!/format! desugar ----------
+// Root cause (proven, see /media/vdb/ruili/cluster6/PROGRESS.md): SLA
+// println!/format! only handle plain `{}` and evaluate args lazily
+// (streaming), so side-effecting args print in the wrong order and
+// Debug/radix/width/named/positional/escape specs mis-render. Fix:
+// parse the fmt string at lower time and rewrite every println! into
+// `println!("{}", format!(<simplified fmt>, <args>))` and every
+// format! into a simplified format! whose fmt holds only plain `{}`.
+// SLA format! evaluates its args eagerly left-to-right (probed), so
+// the build-then-print shape restores Rust evaluation order. Literal
+// braces from `{{`/`}}` cannot stay in the fmt (SLA would read them
+// as placeholders), so each becomes a `{}` hole fed by a `"{"`/`"}"`
+// literal argument. This pass runs right after `hoist_str_views`,
+// before the moveck check, so the borrow/move checks see the true
+// evaluation shape.
+
+/// A placeholder's argument reference in a Rust format string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FmtArgRef {
+    /// `{}` — the next implicit argument, in order.
+    Implicit,
+    /// `{N}` — the N-th argument (0-based). The implicit counter is
+    /// independent of explicit positions (probed: `"{1} {} {0}"` on
+    /// `("a", "b")` gives `"b a a"`).
+    Positional(usize),
+    /// `{name}` — a local in scope.
+    Named(String),
+}
+
+/// The parsed spec of one `{...}` placeholder (Rust fmt grammar, v1
+/// subset). `align`: None is the Rust default (right for numbers,
+/// left for strings); Some(0) is `<`, Some(1) is `>`, Some(2) is `^`.
+/// `fill` is a rune code (32 = space).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FmtSpec {
+    debug: bool,
+    radix: Option<i64>,
+    upper: bool,
+    width: Option<u64>,
+    fill: i32,
+    align: Option<i32>,
+    zero_pad: bool,
+}
+
+impl FmtSpec {
+    fn plain() -> Self {
+        FmtSpec {
+            debug: false,
+            radix: None,
+            upper: false,
+            width: None,
+            fill: 32,
+            align: None,
+            zero_pad: false,
+        }
+    }
+
+    /// True when the placeholder is a bare `{}` / `{arg}` with no
+    /// formatting work to do.
+    fn is_plain(&self) -> bool {
+        !self.debug
+            && self.radix.is_none()
+            && !self.upper
+            && self.width.is_none()
+            && self.fill == 32
+            && self.align.is_none()
+            && !self.zero_pad
+    }
+}
+
+/// One segment of a parsed format string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FmtSeg {
+    Lit(String),
+    Hole {
+        arg: FmtArgRef,
+        spec: FmtSpec,
+        /// Raw text between the braces, for diagnostics.
+        raw: String,
+    },
+}
+
+fn fmt_align_code(c: char) -> i32 {
+    match c {
+        '<' => 0,
+        '>' => 1,
+        _ => 2,
+    }
+}
+
+fn fmt_is_ident(s: &str) -> bool {
+    let mut it = s.chars();
+    match it.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    it.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn fmt_push_lit(lit: &mut String, segs: &mut Vec<FmtSeg>) {
+    if !lit.is_empty() {
+        segs.push(FmtSeg::Lit(std::mem::take(lit)));
+    }
+}
+
+/// Parse a Rust format string into literal / placeholder segments.
+/// `{{` and `}}` are literal braces; a lone `}` or an unclosed `{`
+/// is a loud error (rustc rejects those files too).
+fn parse_fmt(fmt: &str, fname: &str) -> RsaResult<Vec<FmtSeg>> {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut segs: Vec<FmtSeg> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' => {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    lit.push('{');
+                    i += 2;
+                } else {
+                    let mut j = i + 1;
+                    let mut inner = String::new();
+                    while j < chars.len() && chars[j] != '}' {
+                        inner.push(chars[j]);
+                        j += 1;
+                    }
+                    if j >= chars.len() {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': unclosed '{{' in format string \"{fmt}\""
+                        )));
+                    }
+                    fmt_push_lit(&mut lit, &mut segs);
+                    segs.push(parse_fmt_hole(&inner, fname)?);
+                    i = j + 1;
+                }
+            }
+            '}' => {
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    lit.push('}');
+                    i += 2;
+                } else {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': unmatched '}}' in format string \"{fmt}\""
+                    )));
+                }
+            }
+            c => {
+                lit.push(c);
+                i += 1;
+            }
+        }
+    }
+    fmt_push_lit(&mut lit, &mut segs);
+    Ok(segs)
+}
+
+fn parse_fmt_hole(inner: &str, fname: &str) -> RsaResult<FmtSeg> {
+    let (arg_part, spec_part) = match inner.find(':') {
+        Some(p) => (&inner[..p], Some(&inner[p + 1..])),
+        None => (inner, None),
+    };
+    let arg = if arg_part.is_empty() {
+        FmtArgRef::Implicit
+    } else if !arg_part.is_empty() && arg_part.chars().all(|c| c.is_ascii_digit()) {
+        match arg_part.parse::<usize>() {
+            Ok(n) => FmtArgRef::Positional(n),
+            Err(_) => {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': positional argument '{{{inner}}}' is out of range"
+                )));
+            }
+        }
+    } else if fmt_is_ident(arg_part) {
+        FmtArgRef::Named(arg_part.to_string())
+    } else {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': invalid format argument '{{{inner}}}'"
+        )));
+    };
+    let spec = match spec_part {
+        None => FmtSpec::plain(),
+        Some(s) => parse_fmt_spec(s, fname)?,
+    };
+    Ok(FmtSeg::Hole {
+        arg,
+        spec,
+        raw: inner.to_string(),
+    })
+}
+
+/// Parse the spec after `:` in a placeholder: `[fill][align]`
+/// `[sign][#][0][width][.precision][type]`. Sign, `#` and precision
+/// are loud rejections in v1 (registered, not silently ignored);
+/// unknown types are too.
+fn parse_fmt_spec(s: &str, fname: &str) -> RsaResult<FmtSpec> {
+    let mut spec = FmtSpec::plain();
+    let ch: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    if i < ch.len() {
+        if matches!(ch[i], '<' | '>' | '^') {
+            spec.align = Some(fmt_align_code(ch[i]));
+            i += 1;
+        } else if i + 1 < ch.len() && matches!(ch[i + 1], '<' | '>' | '^') {
+            spec.fill = ch[i] as i32;
+            spec.align = Some(fmt_align_code(ch[i + 1]));
+            i += 2;
+        }
+    }
+    if i < ch.len() && (ch[i] == '+' || ch[i] == '-') {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': format sign flag '{0}' is not in the v1 slice (registered gap)"
+        , ch[i])));
+    }
+    if i < ch.len() && ch[i] == '#' {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': format alternate form '#' is not in the v1 slice (registered gap)"
+        )));
+    }
+    if i < ch.len() && ch[i] == '0' {
+        spec.zero_pad = true;
+        if spec.fill == 32 {
+            spec.fill = 48;
+        }
+        if spec.align.is_none() {
+            spec.align = Some(1);
+        }
+        i += 1;
+    }
+    let mut w: u64 = 0;
+    let mut any = false;
+    while i < ch.len() && ch[i].is_ascii_digit() {
+        w = w.saturating_mul(10).saturating_add(ch[i] as u64 - '0' as u64);
+        any = true;
+        i += 1;
+    }
+    if any {
+        spec.width = Some(w);
+    }
+    if i < ch.len() && ch[i] == '.' {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': format precision is not in the v1 slice (registered gap)"
+        )));
+    }
+    if i < ch.len() {
+        match ch[i] {
+            'x' => spec.radix = Some(16),
+            'X' => {
+                spec.radix = Some(16);
+                spec.upper = true;
+            }
+            'b' => spec.radix = Some(2),
+            'o' => spec.radix = Some(8),
+            '?' => spec.debug = true,
+            other => {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': format type '{other}' is not in the v1 slice (registered gap)"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if i != ch.len() {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': unsupported format spec '{{:{s}}}'"
+        )));
+    }
+    Ok(spec)
+}
+
+/// Cluster 6 desugar (muse 44477/44585): rewrite every println!/
+/// format! in the fn body (post-order, so nested format strings are
+/// simplified first). `cur`/`cx` are unused in this step; the type
+/// map lands with the radix/width/Debug step.
+fn desugar_fmt(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    let _ = (cur, cx);
+    let locals = collect_locals(f);
+    desugar_fmt_stmts(&mut f.body, fname, &locals)
+}
+
+fn desugar_fmt_stmts(
+    stmts: &mut [Stmt],
+    fname: &str,
+    locals: &HashSet<String>,
+) -> RsaResult<()> {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                init: Some(e), ..
+            } => desugar_fmt_expr(e, fname, locals)?,
+            Stmt::Return(Some(e)) => desugar_fmt_expr(e, fname, locals)?,
+            Stmt::Expr(e) => desugar_fmt_expr(e, fname, locals)?,
+            Stmt::Assign { target, value } => {
+                desugar_fmt_expr(value, fname, locals)?;
+                match target {
+                    AssignTarget::Field { recv, .. } => {
+                        desugar_fmt_expr(recv, fname, locals)?
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        desugar_fmt_expr(recv, fname, locals)?;
+                        desugar_fmt_expr(idx, fname, locals)?;
+                    }
+                    AssignTarget::Deref(x) => desugar_fmt_expr(x, fname, locals)?,
+                    AssignTarget::Path(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn desugar_fmt_expr(e: &mut Expr, fname: &str, locals: &HashSet<String>) -> RsaResult<()> {
+    match e {
+        Expr::Call { func, args, .. } => {
+            desugar_fmt_expr(func, fname, locals)?;
+            for a in args.iter_mut() {
+                desugar_fmt_expr(a, fname, locals)?;
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            desugar_fmt_expr(recv, fname, locals)?;
+            for a in args.iter_mut() {
+                desugar_fmt_expr(a, fname, locals)?;
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } | Expr::Range(l, r) => {
+            desugar_fmt_expr(l, fname, locals)?;
+            desugar_fmt_expr(r, fname, locals)?;
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => {
+            desugar_fmt_expr(x, fname, locals)?;
+        }
+        Expr::Block(stmts) => desugar_fmt_stmts(stmts, fname, locals)?,
+        Expr::If { cond, then, els } => {
+            desugar_fmt_expr(cond, fname, locals)?;
+            desugar_fmt_stmts(then, fname, locals)?;
+            if let Some(els) = els {
+                desugar_fmt_expr(els, fname, locals)?;
+            }
+        }
+        Expr::While { cond, body } => {
+            desugar_fmt_expr(cond, fname, locals)?;
+            desugar_fmt_stmts(body, fname, locals)?;
+        }
+        Expr::For { iter, body, .. } => {
+            desugar_fmt_expr(iter, fname, locals)?;
+            desugar_fmt_stmts(body, fname, locals)?;
+        }
+        Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, locals)?,
+        Expr::Match { scrutinee, arms } => {
+            desugar_fmt_expr(scrutinee, fname, locals)?;
+            for arm in arms {
+                desugar_fmt_stmts(&mut arm.stmts, fname, locals)?;
+                if let Some(t) = arm.tail.as_mut() {
+                    desugar_fmt_expr(t, fname, locals)?;
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields.iter_mut() {
+                desugar_fmt_expr(v, fname, locals)?;
+            }
+        }
+        Expr::BuiltinPrint { name, args } => {
+            for a in args.iter_mut() {
+                desugar_fmt_expr(a, fname, locals)?;
+            }
+            if name == "println" || name == "format" {
+                let nm = name.clone();
+                let old_args = std::mem::take(args);
+                *e = rewrite_print(&nm, old_args, fname, locals)?;
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es.iter_mut() {
+                desugar_fmt_expr(x, fname, locals)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rewrite one println!/format! node: parse its fmt, resolve each
+/// placeholder to an argument, and rebuild it with a simplified fmt
+/// (plain `{}` only). A non-literal fmt is left for
+/// `lower_builtin_print` to reject with its own message. In this
+/// step any non-plain spec is a loud rejection; radix/width/Debug
+/// land in the next step.
+fn rewrite_print(
+    name: &str,
+    args: Vec<Expr>,
+    fname: &str,
+    locals: &HashSet<String>,
+) -> RsaResult<Expr> {
+    let fmt = match args.first() {
+        Some(Expr::Str(s)) => s.clone(),
+        _ => {
+            return Ok(Expr::BuiltinPrint {
+                name: name.to_string(),
+                args,
+            });
+        }
+    };
+    let segs = parse_fmt(&fmt, fname)?;
+    let rest = &args[1..];
+    let mut implicit: usize = 0;
+    let mut out_fmt = String::new();
+    let mut out_args: Vec<Expr> = Vec::new();
+    for seg in &segs {
+        match seg {
+            FmtSeg::Lit(text) => {
+                for c in text.chars() {
+                    if c == '{' || c == '}' {
+                        out_fmt.push_str("{}");
+                        out_args.push(Expr::Str(c.to_string()));
+                    } else {
+                        out_fmt.push(c);
+                    }
+                }
+            }
+            FmtSeg::Hole { arg, spec, raw } => {
+                if !spec.is_plain() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': format placeholder '{{{raw}}}' is not in the cluster 6 v1 slice yet (radix/width/Debug land in the next step)"
+                    )));
+                }
+                let resolved: Expr = match arg {
+                    FmtArgRef::Implicit => {
+                        let i = implicit;
+                        implicit += 1;
+                        match rest.get(i) {
+                            Some(a) => a.clone(),
+                            None => {
+                                return Err(RsaError::lower(format!(
+                                    "in fn '{fname}': not enough arguments for format string \"{fmt}\" (placeholder needs argument {i})"
+                                )));
+                            }
+                        }
+                    }
+                    FmtArgRef::Positional(n) => match rest.get(*n) {
+                        Some(a) => a.clone(),
+                        None => {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': format string \"{fmt}\" refers to argument {n}, but only {} were given"
+                                , rest.len()
+                            )));
+                        }
+                    },
+                    FmtArgRef::Named(nm) => {
+                        if !locals.contains(nm) {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': named format argument '{{{nm}}}' is not a local in scope"
+                            )));
+                        }
+                        Expr::Path(nm.clone())
+                    }
+                };
+                out_fmt.push_str("{}");
+                out_args.push(resolved);
+            }
+        }
+    }
+    let mut fmt_args: Vec<Expr> = Vec::with_capacity(out_args.len() + 1);
+    fmt_args.push(Expr::Str(out_fmt));
+    fmt_args.extend(out_args);
+    let inner = Expr::BuiltinPrint {
+        name: "format".to_string(),
+        args: fmt_args,
+    };
+    if name == "println" {
+        Ok(Expr::BuiltinPrint {
+            name: "println".to_string(),
+            args: vec![Expr::Str("{}".to_string()), inner],
+        })
+    } else {
+        Ok(inner)
+    }
+}
+
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
@@ -10843,6 +11328,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     // of a temp local and the value is evaluated exactly once.
     let mut f_owned = f.clone();
     hoist_str_views(&mut f_owned, cur, cx);
+    // Cluster 6 (muse 44477/44585): println!/format! desugar —
+    // build the string with format! first, then one println!("{}", built).
+    desugar_fmt(&mut f_owned, mangled, cur, cx)?;
     // Cluster 1 (muse 43632, clxvii): borrow/move check (E0382 /
     // E0505 / E0506 / E0502) on the hoisted body, before the borrow
     // desugar — it is the only pass that knows the split / collect /
@@ -12926,9 +13414,64 @@ mod tests {
     fn emits_minimal_main() {
         let sla = emit("fn main() { println!(\"hi\"); }");
         assert!(sla.contains("fn main() -> i32"), "{sla}");
-        assert!(sla.contains("println(\"hi\");"), "{sla}");
+        assert!(sla.contains("println(\"{}\", format(\"hi\"));"), "{sla}");
         assert!(sla.contains("return 0;"), "{sla}");
         assert!(sla.contains("@import \"sa_std/io/print.sai\""), "{sla}");
+    }
+
+    // Cluster 6 slice 1 (muse 44477/44585): println!/format! desugar —
+    // build with format! first, then one println!("{}", built).
+    #[test]
+    fn cluster6_println_wraps_format() {
+        let sla = emit("fn main() -> i32 { println!(\"outer={}\", 1); return 0; }");
+        assert!(
+            sla.contains("println(\"{}\", format(\"outer={}\", 1));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_escape_braces_become_args() {
+        let sla = emit("fn main() -> i32 { println!(\"{{}} {}\", 1); return 0; }");
+        assert!(
+            sla.contains("println(\"{}\", format(\"{}{} {}\", \"{\", \"}\", 1));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_named_and_positional_args() {
+        let sla = emit(
+            "fn main() -> i32 { let n = 4; println!(\"{n} {}\", 5); println!(\"{1} {0}\", \"a\", \"b\"); return 0; }",
+        );
+        assert!(
+            sla.contains("println(\"{}\", format(\"{} {}\", n, 5));"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("println(\"{}\", format(\"{} {}\", \"b\", \"a\"));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_format_value_position() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a={}\", 1); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"a={}\", 1);"), "{sla}");
+        assert!(
+            sla.contains("println(\"{}\", format(\"{}\", s));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_spec_rejected_in_slice1() {
+        let e = emit_err("fn main() -> i32 { println!(\"{:x}\", 255); return 0; }");
+        assert!(e.contains("not in the cluster 6 v1 slice"), "{e}");
+        let e = emit_err("fn main() -> i32 { println!(\"{} {}\", 1); return 0; }");
+        assert!(e.contains("not enough arguments"), "{e}");
     }
 
     #[test]
@@ -12968,7 +13511,7 @@ mod tests {
         assert!(sla.contains("fn fact(n: i32) -> i32"), "{sla}");
         assert!(sla.contains("if (n <= 1) {"), "{sla}");
         assert!(sla.contains("return (n * fact((n - 1)));"), "{sla}");
-        assert!(sla.contains("println(\"fact(10)={}\", f);"), "{sla}");
+        assert!(sla.contains("println(\"{}\", format(\"fact(10)={}\", f));"), "{sla}");
     }
 
     #[test]
@@ -12996,7 +13539,7 @@ mod tests {
         assert!(sla.contains("fn add(a: i32, b: i32) -> i32"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
         assert!(sla.contains("format(\"40+2={}\", s)"), "{sla}");
-        assert!(sla.contains("println(\"{}\", msg);"), "{sla}");
+        assert!(sla.contains("println(\"{}\", format(\"{}\", msg));"), "{sla}");
         assert!(sla.contains("return 3;"), "{sla}");
     }
 
@@ -13016,7 +13559,7 @@ mod tests {
         assert!(sla.contains("struct Point {"), "{sla}");
         assert!(sla.contains("Point { x: (p.x + 1), y: p.y }"), "{sla}");
         assert!(sla.contains("Point { x: 7, y: 2 }"), "{sla}");
-        assert!(sla.contains("println(\"a={} b={}\", p.x, p.y);"), "{sla}");
+        assert!(sla.contains("println(\"{}\", format(\"a={} b={}\", p.x, p.y));"), "{sla}");
     }
 
     #[test]
@@ -16188,8 +16731,8 @@ mod tests {
         // two uses: the region from the first println to the second
         // must be exactly the rebind (a trailing `!r;` after the
         // last use, before `return`, is fine).
-        let a = sla.find("println(\"a={}\", *r);").expect("first print");
-        let b = sla.find("println(\"b={}\", *r);").expect("second print");
+        let a = sla.find("println(\"{}\", format(\"a={}\", *r));").expect("first print");
+        let b = sla.find("println(\"{}\", format(\"b={}\", *r));").expect("second print");
         let between = &sla[a..b];
         assert!(between.contains("r = &y;"), "{sla}");
         assert!(!between.contains("!r;"), "{sla}");
