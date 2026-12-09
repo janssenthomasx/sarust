@@ -1,5 +1,5 @@
-// N06b negative: String::from("hi") construction. Expect .rsa: LOWER-REJECTED
-// (String::from unresolved -- no such item in scope).
+// N06b: `String::from("hi")` lowers to `format("hi")`
+// (D-IMPL-3, muse 42420): literal arg; prints hi.
 fn main() -> i32 {
     let s = String::from("hi");
     println!("{}", s);

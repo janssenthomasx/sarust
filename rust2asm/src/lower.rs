@@ -2916,6 +2916,10 @@ impl Cx {
                             self.uses_format = true;
                             self.uses_str = true;
                         }
+                        "String::from" => {
+                            self.uses_format = true;
+                            self.uses_str = true;
+                        }
                         _ => {}
                     }
                 }
@@ -3391,6 +3395,14 @@ fn expr_str_kind(
                 // `format("")`, a raw String — so a let-init from it
                 // proves the local Raw.
                 if p == "String::new" && args.is_empty() {
+                    return Some(StrKind::Raw);
+                }
+                // D-IMPL-3 (muse 42420): `String::from(x)` lowers to
+                // `format(...)`, a raw String — so a let-init from it
+                // proves the local Raw. Gated on arity only: an
+                // invalid argument is rejected by the lowering
+                // itself, so no kind escapes (same as `String::new`).
+                if p == "String::from" && args.len() == 1 {
                     return Some(StrKind::Raw);
                 }
                 if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
@@ -10651,6 +10663,65 @@ fn lower_expr(
                     }
                     return Ok("format(\"\")".to_string());
                 }
+                // D-IMPL-3 (muse 42420): `String::from(x)` lowers to
+                // `format("lit")` for a string literal, or
+                // `format("{}", v)` for a Str value (SLA form, no `!`
+                // — L2; probed: probes-n p_n06b_from_lit /
+                // p_n06b_from_str — both ran `hi`). `String` is not
+                // an in-crate item, so without this the call falls
+                // through to the unresolved-name error below.
+                if p == "String::from" {
+                    if args.len() != 1 {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `String::from()` takes exactly one argument"
+                        )));
+                    }
+                    let arg = &args[0];
+                    // Literal: embed in the format string itself
+                    // (the probed form). A literal containing `{` or
+                    // `}` would be read as a placeholder, so it is
+                    // loudly rejected: bind it to a `let` first and
+                    // pass `&s`. Escapes stay verbatim (the lexer
+                    // keeps them as source text, as for `Expr::Str`
+                    // emission elsewhere).
+                    if let Expr::Str(lit) = arg {
+                        if lit.contains('{') || lit.contains('}') {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': `String::from()` literal must not contain `{{` or `}}` (they would be read as format placeholders): bind the literal to a `let` first and pass `&s`"
+                            )));
+                        }
+                        return Ok(format!("format(\"{lit}\")"));
+                    }
+                    // Str value: a bare Str local, or `&raw` (borrow
+                    // of a raw String local) — the view is taken once,
+                    // no double evaluation (S05). A bare String value
+                    // is not a `&str` (Rust: `String::from` takes
+                    // `&str`), so it is loudly rejected, as is any
+                    // value with no proven string type. A computed Str
+                    // value (e.g. `s.trim()` inline) must be bound to
+                    // a `let` first — `str_view_expr` only takes a
+                    // proven view of a local.
+                    return match expr_str_kind(arg, local_strs, cur, cx) {
+                        Some(StrKind::Str) => {
+                            if !matches!(arg, Expr::Path(_) | Expr::Ref { .. }) {
+                                return Err(RsaError::lower(format!(
+                                    "in fn '{fname}': cannot pass a computed Str value to `String::from()` here: bind it to a `let` first (S05 view coercion needs a local to take the view of)"
+                                )));
+                            }
+                            let view = str_view_expr(
+                                arg, StrKind::Str, in_main, fname, ret_ty, cur, locals,
+                                local_strs, cx,
+                            )?;
+                            Ok(format!("format(\"{{}}\", {view})"))
+                        }
+                        Some(StrKind::Raw) => Err(RsaError::lower(format!(
+                            "in fn '{fname}': `String::from()` takes a `&str`: pass a string literal, a `&str` value, or `&s` (a bare String value needs `&`)"
+                        ))),
+                        None => Err(RsaError::lower(format!(
+                            "in fn '{fname}': `String::from()` argument has no proven string type (pass a string literal, a `&str` value, or `&s`)"
+                        ))),
+                    }
+                }
                 // Enum variant construction (`Shape::Circle(5)`).
                 // S06 fix (muse 35183): payload types route through
                 // lower_args, so a raw String payload of a String
@@ -13635,6 +13706,111 @@ mod tests {
         // the workaround is to bind to a let first (minim m6).
         let f = parse_source(
             "fn main() -> i32 { let s: String = String::new(); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("cannot pass a computed String value"),
+            "{e}"
+        );
+    }
+
+    // --- D-IMPL-3 (muse 42420): `String::from(x)` (N06b) ---
+
+    #[test]
+    fn emits_string_from_lit_via_format() {
+        let sla = emit(
+            "fn main() -> i32 { let s = String::from(\"hi\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let s = format(\"hi\");"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_string_from_str_via_format() {
+        // `t` is Str (trim result), so `String::from(t)` takes the
+        // Str value directly: `format("{}", t)`.
+        let sla = emit(
+            "fn main() -> i32 { let mut s = String::from(\"hi\"); let t = s.trim(); let u = String::from(t); println!(\"{}\", u); return 0; }",
+        );
+        assert!(sla.contains("let u = format(\"{}\", t);"), "{sla}");
+    }
+
+    #[test]
+    fn emits_string_from_ref_via_format() {
+        // `&s` of a raw String local takes the Str view once.
+        let sla = emit(
+            "fn main() -> i32 { let s = String::from(\"hi\"); let u = String::from(&s); println!(\"{}\", u); return 0; }",
+        );
+        assert!(
+            sla.contains(
+                "let u = format(\"{}\", Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) });"
+            ),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_from_two_args() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = String::from(\"a\", \"b\"); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("`String::from()` takes exactly one argument"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_from_brace_literal() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = String::from(\"a{b}\"); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("must not contain `{` or `}`"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_from_bare_string() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = String::from(\"hi\"); let u = String::from(s); println!(\"{}\", u); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("takes a `&str`"), "{e}");
+    }
+
+    #[test]
+    fn rejects_string_from_int_arg() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = String::from(42); println!(\"{}\", s); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("no proven string type"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn rejects_string_from_annotated_let() {
+        // N06b-L1 (= N06a-L1): the H2 hoist only fires for direct
+        // format! calls, so an annotated String let-init from
+        // String::from(...) reaches the Str coercion site un-hoisted
+        // and is loudly rejected; the workaround is to bind to a let
+        // first (minim m10).
+        let f = parse_source(
+            "fn main() -> i32 { let s: String = String::from(\"hi\"); println!(\"{}\", s); return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
