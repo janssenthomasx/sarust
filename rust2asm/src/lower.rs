@@ -121,26 +121,31 @@ const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<
 /// `sla_string_index_of` and cuts the parts with `str_slice` (the
 /// `p_split_pure` shape from the D-IMPL-4 prep, probed on the current
 /// SLA head: `"a::b"` by `"::"` -> `[a, b]`, empty input / leading /
-/// trailing separators all correct). Its parts are SHARED VIEWS into
-/// the receiver (`str_slice`), unlike the single-rune helper's owned
-/// buffers — the two arms are kept deliberately (muse 43115: the
-/// single-rune form keeps its landed owned-element arm), so a caller
-/// that mutates the receiver after splitting must not assume the parts
-/// are copies (see the `split_then_mutate_*` probes in dimpl4g1).
+/// trailing separators all correct). D-IMPL-4-G1-R1 (muse 43196):
+/// its parts are OWNED COPIES, same shape as the single-rune arm —
+/// each `str_slice` is wrapped in `str_concat` with an empty view
+/// (`str_concat` returns a fresh owned buffer, probed: dimpl4g1r1
+/// `p_r1_owned_copy`, 4/4 `a|b|n=2|` after a receiver rebind), so
+/// mutating the receiver after splitting cannot corrupt the parts.
+/// The shared-view form stays deferred until the G3 borrow
+/// registration lands (split's parts must first be registered as a
+/// borrow of the receiver).
 /// Empty separators never reach this helper (G2 rejects them at
 /// lowering time), so `sep.len >= 1` and `start` strictly advances —
 /// no infinite loop. Needs the wrap/string.sla import
-/// (`uses_str_wrap`) plus the str import (`str_slice`).
+/// (`uses_str_wrap`) plus the str import (`str_slice` / `str_concat`).
 const SPLIT_HELPER_MULTI: &str = r#"fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
+    let __split_empty = format("");
+    let __split_empty_str: Str = Str { ptr: STR_PTR(__split_empty) as u64, len: STR_LEN(__split_empty) };
     let start: u64 = 0;
     while true {
         let idx = sla_string_index_of(s.ptr as ptr, s.len, sep.ptr as ptr, sep.len, start);
         if idx < 0 {
-            parts.push(str_slice(s, start, s.len));
+            parts.push(str_concat(__split_empty_str, str_slice(s, start, s.len)));
             return parts;
         };
-        parts.push(str_slice(s, start, idx as u64));
+        parts.push(str_concat(__split_empty_str, str_slice(s, start, idx as u64)));
         start = idx as u64 + sep.len;
     }
     return parts;
@@ -14091,6 +14096,22 @@ mod tests {
         assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect_multi(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\"::\") as u64, len: STR_LEN(\"::\") });"), "{sla}");
         assert!(sla.contains("fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
         assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_multichar_parts_as_owned_copies() {
+        // D-IMPL-4-G1-R1 (muse 43196): the multi-rune helper must push
+        // owned copies, same shape as the single-rune arm — a bare
+        // `str_slice` view dangles after a receiver rebind (g1k, G1
+        // R1). Each part is `str_concat` of an empty view with the
+        // slice, and `str_concat` returns a fresh owned buffer.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a::b\"); let parts: Vec<&str> = s.split(\"::\").collect(); println!(\"{}\", parts[1]); return 0; }",
+        );
+        assert!(sla.contains("parts.push(str_concat(__split_empty_str, str_slice(s, start, s.len)))"), "{sla}");
+        assert!(sla.contains("parts.push(str_concat(__split_empty_str, str_slice(s, start, idx as u64)))"), "{sla}");
+        assert!(sla.contains("let __split_empty_str: Str = Str { ptr: STR_PTR(__split_empty) as u64, len: STR_LEN(__split_empty) };"), "{sla}");
+        assert!(!sla.contains("parts.push(str_slice(s,"), "{sla}");
     }
 
     #[test]
