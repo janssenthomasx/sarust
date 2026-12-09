@@ -47,7 +47,7 @@
 //!   accepted by SLA too (probe_stmt.sla, rc=0), so `f()?;` needs no
 //!   special statement form.
 
-use crate::ast::{AssignTarget, EnumVariant, Expr, File, FnItem, Item, Pattern, Stmt, Vis};
+use crate::ast::{AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis};
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
 use std::collections::{HashMap, HashSet};
@@ -4607,7 +4607,8 @@ fn lower_expr_ret(
                 "match {} {{\n",
                 lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             );
-            for arm in arms {
+            let arms = expand_wildcard_arms(arms, cur, cx, fname)?;
+            for arm in &arms {
                 s.push_str("    ");
                 s.push_str(&lower_pattern(&arm.pattern, cur, cx, fname)?);
                 s.push_str(" => { ");
@@ -12328,7 +12329,8 @@ fn lower_expr(
                 "match {} {{\n",
                 lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
             );
-            for arm in arms {
+            let arms = expand_wildcard_arms(arms, cur, cx, fname)?;
+            for arm in &arms {
                 s.push_str("    ");
                 s.push_str(&lower_pattern(&arm.pattern, cur, cx, fname)?);
                 s.push_str(" => { ");
@@ -12570,6 +12572,136 @@ fn lower_struct_lit(
     }
     s.push_str(" }");
     Ok(s)
+}
+
+/// Cluster 4 (muse 44191): expand a `_` arm into explicit arms for the
+/// variants it covers. SLA's match parser has no wildcard arm form
+/// (`parse_enum_pattern` only accepts a variant head), so a verbatim `_`
+/// fails `sla build-exe` with a syntax error. The expansion preserves
+/// semantics: typeck has already proved the match exhaustive (E0004,
+/// via the moveck check in the emit pipeline), so the `_` arm covers
+/// exactly the variants no earlier arm covers; arms after it are
+/// unreachable in Rust and are dropped. Payload variants take unused
+/// `__wild` bindings (probed: SLA accepts an unused binding, and
+/// `Err(__wild)` builds and runs). When the scrutinee's enum cannot be
+/// determined from the sibling arms (a wildcard-only match, or a bare
+/// user-enum variant), this rejects loudly instead of emitting
+/// unparseable SLA.
+fn expand_wildcard_arms(
+    arms: &[MatchArm],
+    cur: &[String],
+    cx: &Cx,
+    fname: &str,
+) -> RsaResult<Vec<MatchArm>> {
+    let Some(wild_idx) = arms
+        .iter()
+        .position(|a| matches!(a.pattern, Pattern::Wildcard))
+    else {
+        return Ok(arms.to_vec());
+    };
+    // The enum is determined from the sibling variant arms before the
+    // wildcard (arms after it are unreachable). Bare `Some`/`None` mean
+    // Option, bare `Ok`/`Err` mean Result, a qualified `T::V` resolves
+    // through `Cx::enum_variants`.
+    let mut covered: Vec<String> = Vec::new();
+    // (path prefix for emitted arms, variant list as (name, payload arity))
+    let mut found: Option<(String, Vec<(String, usize)>)> = None;
+    for arm in &arms[..wild_idx] {
+        let Pattern::Variant { path, .. } = &arm.pattern else {
+            continue;
+        };
+        let bare = path.rsplit("::").next().unwrap_or(path).to_string();
+        covered.push(bare.clone());
+        if found.is_some() {
+            continue;
+        }
+        found = Some(match bare.as_str() {
+            "Some" | "None" => (
+                String::new(),
+                vec![("Some".to_string(), 1), ("None".to_string(), 0)],
+            ),
+            "Ok" | "Err" => (
+                String::new(),
+                vec![("Ok".to_string(), 1), ("Err".to_string(), 1)],
+            ),
+            _ => {
+                if let Some((ty_path, _)) = path.rsplit_once("::") {
+                    // Qualified builtin spellings (`Option::Some`,
+                    // `Result::Err`) resolve the same way as the bare
+                    // ones; anything else goes through the crate enum
+                    // table.
+                    if ty_path == "Option" {
+                        (
+                            String::new(),
+                            vec![("Some".to_string(), 1), ("None".to_string(), 0)],
+                        )
+                    } else if ty_path == "Result" {
+                        (
+                            String::new(),
+                            vec![("Ok".to_string(), 1), ("Err".to_string(), 1)],
+                        )
+                    } else {
+                        match cx.enum_variants(cur, ty_path) {
+                            Some(vs) => (
+                                ty_path.to_string(),
+                                vs.into_iter().map(|(n, p)| (n, p.len())).collect(),
+                            ),
+                            None => {
+                                return Err(RsaError::lower(format!(
+                                    "in fn '{fname}': match pattern '{path}' names an unknown enum; cannot expand the `_` arm"
+                                )))
+                            }
+                        }
+                    }
+                } else {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': match pattern '{path}' is a bare user-enum variant; cannot expand the `_` arm (qualify it as `Enum::{bare}`)"
+                    )));
+                }
+            }
+        });
+    }
+    let Some((prefix, variants)) = found else {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': a `_` arm with no sibling variant arm cannot be expanded: the scrutinee's enum is not known at lowering (write the variants out explicitly)"
+        )));
+    };
+    // Every sibling arm must belong to the determined enum; a mixed
+    // match is an invalid program typeck should have caught.
+    for c in &covered {
+        if !variants.iter().any(|(n, _)| n == c) {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': match arm '{c}' is not a variant of the enum the `_` arm expands over; cannot expand the `_` arm"
+            )));
+        }
+    }
+    let wild = &arms[wild_idx];
+    let mut out: Vec<MatchArm> = arms[..wild_idx].to_vec();
+    for (vname, arity) in &variants {
+        if covered.iter().any(|c| c == vname) {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            vname.clone()
+        } else {
+            format!("{prefix}::{vname}")
+        };
+        let bindings = (0..*arity)
+            .map(|i| {
+                if i == 0 {
+                    "__wild".to_string()
+                } else {
+                    format!("__wild_{i}")
+                }
+            })
+            .collect();
+        out.push(MatchArm {
+            pattern: Pattern::Variant { path, bindings },
+            stmts: wild.stmts.clone(),
+            tail: wild.tail.clone(),
+        });
+    }
+    Ok(out)
 }
 
 fn lower_pattern(p: &Pattern, cur: &[String], cx: &Cx, fname: &str) -> RsaResult<String> {
@@ -12854,6 +12986,66 @@ mod tests {
         assert!(sla.contains("fn halve(x: i32) -> Result<i32, i32>"), "{sla}");
         assert!(sla.contains("Ok(v) => { v },"), "{sla}");
         assert!(sla.contains("Err(e) => { (0 - e) },"), "{sla}");
+    }
+
+    #[test]
+    fn expands_option_wildcard_arm_to_none() {
+        // Cluster 4 (muse 44191): a `_` arm on Option expands to the
+        // uncovered variant; no verbatim `_` reaches the .sla.
+        let sla = emit(
+            "fn main() -> i32 { let o: Option<i32> = Some(3); match o { Some(v) => { println!(\"{}\", v); }, _ => { println!(\"other\"); } } return 0; }",
+        );
+        assert!(sla.contains("Some(v) => {"), "{sla}");
+        assert!(sla.contains("None => {"), "{sla}");
+        assert!(!sla.contains("_ =>"), "{sla}");
+    }
+
+    #[test]
+    fn expands_result_wildcard_arm_with_unused_binding() {
+        // Cluster 4 (muse 44191): a payload variant the `_` arm covers
+        // takes an unused `__wild` binding; the value position goes
+        // through lower_expr_ret.
+        let sla = emit(
+            "fn halve(x: i32) -> Result<i32, i32> { if x == 0 { return Err(1); } else { return Ok(x / 2); } }\nfn describe(r: Result<i32, i32>) -> i32 { return match r { Ok(v) => v, _ => 0, }; }\nfn main() -> i32 { return 0; }",
+        );
+        assert!(sla.contains("Ok(v) => { v },"), "{sla}");
+        assert!(sla.contains("Err(__wild) => { 0 },"), "{sla}");
+        assert!(!sla.contains("_ =>"), "{sla}");
+    }
+
+    #[test]
+    fn expands_user_enum_wildcard_arm() {
+        // Cluster 4 (muse 44191): a `_` arm on a user enum expands to
+        // every uncovered variant, with one `__wild` binding per
+        // payload slot; arms after the wildcard are unreachable and
+        // are dropped.
+        let sla = emit(
+            "enum E { A(i32), B, C(i32, i32) }\nfn main() -> i32 { let e = E::A(5); match e { E::A(x) => { println!(\"{}\", x); }, _ => { println!(\"other\"); }, E::B => { println!(\"b\"); } } return 0; }",
+        );
+        assert!(sla.contains("E::A(x) => {"), "{sla}");
+        assert!(sla.contains("E::B => {"), "{sla}");
+        assert!(sla.contains("E::C(__wild, __wild_1) => {"), "{sla}");
+        assert!(!sla.contains("_ =>"), "{sla}");
+        // The E::B arm after the wildcard is unreachable: it appears
+        // exactly once, as the expansion of `_`, not twice.
+        assert_eq!(sla.matches("E::B =>").count(), 1, "{sla}");
+    }
+
+    #[test]
+    fn rejects_wildcard_only_match() {
+        // Cluster 4 (muse 44191): a `_` arm with no sibling variant
+        // arm cannot be expanded — the scrutinee's enum is not known
+        // at lowering — so it rejects loudly instead of emitting
+        // unparseable SLA.
+        let f = parse_source(
+            "fn main() -> i32 { let o: Option<i32> = Some(3); match o { _ => { println!(\"x\"); } } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(
+            e.to_string().contains("cannot be expanded"),
+            "{e}"
+        );
     }
 
     #[test]

@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let r: Result<i32, i32> = Ok(1);
+    match r {
+        Ok(v) => { println!("{}", v); }
+    }
+    return 0;
+}

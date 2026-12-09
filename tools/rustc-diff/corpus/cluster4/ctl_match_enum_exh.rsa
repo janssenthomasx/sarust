@@ -1,0 +1,9 @@
+enum E { A, B }
+fn main() -> i32 {
+    let e = E::B;
+    match e {
+        E::A => { println!("a"); },
+        E::B => { println!("b"); }
+    }
+    return 0;
+}

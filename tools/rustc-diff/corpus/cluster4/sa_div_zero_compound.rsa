@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let mut x = 10;
+    x /= 0;
+    println!("{}", x);
+    return 0;
+}

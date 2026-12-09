@@ -1,0 +1,7 @@
+fn f() -> i32 {
+    let x = 1;
+}
+fn main() -> i32 {
+    println!("{}", f());
+    return 0;
+}

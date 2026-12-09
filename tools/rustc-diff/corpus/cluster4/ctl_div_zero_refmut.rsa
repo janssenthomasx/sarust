@@ -1,0 +1,10 @@
+fn set(x: &mut i32) {
+    *x = 5;
+}
+fn main() -> i32 {
+    let mut d = 0;
+    set(&mut d);
+    let y = 10 / d;
+    println!("{}", y);
+    return 0;
+}

@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let r: Result<i32, i32> = Err(7);
+    match r {
+        Ok(v) => { println!("{}", v); },
+        Err(e) => { println!("{}", e); }
+    }
+    return 0;
+}

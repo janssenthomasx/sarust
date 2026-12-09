@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let o: Option<i32> = Some(3);
+    match o {
+        Some(v) => { println!("{}", v); },
+        _ => { println!("other"); }
+    }
+    return 0;
+}

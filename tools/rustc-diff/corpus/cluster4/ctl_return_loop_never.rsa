@@ -1,0 +1,8 @@
+fn f() -> i32 {
+    loop {
+    }
+}
+fn main() -> i32 {
+    println!("{}", 7);
+    return 0;
+}

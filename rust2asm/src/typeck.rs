@@ -57,8 +57,32 @@
 //! * a `Range` value never unifies against an annotation (it is
 //!   opaque here); a range whose bounds are both literals is
 //!   range-checked against the default `i32`.
+//!
+//! Cluster 4 (muse 44191, clxvii): exhaustiveness / return paths /
+//! const-eval (Hark retest A6 x3, 3 probes):
+//! * E0004 — a `match` on a known enum (`Option` / `Result` / a user
+//!   enum) that leaves a variant uncovered and has no `_` arm;
+//! * E0317 — a fn whose body ends in an `if` without `else` while its
+//!   return type is not `()`; any other fall off the end is E0308.
+//!   The parser rejects bare tail expressions, so a value can only
+//!   leave a fn through `return` (or a diverging tail: `loop {}`,
+//!   an if/match whose branches all return);
+//! * unconditional-panic — `/` / `%` whose divisor is a constant
+//!   zero: a literal `0`, a folded literal (`1 - 1`), or a local
+//!   `let`-bound to a constant zero (including through a copy
+//!   `let e = d` or an annotated `let d: i32 = 0`). Zero knowledge is
+//!   flow-joined at branches (AND-join: a local is known-zero after
+//!   a conditional only if it is zero on every path through it);
+//!   an assignment or a `&mut` borrow clears it.
+//!
+//! Registered v1 gaps (cluster 4, documented, not silent accepts of
+//! the 3): zero is not tracked through a `Deref` assignment
+//! (`*r = 0`), through a call return, or through a `const` item
+//! (the AST carries no const value); exhaustiveness only covers
+//! `Option` / `Result` / user enums — literal and `bool` patterns
+//! are rejected by the parser, so they never reach this checker.
 
-use crate::ast::{AssignTarget, Expr, FnItem, Pattern, Stmt};
+use crate::ast::{AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt};
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
 use std::collections::HashMap;
@@ -449,6 +473,12 @@ fn check_compat(actual: &Ty, expected: &Ty) -> Result<(), String> {
 
 pub(crate) struct TyCk<'a> {
     scopes: Vec<HashMap<String, Ty>>,
+    /// Cluster 4: locals currently known to hold the integer 0, per
+    /// scope (parallel to `scopes`): `true` means known-zero, `false`
+    /// means known-not-zero (a shadowed or reassigned binding).
+    /// Absent means unknown. Never an error on its own — it only
+    /// feeds the `/` / `%` const-zero check.
+    zero: Vec<HashMap<String, bool>>,
     cur: &'a [String],
     cx: &'a Cx,
     ret_ty: Ty,
@@ -458,6 +488,7 @@ impl<'a> TyCk<'a> {
     pub(crate) fn new(f: &FnItem, cur: &'a [String], cx: &'a Cx) -> Self {
         let mut ck = TyCk {
             scopes: vec![HashMap::new()],
+            zero: vec![HashMap::new()],
             cur,
             cx,
             ret_ty: f
@@ -488,10 +519,51 @@ impl<'a> TyCk<'a> {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.zero.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.zero.pop();
+    }
+
+    /// Is `name` a local currently known to hold the integer 0?
+    /// The innermost scope that mentions the name decides (so a
+    /// shadowing `let d = 1;` hides an outer zero `d`).
+    fn is_zero_local(&self, name: &str) -> bool {
+        self.zero
+            .iter()
+            .rev()
+            .find_map(|m| m.get(name).copied())
+            .unwrap_or(false)
+    }
+
+    /// Record whether the local `name` currently holds the integer
+    /// 0, in the scope that declares it (parallel to `scopes`).
+    /// Cluster 4: const-zero tracking for `/` / `%`.
+    fn set_zero(&mut self, name: &str, is_zero: bool) {
+        let idx = self
+            .scopes
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .unwrap_or_else(|| self.scopes.len().saturating_sub(1));
+        if let Some(m) = self.zero.get_mut(idx) {
+            m.insert(name.to_string(), is_zero);
+        }
+    }
+
+    /// Is `e` a constant zero: a literal `0`, a unary `-` of one, a
+    /// cast of one, a local known to hold 0, or an expression whose
+    /// inferred type is a folded `IntLit` 0 (`1 - 1`)? Anything else
+    /// is not known-zero — never an error.
+    fn is_const_zero(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int(s) => parse_int_lit(s).1 == Some(0),
+            Expr::Unary(op, x) if op == "-" => self.is_const_zero(x),
+            Expr::Cast(inner, _) => self.is_const_zero(inner),
+            Expr::Path(n) => self.is_zero_local(n),
+            _ => matches!(self.infer(e), Ty::IntLit { value: Some(0) }),
+        }
     }
 
     fn err(&self, msg: String) -> RsaError {
@@ -599,7 +671,26 @@ impl<'a> TyCk<'a> {
             },
             Expr::Char(_) => Ty::Char,
             Expr::Bool(_) => Ty::Bool,
-            Expr::Path(n) => self.lookup(n),
+            Expr::Path(n) => {
+                let t = self.lookup(n);
+                if !matches!(t, Ty::Unknown) {
+                    return t;
+                }
+                // Cluster 4: a bare unit-variant path (`E::A`) - the
+                // value's type is the enum (same rule as moveck's
+                // constructor-call typing). Without this, `let e =
+                // E::A;` leaves `e` Unknown and the E0004 check
+                // cannot see the scrutinee type.
+                match n.rsplit_once("::") {
+                    Some((ty, _)) if self.cx.is_struct_or_enum(self.cur, ty) => {
+                        Ty::Named {
+                            def_mod: self.cx.struct_def_module(self.cur, ty),
+                            name: norm_ty(ty),
+                        }
+                    }
+                    _ => Ty::Unknown,
+                }
+            }
             Expr::Field { recv, name } => {
                 let rt = self.infer(recv);
                 self.field_ty(&rt, name)
@@ -912,6 +1003,68 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
+    /// Cluster 4: a fn whose return type is not `()` must not fall
+    /// off the end of its body (rustc E0308), and a trailing `if`
+    /// without `else` is the specific E0317 case. The subset parser
+    /// rejects bare tail expressions, so a value can only leave a fn
+    /// through `return` (or a diverging tail: `loop {}`, an if/match
+    /// whose branches all return).
+    fn check_fn_tail(&self, f: &FnItem) -> RsaResult<()> {
+        if matches!(self.ret_ty, Ty::Unit | Ty::Unknown) {
+            return Ok(());
+        }
+        if stmt_list_returns(&f.body) {
+            return Ok(());
+        }
+        match f.body.last() {
+            Some(Stmt::Expr(e)) if tail_bare_if(e) => Err(self.err(
+                "`if` may be missing an `else` clause (rustc E0317)".to_string(),
+            )),
+            _ => Err(self.err(format!(
+                "mismatched types: expected `{}`, found `()` (rustc E0308)",
+                ty_display(&self.ret_ty)
+            ))),
+        }
+    }
+
+    /// Cluster 4: `match` exhaustiveness (rustc E0004). Only runs
+    /// when the scrutinee type is a known enum (`Option` / `Result`
+    /// builtins, or a user enum in the crate); any other type
+    /// (including `Unknown`) is not a claim. A `_` arm covers all.
+    fn check_exhaustive(&self, st: &Ty, arms: &[MatchArm]) -> RsaResult<()> {
+        let expected: Vec<String> = match strip_ref(st) {
+            Ty::Option(_) => vec!["Some".to_string(), "None".to_string()],
+            Ty::Result(_, _) => vec!["Ok".to_string(), "Err".to_string()],
+            Ty::Named { name, .. } => {
+                let base = split_generic(name)
+                    .map(|(b, _)| b)
+                    .unwrap_or_else(|| name.clone());
+                let Some(vs) = self.cx.enum_variants(self.cur, &base) else {
+                    return Ok(());
+                };
+                vs.into_iter().map(|(n, _)| n).collect()
+            }
+            _ => return Ok(()),
+        };
+        let mut covered: Vec<String> = Vec::new();
+        for arm in arms {
+            match &arm.pattern {
+                Pattern::Wildcard => return Ok(()),
+                Pattern::Variant { path, .. } => {
+                    covered.push(path.rsplit("::").next().unwrap_or(path).to_string());
+                }
+            }
+        }
+        for v in &expected {
+            if !covered.iter().any(|c| c == v) {
+                return Err(self.err(format!(
+                    "non-exhaustive patterns: `{v}` not covered (rustc E0004)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Check one expression against an expected type, for `let` /
     /// argument / return / assignment positions.
     fn check_against(&self, e: &Expr, expected: &Ty) -> RsaResult<()> {
@@ -977,10 +1130,21 @@ impl<'a> TyCk<'a> {
                                 self.declare(name.clone(), self.infer(e));
                             }
                         }
+                        // Cluster 4: record whether this binding
+                        // holds the constant zero (for `/` / `%`).
+                        // The initializer refers to the OUTER binding
+                        // of the same name, so this runs after
+                        // `declare` but reads the outer fact: the
+                        // zero maps do not gain the new binding
+                        // until this call.
+                        let z = self.is_const_zero(e);
+                        self.set_zero(name, z);
                     } else if let Some(t) = ty {
                         self.declare(name.clone(), parse_ty_str(t, self.cur, self.cx));
+                        self.set_zero(name, false);
                     } else {
                         self.declare(name.clone(), Ty::Unknown);
+                        self.set_zero(name, false);
                     }
                 }
                 Stmt::Return(e) => {
@@ -999,6 +1163,15 @@ impl<'a> TyCk<'a> {
                 Stmt::Assign { target, value } => {
                     self.walk_expr(value)?;
                     self.walk_target(target)?;
+                    if let AssignTarget::Path(n) = target {
+                        // Cluster 4: the assigned value decides the
+                        // new zero fact (`d = 0` re-arms it,
+                        // `d = 2` clears it). This runs after the
+                        // value walk, so a `10 / d` inside the value
+                        // still sees the old fact.
+                        let z = self.is_const_zero(value);
+                        self.set_zero(n, z);
+                    }
                     let target_ty = self.target_ty(target);
                     self.check_against(value, &target_ty)?;
                 }
@@ -1186,7 +1359,23 @@ impl<'a> TyCk<'a> {
                         return Ok(());
                     }
                 }
-                self.check_int_operands(&lt, &rt)
+                self.check_int_operands(&lt, &rt)?;
+                // Cluster 4: a constant-zero divisor is
+                // unconditional-panic in rustc (deny by default) —
+                // `10 / 0`, `10 / d` with `let d = 0`, `10 / (1 - 1)`.
+                // The type check runs first so a mistyped division
+                // still reports E0308, as rustc does.
+                if (op == "/" || op == "%") && self.is_const_zero(r) {
+                    let what = if op == "/" {
+                        "attempt to divide by zero"
+                    } else {
+                        "attempt to calculate the remainder with a divisor of zero"
+                    };
+                    return Err(self.err(format!(
+                        "{what} (rustc: this operation will panic at runtime)"
+                    )));
+                }
+                Ok(())
             }
             "<<" | ">>" => self.check_int_operands(&lt, &rt),
             "&" | "|" | "^" => {
@@ -1316,10 +1505,20 @@ impl<'a> TyCk<'a> {
                 self.walk_expr(idx)?;
                 self.check_index(recv, idx)
             }
-            Expr::Ref { inner, .. }
-            | Expr::Deref(inner)
-            | Expr::Cast(inner, _)
-            | Expr::Try(inner) => self.walk_expr(inner),
+            Expr::Ref { mutable, inner } => {
+                // Cluster 4: a `&mut` borrow hands the binding out
+                // — its value may change, so any zero knowledge
+                // about it ends here.
+                if *mutable {
+                    if let Expr::Path(n) = inner.as_ref() {
+                        self.set_zero(n, false);
+                    }
+                }
+                self.walk_expr(inner)
+            }
+            Expr::Deref(inner) | Expr::Cast(inner, _) | Expr::Try(inner) => {
+                self.walk_expr(inner)
+            }
             Expr::Unary(op, inner) => {
                 self.walk_expr(inner)?;
                 let it = self.infer(inner);
@@ -1369,43 +1568,79 @@ impl<'a> TyCk<'a> {
                 self.walk_expr(cond)?;
                 let ct = self.infer(cond);
                 check_compat(&ct, &Ty::Bool).map_err(|m| self.err(m))?;
+                // Cluster 4: zero knowledge is AND-joined across
+                // the branches — a local is known-zero after the
+                // `if` only if it is zero on every path through it
+                // (the `else`-less case also includes the path that
+                // skips the `then` block; the `else` case joins the
+                // two branch ends only).
+                let before = self.zero.clone();
                 self.push_scope();
                 let r = self.walk_stmts(then);
                 self.pop_scope();
                 r?;
-                if let Some(e) = els {
-                    self.walk_expr(e)?;
-                }
+                let then_end = self.zero.clone();
+                let merged = match els {
+                    Some(e) => {
+                        self.zero = before.clone();
+                        self.walk_expr(e)?;
+                        join_zero(&then_end, &self.zero)
+                    }
+                    None => join_zero(&before, &then_end),
+                };
+                self.zero = merged;
                 Ok(())
             }
             Expr::Loop(body) => {
+                // Cluster 4: the body may run any number of times
+                // and break out early, so only zero facts true both
+                // before the loop and at the end of its body survive.
+                let before = self.zero.clone();
                 self.push_scope();
                 let r = self.walk_stmts(body);
                 self.pop_scope();
-                r
+                r?;
+                self.zero = join_zero(&before, &self.zero);
+                Ok(())
             }
             Expr::While { cond, body } => {
                 self.walk_expr(cond)?;
                 let ct = self.infer(cond);
                 check_compat(&ct, &Ty::Bool).map_err(|m| self.err(m))?;
+                // Cluster 4: the body may run zero times — see the
+                // `loop` arm.
+                let before = self.zero.clone();
                 self.push_scope();
                 let r = self.walk_stmts(body);
                 self.pop_scope();
-                r
+                r?;
+                self.zero = join_zero(&before, &self.zero);
+                Ok(())
             }
             Expr::For { var, iter, body } => {
                 self.walk_expr(iter)?;
                 let vt = self.for_var_ty(iter);
+                // Cluster 4: the body may run zero times — see the
+                // `loop` arm.
+                let before = self.zero.clone();
                 self.push_scope();
                 self.declare(var.clone(), vt);
                 let r = self.walk_stmts(body);
                 self.pop_scope();
-                r
+                r?;
+                self.zero = join_zero(&before, &self.zero);
+                Ok(())
             }
             Expr::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee)?;
                 let st = self.infer(scrutinee);
+                // Cluster 4: each arm starts from the same zero
+                // facts, and only facts true at the end of EVERY
+                // arm survive (exactly one arm runs).
+                let before = self.zero.clone();
+                let mut merged: Option<Vec<HashMap<String, bool>>> = None;
                 for arm in arms {
+                    self.zero = before.clone();
                     self.push_scope();
                     if let Pattern::Variant { path, bindings } = &arm.pattern {
                         let variant = path.rsplit("::").next().unwrap_or(path);
@@ -1436,8 +1671,15 @@ impl<'a> TyCk<'a> {
                         self.walk_expr(t)?;
                     }
                     self.pop_scope();
+                    merged = Some(match merged {
+                        Some(m) => join_zero(&m, &self.zero),
+                        None => self.zero.clone(),
+                    });
                 }
-                Ok(())
+                if let Some(m) = merged {
+                    self.zero = m;
+                }
+                self.check_exhaustive(&st, arms)
             }
             Expr::StructLit { fields, .. } => {
                 for (_, v) in fields {
@@ -1465,10 +1707,123 @@ impl<'a> TyCk<'a> {
 /// out of range / E0616 / E0106) for one function. Called from
 /// `moveck::check_fn` after `check_mutability` and before the
 /// borrow/move dataflow check, on the hoisted body.
+/// Cluster 4 (muse 44191): also the E0004 exhaustiveness check, the
+/// E0317 / E0308 missing-return check, and the unconditional-panic
+/// const-zero division check (see the module docs).
 pub(crate) fn check_types(f: &FnItem, cur: &[String], cx: &Cx) -> RsaResult<()> {
     let mut ck = TyCk::new(f, cur, cx);
     ck.check_signature(f)?;
-    ck.walk_stmts(&f.body)
+    ck.walk_stmts(&f.body)?;
+    // Cluster 4: the fn must not fall off the end when its return
+    // type is not `()` (E0317 for a trailing `if` without `else`,
+    // E0308 otherwise).
+    ck.check_fn_tail(f)
+}
+
+/// Cluster 4: AND-join of zero knowledge across branches — a local
+/// is known-zero after a conditional only if it is zero at the end
+/// of every path through it. Names absent from a side count as
+/// not-zero. Both sides have the same scope depth (push/pop are
+/// balanced inside a branch).
+fn join_zero(
+    a: &[HashMap<String, bool>],
+    b: &[HashMap<String, bool>],
+) -> Vec<HashMap<String, bool>> {
+    a.iter()
+        .zip(b.iter())
+        .map(|(ma, mb)| {
+            let mut m = HashMap::new();
+            for (k, va) in ma {
+                if *va && mb.get(k).copied().unwrap_or(false) {
+                    m.insert(k.clone(), true);
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Cluster 4: does this statement list definitely exit the fn (a
+/// `return`, or a diverging tail)? One such statement is enough:
+/// anything after it never runs.
+fn stmt_list_returns(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_returns)
+}
+
+fn stmt_returns(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(_) => true,
+        Stmt::Expr(e) => expr_returns(e),
+        _ => false,
+    }
+}
+
+/// Cluster 4: does this expression definitely exit the fn (return
+/// or diverge)?
+fn expr_returns(e: &Expr) -> bool {
+    match e {
+        Expr::Loop(body) => !stmt_list_has_break(body),
+        Expr::If { then, els, .. } => match els {
+            Some(e) => stmt_list_returns(then) && expr_returns(e),
+            None => false,
+        },
+        Expr::Block(stmts) => stmt_list_returns(stmts),
+        Expr::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|a| {
+                    stmt_list_returns(&a.stmts)
+                        || a.tail.as_ref().is_some_and(expr_returns)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Cluster 4: is this expression (drilling through `else if`
+/// chains and blocks) an `if` without `else`? That is the E0317
+/// tail shape; any other tail shape falls off as E0308.
+fn tail_bare_if(e: &Expr) -> bool {
+    match e {
+        Expr::If { els: None, .. } => true,
+        Expr::If { els: Some(e), .. } => tail_bare_if(e),
+        Expr::Block(stmts) => match stmts.last() {
+            Some(Stmt::Expr(t)) => tail_bare_if(t),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Cluster 4: does this statement list contain a `break` that would
+/// exit the innermost loop (i.e. a `loop { ... }` containing one can
+/// fall through)? A `break` inside a nested loop exits that loop,
+/// not the outer one, so nested loops are not descended into.
+fn stmt_list_has_break(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_break)
+}
+
+fn stmt_has_break(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break => true,
+        Stmt::Expr(e) => expr_has_break(e),
+        _ => false,
+    }
+}
+
+fn expr_has_break(e: &Expr) -> bool {
+    match e {
+        Expr::Block(stmts) => stmt_list_has_break(stmts),
+        Expr::If { then, els, .. } => {
+            stmt_list_has_break(then)
+                || els.as_ref().is_some_and(|e| expr_has_break(e))
+        }
+        Expr::Match { arms, .. } => arms.iter().any(|a| {
+            stmt_list_has_break(&a.stmts)
+                || a.tail.as_ref().is_some_and(|t| expr_has_break(t))
+        }),
+        Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => false,
+        _ => false,
+    }
 }
 
 // ---------- unit tests ----------
@@ -1805,6 +2160,268 @@ mod tests {
     fn t_shadow_lit_adapts() {
         expect_ok(
             "fn main() -> i32 { let x = 5; let y: i64 = x; println!(\"{}\", y); return 0; }",
+        );
+    }
+
+    // Cluster 4 (muse 44191): A6 exhaustiveness / missing return /
+    // const-zero division. Reject sources mirror the Hark probes and
+    // the /tmp/c4probe rustc verdicts; accept sources are the
+    // cluster4 corpus controls (no println: assignment arms only).
+    #[test]
+    fn t_match_nonexh_option() {
+        expect_code(
+            "fn main() -> i32 { let o: Option<i32> = None; match o { Some(v) => { return v; } } return 0; }",
+            "E0004",
+        );
+    }
+
+    #[test]
+    fn t_match_nonexh_result() {
+        expect_code(
+            "fn main() -> i32 { let r: Result<i32, i32> = Ok(1); match r { Ok(v) => { return v; } } return 0; }",
+            "E0004",
+        );
+    }
+
+    #[test]
+    fn t_match_nonexh_enum() {
+        expect_code(
+            "enum E { A, B } fn main() -> i32 { let e = E::A; match e { E::A => { return 1; } } return 0; }",
+            "E0004",
+        );
+    }
+
+    #[test]
+    fn t_missing_return() {
+        expect_code(
+            "fn f(x: i32) -> i32 { if x > 0 { return 1; } } fn main() -> i32 { return f(0); }",
+            "E0317",
+        );
+    }
+
+    #[test]
+    fn t_missing_return_empty() {
+        expect_code(
+            "fn f() -> i32 { } fn main() -> i32 { return f(); }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_missing_return_tail_unit() {
+        expect_code(
+            "fn f() -> i32 { let x = 1; } fn main() -> i32 { return f(); }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_missing_return_while() {
+        expect_code(
+            "fn f() -> i32 { while true { return 1; } } fn main() -> i32 { return f(); }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_missing_return_break_loop() {
+        expect_code(
+            "fn f() -> i32 { loop { break; } } fn main() -> i32 { return f(); }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_let() {
+        expect_code(
+            "fn main() -> i32 { let d = 0; let x = 10 / d; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_literal() {
+        expect_code(
+            "fn main() -> i32 { let x = 10 / 0; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_mod_zero() {
+        expect_code(
+            "fn main() -> i32 { let d = 0; let x = 10 % d; return x; }",
+            "remainder",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_annot() {
+        expect_code(
+            "fn main() -> i32 { let d: i32 = 0; let x = 10 / d; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_compound() {
+        expect_code(
+            "fn main() -> i32 { let mut x = 10; x /= 0; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_copy() {
+        expect_code(
+            "fn main() -> i32 { let d = 0; let e = d; let x = 10 / e; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_folded() {
+        expect_code(
+            "fn main() -> i32 { let x = 10 / (1 - 1); return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_shadow_outer() {
+        expect_code(
+            "fn main() -> i32 { let d = 0; if true { let d = 1; } let x = 10 / d; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_reassign_zero() {
+        expect_code(
+            "fn main() -> i32 { let mut d = 1; d = 0; let x = 10 / d; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_branch_both() {
+        expect_code(
+            "fn main() -> i32 { let mut d = 1; if d > 0 { d = 0; } else { d = 0; } let x = 10 / d; return x; }",
+            "divide by zero",
+        );
+    }
+
+    #[test]
+    fn t_match_option_exh() {
+        expect_ok(
+            "fn main() -> i32 { let o: Option<i32> = Some(3); match o { Some(v) => { return v; }, None => { return 0; } } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_match_option_wild() {
+        expect_ok(
+            "fn main() -> i32 { let o: Option<i32> = Some(3); match o { Some(v) => { return v; }, _ => { return 0; } } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_match_result_exh() {
+        expect_ok(
+            "fn main() -> i32 { let r: Result<i32, i32> = Err(7); match r { Ok(v) => { return v; }, Err(e) => { return e; } } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_match_enum_exh() {
+        expect_ok(
+            "enum E { A, B } fn main() -> i32 { let e = E::B; match e { E::A => { return 1; }, E::B => { return 2; } } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_return_if_else() {
+        expect_ok(
+            "fn f(x: i32) -> i32 { if x > 0 { return 1; } else { return 2; } } fn main() -> i32 { return f(0); }",
+        );
+    }
+
+    #[test]
+    fn t_return_after_if() {
+        expect_ok(
+            "fn f(x: i32) -> i32 { if x > 0 { return 1; } return 2; } fn main() -> i32 { return f(0); }",
+        );
+    }
+
+    #[test]
+    fn t_return_loop_never() {
+        expect_ok(
+            "fn f() -> i32 { loop { } } fn main() -> i32 { return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_return_nested_if() {
+        expect_ok(
+            "fn f(x: i32) -> i32 { if x > 0 { if x > 10 { return 1; } else { return 2; } } else { return 3; } } fn main() -> i32 { return f(5); }",
+        );
+    }
+
+    #[test]
+    fn t_div_const_nonzero() {
+        expect_ok(
+            "fn main() -> i32 { let d = 2; let x = 10 / d; return x; }",
+        );
+    }
+
+    #[test]
+    fn t_div_var() {
+        expect_ok(
+            "fn div(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { return div(10, 2); }",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_reassigned() {
+        expect_ok(
+            "fn main() -> i32 { let mut d = 0; d = 2; let x = 10 / d; return x; }",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_refmut() {
+        expect_ok(
+            "fn set(x: &mut i32) { *x = 5; } fn main() -> i32 { let mut d = 0; set(&mut d); let y = 10 / d; return y; }",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_branch_may() {
+        // The branch may not run, so `d` is not known-zero after it.
+        expect_ok(
+            "fn main() -> i32 { let mut d = 1; if d > 0 { d = 0; } let x = 10 / d; return x; }",
+        );
+    }
+
+    #[test]
+    fn t_div_zero_shadow_inner() {
+        // The inner `d` shadows the outer zero `d` inside the block.
+        expect_ok(
+            "fn main() -> i32 { let d = 0; if true { let d = 1; let x = 10 / d; } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_fn_unit_falloff() {
+        expect_ok(
+            "fn g() { let x = 1; } fn main() -> i32 { g(); return 3; }",
+        );
+    }
+
+    #[test]
+    fn t_mod_const_nonzero() {
+        expect_ok(
+            "fn main() -> i32 { let x = 10 % 3; return x; }",
         );
     }
 }

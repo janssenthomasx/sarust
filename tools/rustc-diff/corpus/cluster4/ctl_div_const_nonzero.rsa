@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let d = 2;
+    let x = 10 / d;
+    println!("{}", x);
+    return 0;
+}

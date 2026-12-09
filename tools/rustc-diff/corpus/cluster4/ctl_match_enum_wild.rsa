@@ -1,0 +1,7 @@
+enum E { A(i32), B, C(i32, i32) }
+fn describe(e: E) -> i32 { return match e { E::A(x) => x, _ => 0, }; }
+fn main() -> i32 {
+    let x = describe(E::C(1, 2));
+    println!("{}", x);
+    return 0;
+}
