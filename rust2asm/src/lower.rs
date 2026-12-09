@@ -183,6 +183,11 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     if cx.uses_args {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
     }
+    if cx.uses_str_wrap {
+        // D-IMPL-3 N03 (muse 42420): `.contains()` lowers to the
+        // wrap-string extern `sla_string_index_of` (>= 0).
+        out.push_str("@import \"sla_std/wrap/string.sla\"\n");
+    }
     if cx.uses_option {
         out.push_str("@import \"sa_std/core/option.sa\"\n");
     }
@@ -199,7 +204,8 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         out.push_str(&format!("@import \"{imp}\"\n"));
     }
     if cx.uses_print || cx.uses_args || cx.uses_format || cx.uses_option || cx.uses_result
-        || cx.uses_vec || cx.uses_str || cx.uses_str_view || !pkg_imports.is_empty()
+        || cx.uses_vec || cx.uses_str || cx.uses_str_view || cx.uses_str_wrap
+        || !pkg_imports.is_empty()
     {
         out.push('\n');
     }
@@ -1464,6 +1470,10 @@ struct Cx {
     /// `sa_std/string.sa` must be imported for the STR_PTR/STR_LEN
     /// macros (and `sla_std/str.sla` for the `Str` struct itself).
     uses_str_view: bool,
+    /// Set when a wrap-string extern is called (D-IMPL-3 N03, muse
+    /// 42420): `sla_std/wrap/string.sla` must be imported
+    /// (`sla_string_index_of` for `.contains()`).
+    uses_str_wrap: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1536,6 +1546,7 @@ impl Cx {
             uses_vec: false,
             uses_str: false,
             uses_str_view: false,
+            uses_str_wrap: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -2838,6 +2849,15 @@ impl Cx {
                     self.uses_str = true;
                     self.uses_str_view = true;
                 }
+                // D-IMPL-3 (muse 42420): `.contains()` lowers to
+                // the wrap-string extern `sla_string_index_of`
+                // (>= 0), so it needs the string.sa macros
+                // (STR_PTR/STR_LEN for the receiver/needle views)
+                // plus the wrap/string.sla import.
+                if name == "contains" {
+                    self.uses_str_view = true;
+                    self.uses_str_wrap = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -3443,6 +3463,55 @@ fn lower_str_view_arg(
     }
     let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
     Ok(str_view_of(&lowered))
+}
+
+/// (ptr, len) parts of a proven-string expression for the wrap-string
+/// externs (D-IMPL-3 N03 `contains`, muse 42420): a raw String
+/// contributes `STR_PTR(x)` / `STR_LEN(x)` (a bare local or literal
+/// only — a computed value would evaluate twice, S05); a Str
+/// contributes `x.ptr as ptr` / `x.len` (a bare local only, or `&raw`
+/// recursing into the inner). Anything else is a loud rejection, not
+/// a guessed view.
+#[allow(clippy::too_many_arguments)]
+fn str_ptr_len_parts(
+    e: &Expr,
+    kind: StrKind,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<(String, String)> {
+    match kind {
+        StrKind::Raw => {
+            if !is_view_coercible(e) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.contains()` receiver/pattern must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
+                )));
+            }
+            let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+            Ok((format!("STR_PTR({lowered})"), format!("STR_LEN({lowered})")))
+        }
+        StrKind::Str => {
+            // `&raw` recurses into the inner: the view is of the inner.
+            if let Expr::Ref { mutable, inner } = e {
+                if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
+                    return str_ptr_len_parts(
+                        inner, StrKind::Raw, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    );
+                }
+            }
+            if !matches!(e, Expr::Path(_)) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.contains()` receiver/pattern must be a local `&str` binding (a computed Str value has no proven view here - bind it to a `let` first)"
+                )));
+            }
+            let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+            Ok((format!("{lowered}.ptr as ptr"), format!("{lowered}.len")))
+        }
+    }
 }
 
 /// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
@@ -10615,6 +10684,74 @@ fn lower_expr(
                 let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
                 return Ok(format!("format(\"{{}}\", {recv_s})"));
             }
+            // D-IMPL-3 (muse 42420): `.contains()` lowers to the
+            // wrap-string extern `sla_string_index_of` (probed:
+            // probes-n p_n03_index_of — index, or -1 on miss, 0 for
+            // an empty needle), so `s.contains(n)` is
+            // `sla_string_index_of(hay, ndl, 0) >= 0`. Both sides
+            // must be proven strings: a raw String (literal/local)
+            // or a Str (local, or `&raw`). A bare String value as
+            // the pattern is not a Pattern in Rust (`&String` is),
+            // so it is a loud rejection, like S02's `push_str` arg
+            // rule; a computed String/Str value has no proven view
+            // here (S05) and is rejected the same way.
+            if name == "contains" {
+                if args.len() != 1 {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.contains()` takes exactly one argument"
+                    )));
+                }
+                let recv_kind = match expr_str_kind(recv, local_strs, cur, cx) {
+                    Some(k) => k,
+                    None => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `.contains()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                        )));
+                    }
+                };
+                let arg = &args[0];
+                let arg_kind = match arg {
+                    Expr::Str(_) => Some(StrKind::Raw),
+                    Expr::Ref { mutable, inner } => {
+                        if !mutable
+                            && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw)
+                        {
+                            Some(StrKind::Str)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => expr_str_kind(arg, local_strs, cur, cx),
+                };
+                let arg_kind = match arg_kind {
+                    Some(StrKind::Str) => StrKind::Str,
+                    Some(StrKind::Raw) => {
+                        // A string literal is a `&str` pattern; a
+                        // bare String local is not (it needs `&`).
+                        if matches!(arg, Expr::Str(_)) {
+                            StrKind::Raw
+                        } else {
+                            return Err(RsaError::lower(format!(
+                                "in fn '{fname}': `.contains()` takes a `&str` pattern: pass a string literal, a `&str` value, or `&s` (a bare String value needs `&`)"
+                            )));
+                        }
+                    }
+                    None => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `.contains()` takes a `&str` pattern: pass a string literal, a `&str` value, or `&s` (a bare String value needs `&`)"
+                        )));
+                    }
+                };
+                let (hay_ptr, hay_len) = str_ptr_len_parts(
+                    recv, recv_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?;
+                let (ndl_ptr, ndl_len) = str_ptr_len_parts(
+                    arg, arg_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?;
+                return Ok(format!(
+                    "(sla_string_index_of({hay_ptr}, {hay_len}, {ndl_ptr}, {ndl_len}, 0) >= 0)"
+                ));
+            }
             // D-IMPL-3 (muse 42420): `.chars()` only lowers as a
             // `for..in` iterable (see `lower_for`); in value position
             // it is a loud rejection, not a whitelist miss.
@@ -13175,6 +13312,63 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    // --- D-IMPL-3 (muse 42420): `.contains()` ---
+
+    #[test]
+    fn emits_contains_raw_receiver_via_index_of() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"hello\"); if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        );
+        assert!(
+            sla.contains("sla_string_index_of(STR_PTR(s), STR_LEN(s), STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
+            "{sla}"
+        );
+        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_contains_str_receiver_direct() {
+        let sla = emit(
+            "fn main() -> i32 { let t = format!(\"hello\"); let s = &t; if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        );
+        assert!(
+            sla.contains("sla_string_index_of(s.ptr as ptr, s.len, STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn emits_contains_ref_needle_via_index_of() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"hello\"); let n = format!(\"ell\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        );
+        assert!(
+            sla.contains("sla_string_index_of(STR_PTR(s), STR_LEN(s), STR_PTR(n), STR_LEN(n), 0) >= 0"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn rejects_contains_int_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let n = 42; if n.contains(\"4\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    #[test]
+    fn rejects_contains_bare_string_needle() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"hello\"); let n = format!(\"ell\"); if s.contains(n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("takes a `&str` pattern"), "{e}");
     }
 
     #[test]

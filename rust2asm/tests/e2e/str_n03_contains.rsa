@@ -1,5 +1,5 @@
-// N03 negative: contains has no SLA Str-level export.
-// Expect .rsa: LOWER-REJECTED (not on the M3 Vec whitelist).
+// N03: contains lowers to sla_string_index_of (>= 0) via sla_std/wrap/string.sla.
+// Expect .rsa: lower + build + run `yes` (needle "ell" in "hello").
 fn main() -> i32 {
     let s = format!("hello");
     if s.contains("ell") {
