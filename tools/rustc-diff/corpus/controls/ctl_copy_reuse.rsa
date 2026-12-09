@@ -1,0 +1,8 @@
+fn eat(x: i32) -> i32 { return x; }
+fn main() -> i32 {
+    let x = 3;
+    let a = eat(x);
+    let b = eat(x);
+    println!("{} {}", a, b);
+    return 0;
+}

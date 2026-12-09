@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let mut s = format!("a,b");
+    let v: Vec<&str> = s.split(",").collect();
+    s.push_str("x");
+    println!("{}", v[0]);
+    return 0;
+}

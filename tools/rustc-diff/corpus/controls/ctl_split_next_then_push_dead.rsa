@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let mut s = format!("a,b");
+    let mut it = s.split(",");
+    let a = it.next().unwrap_or("-");
+    println!("{}", a);
+    s.push_str("x");
+    println!("{}", s);
+    return 0;
+}

@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let s = String::from("ab");
+    let r = &s;
+    let t = s;
+    println!("{} {}", r, t);
+    return 0;
+}

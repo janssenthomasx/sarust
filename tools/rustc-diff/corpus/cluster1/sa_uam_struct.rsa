@@ -1,0 +1,10 @@
+struct P { a: i32 }
+fn eat(p: P) -> i32 {
+    return p.a;
+}
+fn main() -> i32 {
+    let p = P { a: 3 };
+    let x = eat(p);
+    println!("x={} a={}", x, p.a);
+    return 0;
+}

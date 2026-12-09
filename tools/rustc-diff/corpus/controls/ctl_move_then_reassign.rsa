@@ -1,0 +1,8 @@
+fn eat(s: String) -> i32 { return 0; }
+fn main() -> i32 {
+    let mut s = String::from("a");
+    let t = eat(s);
+    s = String::from("b");
+    println!("{} {}", t, s);
+    return 0;
+}

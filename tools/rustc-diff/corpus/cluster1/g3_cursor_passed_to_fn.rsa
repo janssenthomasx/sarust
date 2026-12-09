@@ -1,0 +1,8 @@
+fn eat(s: String) -> i32 { return 0; }
+fn main() -> i32 {
+    let s = format!("a,b");
+    let mut it = s.split(",");
+    eat(s);
+    println!("{}", it.next().unwrap_or("-"));
+    return 0;
+}

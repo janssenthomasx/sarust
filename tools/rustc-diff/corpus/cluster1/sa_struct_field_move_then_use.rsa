@@ -1,0 +1,7 @@
+struct W { s: String }
+fn main() -> i32 {
+    let w = W { s: String::from("a") };
+    let t = w.s;
+    println!("{} {}", t, w.s);
+    return 0;
+}

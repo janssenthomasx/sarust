@@ -1,0 +1,11 @@
+fn take(v: Vec<i32>) -> i32 {
+    return 0;
+}
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(1);
+    let n = take(v);
+    v.push(2);
+    println!("n={} v0={}", n, v[0]);
+    return 0;
+}

@@ -1,0 +1,10 @@
+name	rustc_rc	rustc_err_code	rustc_out_b64
+ctl_borrow_dead_then_move	0		MAo=
+ctl_borrow_lastuse_then_assign	0		YWIKenoK
+ctl_branch_both_move_reassign	0		Ygo=
+ctl_copy_reuse	0		MyAzCg==
+ctl_cursor_dead_then_move	0		YQphLGIK
+ctl_field_move_other_use	0		YSA3Cg==
+ctl_move_then_reassign	0		MCBiCg==
+ctl_mut_borrow_end_then_move	0		MAo=
+ctl_split_next_then_push_dead	0		YQphLGJ4Cg==

@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let mut s = String::from("ab");
+    let r = &s;
+    println!("{}", r);
+    s = String::from("zz");
+    println!("{}", s);
+    return 0;
+}

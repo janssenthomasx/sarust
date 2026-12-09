@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let mut s = format!("a,b");
+    for p in s.split(",") {
+        s.push_str(p);
+    }
+    println!("{}", s);
+    return 0;
+}
