@@ -232,6 +232,152 @@ fn collect_inline_modules(out: &mut Vec<LoadedModule>, path: Vec<String>, items:
 }
 
 /// Lower a whole loaded crate to `.sla` source text.
+/// Cluster 6 fmt helpers (muse 44477/44585), verbatim from the
+/// probed helpers in /media/vdb/ruili/cluster6/probe/m4_helpers.sla
+/// and probe2/q_wrappers.sla. Emitted by `emit_sla_crate` when
+/// the scan flags them (see `uses_fmt_*`); SLA accepts unused fns.
+
+const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill: i32, align: i32) -> String {
+    let n = str_len(s);
+    if n >= width {
+        return format("{}", s);
+    };
+    let total = width - n;
+    let lpad: u64 = 0;
+    let rpad: u64 = 0;
+    if align == 0 {
+        rpad = total;
+    } else {
+        if align == 1 {
+            lpad = total;
+        } else {
+            lpad = total / 2;
+            rpad = total - lpad;
+        };
+    };
+    if fill == 48 && n > 0 && str_byte_at(s, 0) == 45 {
+        let rest = str_slice(s, 1, n);
+        let zeros = format("");
+        let i: u64 = 0;
+        while i < total {
+            zeros = format("{}0", zeros);
+            i = i + 1;
+        };
+        return format("-{}{}", zeros, rest);
+    };
+    let l = format("");
+    let i: u64 = 0;
+    while i < lpad {
+        l = format("{}{}", l, str_from_rune(fill));
+        i = i + 1;
+    };
+    let r = format("");
+    i = 0;
+    while i < rpad {
+        r = format("{}{}", r, str_from_rune(fill));
+        i = i + 1;
+    };
+    return format("{}{}{}", l, s, r);
+}"#;
+
+const FMT_INT_BASE_HELPER: &str = r#"fn rsa_fmt_int_base(v: i64, base: i64, digits: i64, upper: bool, width: u64, fill: i32, align: i32) -> String {
+    let acc = format("");
+    let neg = v < 0;
+    let signed10 = neg && (base == 10);
+    if v == 0 {
+        acc = format("0");
+    } else {
+        let n: i64 = v;
+        let count: i64 = 0;
+        while (neg && !signed10 && (count < digits)) || ((signed10 || !neg) && (n != 0)) {
+            let r = n % base;
+            let d = r;
+            if signed10 {
+                if d < 0 {
+                    d = 0 - d;
+                };
+                n = (n - r) / base;
+            } else {
+                if d < 0 {
+                    d = d + base;
+                };
+                n = (n - d) / base;
+            };
+            let code = if d < 10 { 48 + d } else { (if upper { 65 } else { 97 }) + (d - 10) };
+            acc = format("{}{}", str_from_rune(code as i32), acc);
+            count = count + 1;
+        };
+        if signed10 {
+            acc = format("-{}", acc);
+        };
+    };
+    let view = Str { ptr: STR_PTR(STRING_BUF_AS_STR(acc)) as u64, len: STR_LEN(STRING_BUF_AS_STR(acc)) };
+    return rsa_fmt_pad_str(view, width, fill, align);
+}"#;
+
+const FMT_DEBUG_STR_HELPER: &str = r#"fn rsa_debug_str(s: Str) -> String {
+    let out = format("{}", str_from_rune(34));
+    let n = str_len(s);
+    let i: u64 = 0;
+    while i < n {
+        let step = str_rune_step(s, i);
+        let r = step.r;
+        if r == 34 {
+            out = format("{}{}", out, str_from_rune(92));
+            out = format("{}{}", out, str_from_rune(34));
+        } else {
+            if r == 92 {
+                out = format("{}{}", out, str_from_rune(92));
+                out = format("{}{}", out, str_from_rune(92));
+            } else {
+                if r == 10 {
+                    out = format("{}{}", out, str_from_rune(92));
+                    out = format("{}{}", out, str_from_rune(110));
+                } else {
+                    if r == 13 {
+                        out = format("{}{}", out, str_from_rune(92));
+                        out = format("{}{}", out, str_from_rune(114));
+                    } else {
+                        if r == 9 {
+                            out = format("{}{}", out, str_from_rune(92));
+                            out = format("{}{}", out, str_from_rune(116));
+                        } else {
+                            if r == 0 {
+                                out = format("{}{}", out, str_from_rune(92));
+                                out = format("{}{}", out, str_from_rune(48));
+                            } else {
+                                if r < 32 || r == 127 || (r >= 128 && r <= 159) {
+                                    let hex = rsa_fmt_int_base(r, 16, 0, false, 0, 32, 1);
+                                    out = format("{}{}", out, str_from_rune(92));
+                                    out = format("{}{}", out, str_from_rune(117));
+                                    out = format("{}{}", out, str_from_rune(123));
+                                    out = format("{}{}", out, hex);
+                                    out = format("{}{}", out, str_from_rune(125));
+                                } else {
+                                    out = format("{}{}", out, str_from_rune(r));
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        i = i + step.w;
+    };
+    out = format("{}{}", out, str_from_rune(34));
+    return out;
+}"#;
+
+const FMT_PAD_STRING_HELPER: &str = r#"fn rsa_fmt_pad_string(s: String, width: u64, fill: i32, align: i32) -> String {
+    let view = Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) };
+    return rsa_fmt_pad_str(view, width, fill, align);
+}"#;
+
+const FMT_DEBUG_STRING_HELPER: &str = r#"fn rsa_debug_string(s: String) -> String {
+    let view = Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) };
+    return rsa_debug_str(view);
+}"#;
+
 pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // Annotation backstop (muse 35453): the parser already erased every
     // attribute, so any residue here means a code path skipped the erase
@@ -391,6 +537,30 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // lowers to the per-rune helper (see SPLIT_HELPER_EMPTY).
         out.push_str(SPLIT_HELPER_EMPTY);
         out.push('\n');
+    }
+    if cx.uses_fmt_int || cx.uses_fmt_pad_string || cx.uses_fmt_debug_string {
+        // Cluster 6 (muse 44477/44585): the fmt helpers (see
+        // FMT_*_HELPER). Dependency closure: int_base and pad_string
+        // call pad_str; debug_str calls int_base; debug_string calls
+        // debug_str.
+        out.push_str(FMT_PAD_STR_HELPER);
+        out.push('\n');
+        if cx.uses_fmt_int || cx.uses_fmt_debug_string {
+            out.push_str(FMT_INT_BASE_HELPER);
+            out.push('\n');
+        }
+        if cx.uses_fmt_debug_string {
+            out.push_str(FMT_DEBUG_STR_HELPER);
+            out.push('\n');
+        }
+        if cx.uses_fmt_pad_string {
+            out.push_str(FMT_PAD_STRING_HELPER);
+            out.push('\n');
+        }
+        if cx.uses_fmt_debug_string {
+            out.push_str(FMT_DEBUG_STRING_HELPER);
+            out.push('\n');
+        }
     }
     out.push_str(&body);
     Ok(out)
@@ -1674,6 +1844,16 @@ pub(crate) struct Cx {
     /// `rsa_str_split_collect_empty` must be emitted (see
     /// `SPLIT_HELPER_EMPTY`).
     uses_split_empty: bool,
+    /// Cluster 6 (muse 44477/44585): a radix (`{:x}`/`{:X}`/`{:b}`/
+    /// `{:o}`) or a width on an integer lowers to `rsa_fmt_int_base`
+    /// (see `FMT_INT_BASE_HELPER`).
+    uses_fmt_int: bool,
+    /// Cluster 6: a width on a string/bool lowers to
+    /// `rsa_fmt_pad_string` (see `FMT_PAD_STRING_HELPER`).
+    uses_fmt_pad_string: bool,
+    /// Cluster 6: `{:?}` on a string lowers to `rsa_debug_string`
+    /// (see `FMT_DEBUG_STRING_HELPER`).
+    uses_fmt_debug_string: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1751,6 +1931,9 @@ impl Cx {
             uses_split: false,
             uses_split_multi: false,
             uses_split_empty: false,
+            uses_fmt_int: false,
+            uses_fmt_pad_string: false,
+            uses_fmt_debug_string: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -3187,6 +3370,45 @@ impl Cx {
                 }
                 if name == "format" {
                     self.uses_format = true;
+                }
+                // Cluster 6 (muse 44477/44585): the fmt helpers a
+                // spec needs, conservatively per arg shape (the
+                // desugar rejects unprovable specs later; the scan
+                // only has to be a superset of what lowering uses).
+                // `print!` is included: hoist turns it into a
+                // format! whose fmt the scan would otherwise miss.
+                if matches!(name.as_str(), "println" | "format" | "print") {
+                    if let Some(Expr::Str(fmt)) = args.first() {
+                        if let Ok(segs) = parse_fmt(fmt, "<scan>") {
+                            let mut any = false;
+                            for seg in &segs {
+                                if let FmtSeg::Hole { spec, .. } = seg {
+                                    if spec.debug {
+                                        self.uses_fmt_debug_string = true;
+                                        any = true;
+                                    }
+                                    if spec.radix.is_some() {
+                                        self.uses_fmt_int = true;
+                                        any = true;
+                                    }
+                                    if spec.width.is_some()
+                                        && spec.radix.is_none()
+                                        && !spec.debug
+                                    {
+                                        self.uses_fmt_int = true;
+                                        self.uses_fmt_pad_string = true;
+                                        any = true;
+                                    }
+                                }
+                            }
+                            if any {
+                                // The helpers use Str views and the
+                                // STRING_BUF_AS_STR macros.
+                                self.uses_str = true;
+                                self.uses_str_view = true;
+                            }
+                        }
+                    }
                 }
                 // Desugar batch (muse 35798): print! lowers to
                 // format! + str_print, so it needs the print/fmt
@@ -10871,6 +11093,9 @@ struct FmtSpec {
     upper: bool,
     width: Option<u64>,
     fill: i32,
+    /// True when the fill char was written explicitly (`{:*>5}`,
+    /// `{:0>5}`); the `0` flag alone does not set it.
+    fill_set: bool,
     align: Option<i32>,
     zero_pad: bool,
 }
@@ -10883,6 +11108,7 @@ impl FmtSpec {
             upper: false,
             width: None,
             fill: 32,
+            fill_set: false,
             align: None,
             zero_pad: false,
         }
@@ -10896,6 +11122,7 @@ impl FmtSpec {
             && !self.upper
             && self.width.is_none()
             && self.fill == 32
+            && !self.fill_set
             && self.align.is_none()
             && !self.zero_pad
     }
@@ -11035,6 +11262,7 @@ fn parse_fmt_spec(s: &str, fname: &str) -> RsaResult<FmtSpec> {
             i += 1;
         } else if i + 1 < ch.len() && matches!(ch[i + 1], '<' | '>' | '^') {
             spec.fill = ch[i] as i32;
+            spec.fill_set = true;
             spec.align = Some(fmt_align_code(ch[i + 1]));
             i += 2;
         }
@@ -11049,14 +11277,12 @@ fn parse_fmt_spec(s: &str, fname: &str) -> RsaResult<FmtSpec> {
             "in fn '{fname}': format alternate form '#' is not in the v1 slice (registered gap)"
         )));
     }
+    // The `0` flag only sets the flag: numbers resolve it to a
+    // `0` fill (unless an explicit fill was given); strings ignore
+    // it entirely (probed: `{:05}` on "ab" gives "ab   "). The
+    // fill / align resolution lives in `fmt_pad_params`.
     if i < ch.len() && ch[i] == '0' {
         spec.zero_pad = true;
-        if spec.fill == 32 {
-            spec.fill = 48;
-        }
-        if spec.align.is_none() {
-            spec.align = Some(1);
-        }
         i += 1;
     }
     let mut w: u64 = 0;
@@ -11100,39 +11326,472 @@ fn parse_fmt_spec(s: &str, fname: &str) -> RsaResult<FmtSpec> {
     Ok(spec)
 }
 
+/// Cluster 6 desugar, step 2 (muse 44477/44585): radix/width/Debug.
+/// Local-type map: params + `let` annotations + init inference, in
+/// statement order. Only what the fmt step needs: int widths for
+/// radix/width, String/&str for Debug/padding, Option/Result payloads
+/// for the `{:?}` match desugar. Anything unprovable is None — the
+/// rewrite loud-rejects specs that need a type it cannot prove.
+/// Match bindings and `for` vars get no entry (their element /
+/// payload type is not tracked); a width/Debug on one is a loud
+/// rejection, not a guess.
+fn collect_local_tys(f: &FnItem, cur: &[String], cx: &Cx) -> HashMap<String, String> {
+    let mut tys: HashMap<String, String> = HashMap::new();
+    for p in &f.params {
+        tys.insert(p.name.clone(), norm_ty(&p.ty));
+    }
+    collect_local_tys_stmts(&f.body, &mut tys, cur, cx);
+    tys
+}
+
+fn collect_local_tys_stmts(
+    stmts: &[Stmt],
+    tys: &mut HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, ty, init, .. } => {
+                // Compute the type from the pre-let map (an init may
+                // shadow an outer binding of the same name), recurse
+                // into the init, then record.
+                let t = match ty {
+                    Some(t) => Some(norm_ty(t)),
+                    None => init.as_ref().and_then(|e| infer_expr_ty(e, tys, cur, cx)),
+                };
+                if let Some(e) = init {
+                    collect_local_tys_expr(e, tys, cur, cx);
+                }
+                if let Some(t) = t {
+                    tys.insert(name.clone(), t);
+                }
+            }
+            Stmt::Return(Some(e)) => collect_local_tys_expr(e, tys, cur, cx),
+            Stmt::Expr(e) => collect_local_tys_expr(e, tys, cur, cx),
+            Stmt::Assign { target, value } => {
+                if let AssignTarget::Path(n) = target {
+                    if let Some(t) = infer_expr_ty(value, tys, cur, cx) {
+                        tys.insert(n.clone(), t);
+                    }
+                }
+                collect_local_tys_expr(value, tys, cur, cx);
+                match target {
+                    AssignTarget::Field { recv, .. } => {
+                        collect_local_tys_expr(recv, tys, cur, cx)
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        collect_local_tys_expr(recv, tys, cur, cx);
+                        collect_local_tys_expr(idx, tys, cur, cx);
+                    }
+                    AssignTarget::Deref(x) => collect_local_tys_expr(x, tys, cur, cx),
+                    AssignTarget::Path(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_local_tys_expr(
+    e: &Expr,
+    tys: &mut HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    match e {
+        Expr::Call { func, args, .. } | Expr::MethodCall { recv: func, args, .. } => {
+            collect_local_tys_expr(func, tys, cur, cx);
+            for a in args {
+                collect_local_tys_expr(a, tys, cur, cx);
+            }
+        }
+        Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } | Expr::Range(l, r) => {
+            collect_local_tys_expr(l, tys, cur, cx);
+            collect_local_tys_expr(r, tys, cur, cx);
+        }
+        Expr::Unary(_, x)
+        | Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Cast(x, _)
+        | Expr::Try(x) => {
+            collect_local_tys_expr(x, tys, cur, cx);
+        }
+        Expr::Block(stmts) => collect_local_tys_stmts(stmts, tys, cur, cx),
+        Expr::If { cond, then, els } => {
+            collect_local_tys_expr(cond, tys, cur, cx);
+            collect_local_tys_stmts(then, tys, cur, cx);
+            if let Some(els) = els {
+                collect_local_tys_expr(els, tys, cur, cx);
+            }
+        }
+        Expr::While { cond, body } => {
+            collect_local_tys_expr(cond, tys, cur, cx);
+            collect_local_tys_stmts(body, tys, cur, cx);
+        }
+        Expr::For { iter, body, .. } => {
+            collect_local_tys_expr(iter, tys, cur, cx);
+            collect_local_tys_stmts(body, tys, cur, cx);
+        }
+        Expr::Loop(stmts) => collect_local_tys_stmts(stmts, tys, cur, cx),
+        Expr::Match { scrutinee, arms } => {
+            collect_local_tys_expr(scrutinee, tys, cur, cx);
+            for arm in arms {
+                collect_local_tys_stmts(&arm.stmts, tys, cur, cx);
+                if let Some(t) = &arm.tail {
+                    collect_local_tys_expr(t, tys, cur, cx);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_local_tys_expr(v, tys, cur, cx);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args {
+                collect_local_tys_expr(a, tys, cur, cx);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es {
+                collect_local_tys_expr(x, tys, cur, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The type of an int literal, from its suffix (`255i32` -> `i32`);
+/// unsuffixed literals are `i32`.
+fn int_lit_ty(s: &str) -> String {
+    for suf in [
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+    ] {
+        if let Some(n) = s.strip_suffix(suf) {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return suf.to_string();
+            }
+        }
+    }
+    "i32".to_string()
+}
+
+/// Strip a Rust int suffix (`255i32` -> `255`); SLA has no suffixed
+/// literals, so helper-call arguments must go through bare digits.
+fn strip_int_suffix(s: &str) -> &str {
+    for suf in [
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize",
+    ] {
+        if let Some(n) = s.strip_suffix(suf) {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+                return n;
+            }
+        }
+    }
+    s
+}
+
+/// (signed, bits) for an integer type, or None.
+fn int_ty_info(ty: &str) -> Option<(bool, u32)> {
+    Some(match norm_ty(ty).as_str() {
+        "i8" => (true, 8),
+        "i16" => (true, 16),
+        "i32" => (true, 32),
+        "i64" => (true, 64),
+        "isize" => (true, 64),
+        "u8" => (false, 8),
+        "u16" => (false, 16),
+        "u32" => (false, 32),
+        "u64" => (false, 64),
+        "usize" => (false, 64),
+        _ => return None,
+    })
+}
+
+/// Infer an expression's type from the local-type map (params, lets,
+/// and the shapes above). Returns None when it cannot be proven.
+fn infer_expr_ty(
+    e: &Expr,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> Option<String> {
+    match e {
+        Expr::Int(s) => Some(int_lit_ty(s)),
+        Expr::Str(_) => Some("&str".to_string()),
+        Expr::Char(_) => Some("char".to_string()),
+        Expr::Bool(_) => Some("bool".to_string()),
+        Expr::Path(p) => tys.get(p).cloned(),
+        Expr::Cast(_, ty) => Some(norm_ty(ty)),
+        Expr::Call { func, args, .. } => {
+            if let Expr::Path(p) = func.as_ref() {
+                if p == "String::new" && args.is_empty() {
+                    return Some("String".to_string());
+                }
+                if p == "String::from" && args.len() == 1 {
+                    return Some("String".to_string());
+                }
+                if p == "Some" && args.len() == 1 {
+                    let inner = infer_expr_ty(&args[0], tys, cur, cx)?;
+                    return Some(format!("Option<{inner}>"));
+                }
+                if p == "Ok" || p == "Err" {
+                    // The other side's type is unprovable here.
+                    return None;
+                }
+                if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
+                    if let Some(Some(ret)) = cx.fn_ret(&mangled) {
+                        return Some(norm_ty(&ret));
+                    }
+                }
+            }
+            None
+        }
+        Expr::MethodCall { recv, name, .. } => match name.as_str() {
+            "to_string" => {
+                let is_int = infer_expr_ty(recv, tys, cur, cx)
+                    .is_some_and(|t| ty_is_int(&t))
+                    || expr_is_int(recv, cur, cx);
+                if is_int {
+                    Some("String".to_string())
+                } else {
+                    None
+                }
+            }
+            "len" => Some("usize".to_string()),
+            _ => None,
+        },
+        Expr::BuiltinPrint { name, .. } if name == "format" => {
+            Some("String".to_string())
+        }
+        Expr::Ref { inner, .. } => {
+            let t = infer_expr_ty(inner, tys, cur, cx)?;
+            Some(format!("&{t}"))
+        }
+        Expr::Deref(inner) => {
+            let t = infer_expr_ty(inner, tys, cur, cx)?;
+            norm_ty(&t).strip_prefix('&').map(|s| s.to_string())
+        }
+        Expr::Binary(op, l, r) => {
+            if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%") {
+                let lt = infer_expr_ty(l, tys, cur, cx)?;
+                let rt = infer_expr_ty(r, tys, cur, cx)?;
+                if ty_is_int(&lt) && ty_is_int(&rt) {
+                    Some(lt)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Expr::Unary(op, inner) => {
+            if op == "-" {
+                let t = infer_expr_ty(inner, tys, cur, cx)?;
+                if ty_is_int(&t) {
+                    Some(t)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A call to a fmt helper, by bare name (lowered by the
+/// `rsa_fmt_*` arms in `lower_expr`).
+fn fmt_call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Call {
+        func: Box::new(Expr::Path(name.to_string())),
+        ty_args: Vec::new(),
+        args,
+    }
+}
+
+/// `format!("{}", e)` — a non-moving copy of a String/Str value
+/// (probed: SLA format! does not move String locals). Every
+/// String-typed argument to a by-value helper goes through one:
+/// SLA enforces UseAfterMove on by-value String arguments, so a
+/// bare local would be unusable after the call.
+fn fmt_copy(e: Expr) -> Expr {
+    Expr::BuiltinPrint {
+        name: "format".to_string(),
+        args: vec![Expr::Str("{}".to_string()), e],
+    }
+}
+
+/// The value argument of `rsa_fmt_int_base`: the expression cast to
+/// `i64` (suffixes stripped first). Known limitation (registered):
+/// u64/usize values above i64::MAX mis-render through the cast.
+fn fmt_int_arg(arg: Expr) -> Expr {
+    let arg = match &arg {
+        Expr::Int(s) => Expr::Int(strip_int_suffix(s).to_string()),
+        _ => arg,
+    };
+    Expr::Cast(Box::new(arg), "i64".to_string())
+}
+
+/// Resolve a spec's (width, fill, align) for the helpers.
+/// `default_align`: 1 (right) for numbers, 0 (left) for strings.
+/// The `0` flag resolves to a `0` fill only for numbers (and only
+/// when no explicit fill was given); for strings Rust ignores the
+/// flag entirely (probed: `{:05}` on "ab" gives "ab   ").
+fn fmt_pad_params(spec: &FmtSpec, for_number: bool) -> (u64, i32, i32) {
+    let width = spec.width.unwrap_or(0);
+    if for_number {
+        let fill = if spec.zero_pad && !spec.fill_set {
+            48
+        } else {
+            spec.fill
+        };
+        (width, fill, spec.align.unwrap_or(1))
+    } else {
+        (width, spec.fill, spec.align.unwrap_or(0))
+    }
+}
+
+/// Build the `{:?}` rendering of `arg` (known type `ty`) as an
+/// expression producing a String. Ints/bools render as Display;
+/// strings go through `rsa_debug_string` (of a non-moving copy);
+/// Option/Result become a match over the payload's own Debug form.
+/// Anything else is a loud rejection.
+fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
+    let t = norm_ty(ty);
+    if ty_is_int(&t) || t == "bool" {
+        return Ok(arg);
+    }
+    if ty_is_str_like(&t) {
+        return Ok(fmt_call("rsa_debug_string", vec![fmt_copy(arg)]));
+    }
+    if t == "char" {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': `{{:?}}` on char is not in the v1 slice (registered gap)"
+        )));
+    }
+    if let Some((base, args)) = split_generic(&t) {
+        if base == "Option" && args.len() == 1 {
+            let inner_ty = args[0].clone();
+            let v = Expr::Path("__fmt_v".to_string());
+            let some_tail = Expr::BuiltinPrint {
+                name: "format".to_string(),
+                args: vec![
+                    Expr::Str("Some({})".to_string()),
+                    fmt_debug_expr(v, &inner_ty, fname)?,
+                ],
+            };
+            let none_tail = Expr::BuiltinPrint {
+                name: "format".to_string(),
+                args: vec![Expr::Str("None".to_string())],
+            };
+            return Ok(Expr::Match {
+                scrutinee: Box::new(arg),
+                arms: vec![
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            path: "Some".to_string(),
+                            bindings: vec!["__fmt_v".to_string()],
+                        },
+                        stmts: vec![],
+                        tail: Some(some_tail),
+                    },
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            path: "None".to_string(),
+                            bindings: vec![],
+                        },
+                        stmts: vec![],
+                        tail: Some(none_tail),
+                    },
+                ],
+            });
+        }
+        if base == "Result" && args.len() == 2 {
+            let ok_ty = args[0].clone();
+            let err_ty = args[1].clone();
+            let ok_tail = Expr::BuiltinPrint {
+                name: "format".to_string(),
+                args: vec![
+                    Expr::Str("Ok({})".to_string()),
+                    fmt_debug_expr(Expr::Path("__fmt_v".to_string()), &ok_ty, fname)?,
+                ],
+            };
+            let err_tail = Expr::BuiltinPrint {
+                name: "format".to_string(),
+                args: vec![
+                    Expr::Str("Err({})".to_string()),
+                    fmt_debug_expr(Expr::Path("__fmt_e".to_string()), &err_ty, fname)?,
+                ],
+            };
+            return Ok(Expr::Match {
+                scrutinee: Box::new(arg),
+                arms: vec![
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            path: "Ok".to_string(),
+                            bindings: vec!["__fmt_v".to_string()],
+                        },
+                        stmts: vec![],
+                        tail: Some(ok_tail),
+                    },
+                    MatchArm {
+                        pattern: Pattern::Variant {
+                            path: "Err".to_string(),
+                            bindings: vec!["__fmt_e".to_string()],
+                        },
+                        stmts: vec![],
+                        tail: Some(err_tail),
+                    },
+                ],
+            });
+        }
+    }
+    Err(RsaError::lower(format!(
+        "in fn '{fname}': `{{:?}}` on type '{t}' is not in the v1 slice (only ints, bools, strings, Option and Result of those)"
+    )))
+}
+
 /// Cluster 6 desugar (muse 44477/44585): rewrite every println!/
 /// format! in the fn body (post-order, so nested format strings are
-/// simplified first). `cur`/`cx` are unused in this step; the type
-/// map lands with the radix/width/Debug step.
+/// simplified first).
 fn desugar_fmt(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> RsaResult<()> {
-    let _ = (cur, cx);
     let locals = collect_locals(f);
-    desugar_fmt_stmts(&mut f.body, fname, &locals)
+    let tys = collect_local_tys(f, cur, cx);
+    desugar_fmt_stmts(&mut f.body, fname, &locals, &tys, cur, cx)
 }
 
 fn desugar_fmt_stmts(
     stmts: &mut [Stmt],
     fname: &str,
     locals: &HashSet<String>,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
 ) -> RsaResult<()> {
     for st in stmts {
         match st {
             Stmt::Let {
                 init: Some(e), ..
-            } => desugar_fmt_expr(e, fname, locals)?,
-            Stmt::Return(Some(e)) => desugar_fmt_expr(e, fname, locals)?,
-            Stmt::Expr(e) => desugar_fmt_expr(e, fname, locals)?,
+            } => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
+            Stmt::Return(Some(e)) => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
+            Stmt::Expr(e) => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
             Stmt::Assign { target, value } => {
-                desugar_fmt_expr(value, fname, locals)?;
+                desugar_fmt_expr(value, fname, locals, tys, cur, cx)?;
                 match target {
                     AssignTarget::Field { recv, .. } => {
-                        desugar_fmt_expr(recv, fname, locals)?
+                        desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?
                     }
                     AssignTarget::Index { recv, idx } => {
-                        desugar_fmt_expr(recv, fname, locals)?;
-                        desugar_fmt_expr(idx, fname, locals)?;
+                        desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?;
+                        desugar_fmt_expr(idx, fname, locals, tys, cur, cx)?;
                     }
-                    AssignTarget::Deref(x) => desugar_fmt_expr(x, fname, locals)?,
+                    AssignTarget::Deref(x) => {
+                        desugar_fmt_expr(x, fname, locals, tys, cur, cx)?
+                    }
                     AssignTarget::Path(_) => {}
                 }
             }
@@ -11142,23 +11801,30 @@ fn desugar_fmt_stmts(
     Ok(())
 }
 
-fn desugar_fmt_expr(e: &mut Expr, fname: &str, locals: &HashSet<String>) -> RsaResult<()> {
+fn desugar_fmt_expr(
+    e: &mut Expr,
+    fname: &str,
+    locals: &HashSet<String>,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> RsaResult<()> {
     match e {
         Expr::Call { func, args, .. } => {
-            desugar_fmt_expr(func, fname, locals)?;
+            desugar_fmt_expr(func, fname, locals, tys, cur, cx)?;
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals)?;
+                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
             }
         }
         Expr::MethodCall { recv, args, .. } => {
-            desugar_fmt_expr(recv, fname, locals)?;
+            desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?;
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals)?;
+                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
             }
         }
         Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } | Expr::Range(l, r) => {
-            desugar_fmt_expr(l, fname, locals)?;
-            desugar_fmt_expr(r, fname, locals)?;
+            desugar_fmt_expr(l, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(r, fname, locals, tys, cur, cx)?;
         }
         Expr::Unary(_, x)
         | Expr::Deref(x)
@@ -11166,52 +11832,52 @@ fn desugar_fmt_expr(e: &mut Expr, fname: &str, locals: &HashSet<String>) -> RsaR
         | Expr::Field { recv: x, .. }
         | Expr::Cast(x, _)
         | Expr::Try(x) => {
-            desugar_fmt_expr(x, fname, locals)?;
+            desugar_fmt_expr(x, fname, locals, tys, cur, cx)?;
         }
-        Expr::Block(stmts) => desugar_fmt_stmts(stmts, fname, locals)?,
+        Expr::Block(stmts) => desugar_fmt_stmts(stmts, fname, locals, tys, cur, cx)?,
         Expr::If { cond, then, els } => {
-            desugar_fmt_expr(cond, fname, locals)?;
-            desugar_fmt_stmts(then, fname, locals)?;
+            desugar_fmt_expr(cond, fname, locals, tys, cur, cx)?;
+            desugar_fmt_stmts(then, fname, locals, tys, cur, cx)?;
             if let Some(els) = els {
-                desugar_fmt_expr(els, fname, locals)?;
+                desugar_fmt_expr(els, fname, locals, tys, cur, cx)?;
             }
         }
         Expr::While { cond, body } => {
-            desugar_fmt_expr(cond, fname, locals)?;
-            desugar_fmt_stmts(body, fname, locals)?;
+            desugar_fmt_expr(cond, fname, locals, tys, cur, cx)?;
+            desugar_fmt_stmts(body, fname, locals, tys, cur, cx)?;
         }
         Expr::For { iter, body, .. } => {
-            desugar_fmt_expr(iter, fname, locals)?;
-            desugar_fmt_stmts(body, fname, locals)?;
+            desugar_fmt_expr(iter, fname, locals, tys, cur, cx)?;
+            desugar_fmt_stmts(body, fname, locals, tys, cur, cx)?;
         }
-        Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, locals)?,
+        Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, locals, tys, cur, cx)?,
         Expr::Match { scrutinee, arms } => {
-            desugar_fmt_expr(scrutinee, fname, locals)?;
+            desugar_fmt_expr(scrutinee, fname, locals, tys, cur, cx)?;
             for arm in arms {
-                desugar_fmt_stmts(&mut arm.stmts, fname, locals)?;
+                desugar_fmt_stmts(&mut arm.stmts, fname, locals, tys, cur, cx)?;
                 if let Some(t) = arm.tail.as_mut() {
-                    desugar_fmt_expr(t, fname, locals)?;
+                    desugar_fmt_expr(t, fname, locals, tys, cur, cx)?;
                 }
             }
         }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields.iter_mut() {
-                desugar_fmt_expr(v, fname, locals)?;
+                desugar_fmt_expr(v, fname, locals, tys, cur, cx)?;
             }
         }
         Expr::BuiltinPrint { name, args } => {
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals)?;
+                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
             }
             if name == "println" || name == "format" {
                 let nm = name.clone();
                 let old_args = std::mem::take(args);
-                *e = rewrite_print(&nm, old_args, fname, locals)?;
+                *e = rewrite_print(&nm, old_args, fname, locals, tys, cur, cx)?;
             }
         }
         Expr::Tuple(es) | Expr::Array(es) => {
             for x in es.iter_mut() {
-                desugar_fmt_expr(x, fname, locals)?;
+                desugar_fmt_expr(x, fname, locals, tys, cur, cx)?;
             }
         }
         _ => {}
@@ -11220,16 +11886,18 @@ fn desugar_fmt_expr(e: &mut Expr, fname: &str, locals: &HashSet<String>) -> RsaR
 }
 
 /// Rewrite one println!/format! node: parse its fmt, resolve each
-/// placeholder to an argument, and rebuild it with a simplified fmt
-/// (plain `{}` only). A non-literal fmt is left for
-/// `lower_builtin_print` to reject with its own message. In this
-/// step any non-plain spec is a loud rejection; radix/width/Debug
-/// land in the next step.
+/// placeholder to an argument (building helper calls for specs),
+/// and rebuild it with a simplified fmt (plain `{}` only). A
+/// non-literal fmt is left for `lower_builtin_print` to reject with
+/// its own message.
 fn rewrite_print(
     name: &str,
     args: Vec<Expr>,
     fname: &str,
     locals: &HashSet<String>,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
 ) -> RsaResult<Expr> {
     let fmt = match args.first() {
         Some(Expr::Str(s)) => s.clone(),
@@ -11258,11 +11926,6 @@ fn rewrite_print(
                 }
             }
             FmtSeg::Hole { arg, spec, raw } => {
-                if !spec.is_plain() {
-                    return Err(RsaError::lower(format!(
-                        "in fn '{fname}': format placeholder '{{{raw}}}' is not in the cluster 6 v1 slice yet (radix/width/Debug land in the next step)"
-                    )));
-                }
                 let resolved: Expr = match arg {
                     FmtArgRef::Implicit => {
                         let i = implicit;
@@ -11294,8 +11957,9 @@ fn rewrite_print(
                         Expr::Path(nm.clone())
                     }
                 };
+                let out_arg = rewrite_hole(resolved, spec, raw, fname, tys, cur, cx)?;
                 out_fmt.push_str("{}");
-                out_args.push(resolved);
+                out_args.push(out_arg);
             }
         }
     }
@@ -11314,6 +11978,115 @@ fn rewrite_print(
     } else {
         Ok(inner)
     }
+}
+
+/// Rewrite one placeholder's argument: plain `{}` passes through
+/// (except Display on a proven Option/Result, which Rust rejects);
+/// `{:?}` builds the Debug rendering (a match for Option/Result);
+/// a radix builds an `rsa_fmt_int_base` call; a width builds an
+/// `rsa_fmt_int_base` (base 10) or `rsa_fmt_pad_string` call.
+fn rewrite_hole(
+    arg: Expr,
+    spec: &FmtSpec,
+    raw: &str,
+    fname: &str,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> RsaResult<Expr> {
+    if spec.is_plain() {
+        if let Some(t) = infer_expr_ty(&arg, tys, cur, cx) {
+            if let Some((base, _)) = split_generic(&norm_ty(&t)) {
+                if base == "Option" || base == "Result" {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `{{}}` on type '{t}' is not in the v1 slice (Display is not implemented for Option/Result; use `{{:?}}`)"
+                    )));
+                }
+            }
+        }
+        return Ok(arg);
+    }
+    let ty = infer_expr_ty(&arg, tys, cur, cx).ok_or_else(|| {
+        RsaError::lower(format!(
+            "in fn '{fname}': format placeholder '{{{raw}}}' needs a provable argument type (bind the argument to a `let` with an annotation first)"
+        ))
+    })?;
+    let t = norm_ty(&ty);
+    if spec.debug {
+        let dbg = fmt_debug_expr(arg, &t, fname)?;
+        if spec.width.is_some() {
+            let (w, fill, align) = fmt_pad_params(spec, false);
+            return Ok(fmt_call(
+                "rsa_fmt_pad_string",
+                vec![
+                    fmt_copy(dbg),
+                    Expr::Int(w.to_string()),
+                    Expr::Int(fill.to_string()),
+                    Expr::Int(align.to_string()),
+                ],
+            ));
+        }
+        return Ok(dbg);
+    }
+    if let Some(base) = spec.radix {
+        let (_, bits) = int_ty_info(&t).ok_or_else(|| {
+            RsaError::lower(format!(
+                "in fn '{fname}': radix format '{{{raw}}}' needs an integer argument (got '{t}')"
+            ))
+        })?;
+        // Two's-complement digit counts (probed against rustc 1.75):
+        // hex = bits/4, binary = bits, octal = ceil(bits/3).
+        let digits: i64 = match base {
+            16 => (bits / 4) as i64,
+            2 => bits as i64,
+            8 => ((bits + 2) / 3) as i64,
+            _ => unreachable!(),
+        };
+        let (w, fill, align) = fmt_pad_params(spec, true);
+        return Ok(fmt_call(
+            "rsa_fmt_int_base",
+            vec![
+                fmt_int_arg(arg),
+                Expr::Int(base.to_string()),
+                Expr::Int(digits.to_string()),
+                Expr::Bool(spec.upper),
+                Expr::Int(w.to_string()),
+                Expr::Int(fill.to_string()),
+                Expr::Int(align.to_string()),
+            ],
+        ));
+    }
+    // Width / fill / align with no radix and no debug.
+    if int_ty_info(&t).is_some() {
+        let (w, fill, align) = fmt_pad_params(spec, true);
+        return Ok(fmt_call(
+            "rsa_fmt_int_base",
+            vec![
+                fmt_int_arg(arg),
+                Expr::Int("10".to_string()),
+                Expr::Int("0".to_string()),
+                Expr::Bool(false),
+                Expr::Int(w.to_string()),
+                Expr::Int(fill.to_string()),
+                Expr::Int(align.to_string()),
+            ],
+        ));
+    }
+    if ty_is_str_like(&t) || t == "bool" {
+        let (w, fill, align) = fmt_pad_params(spec, false);
+        return Ok(fmt_call(
+            "rsa_fmt_pad_string",
+            vec![
+                fmt_copy(arg),
+                Expr::Int(w.to_string()),
+                Expr::Int(fill.to_string()),
+                Expr::Int(align.to_string()),
+            ],
+        ));
+    }
+    Err(RsaError::lower(format!(
+        "in fn '{fname}': width format '{{{raw}}}' on type '{t}' is not in the v1 slice (only ints, bools and strings)"
+    )))
 }
 
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
@@ -12278,6 +13051,38 @@ fn lower_expr(
                     )),
                     Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
                 }
+            }
+            // Cluster 6 (muse 44477/44585): the fmt helper calls
+            // built by `desugar_fmt` — bare names the crate never
+            // declares, lowered to direct SLA calls (String::new
+            // precedent). Arity is fixed per helper; arguments lower
+            // plainly (casts, format! copies and matches included).
+            Expr::Path(p)
+                if p == "rsa_fmt_int_base"
+                    || p == "rsa_fmt_pad_str"
+                    || p == "rsa_fmt_pad_string"
+                    || p == "rsa_debug_str"
+                    || p == "rsa_debug_string" =>
+            {
+                let want = match p.as_str() {
+                    "rsa_fmt_int_base" => 7,
+                    "rsa_fmt_pad_str" | "rsa_fmt_pad_string" => 4,
+                    "rsa_debug_str" | "rsa_debug_string" => 1,
+                    _ => unreachable!(),
+                };
+                if args.len() != want {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': internal fmt helper `{p}` takes {want} arguments (got {})",
+                        args.len()
+                    )));
+                }
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    parts.push(lower_expr(
+                        a, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    )?);
+                }
+                Ok(format!("{p}({})", parts.join(", ")))
             }
             Expr::Path(p) => {
                 // Call position: a local can never be called (no fn
@@ -13468,10 +14273,94 @@ mod tests {
 
     #[test]
     fn cluster6_spec_rejected_in_slice1() {
-        let e = emit_err("fn main() -> i32 { println!(\"{:x}\", 255); return 0; }");
-        assert!(e.contains("not in the cluster 6 v1 slice"), "{e}");
+        // Slice 2 landed radix support, so `{:x}` now lowers; precision
+        // stays a loud rejection.
+        let e = emit_err("fn main() -> i32 { println!(\"{:.2}\", 255); return 0; }");
+        assert!(e.contains("precision is not in the v1 slice"), "{e}");
         let e = emit_err("fn main() -> i32 { println!(\"{} {}\", 1); return 0; }");
         assert!(e.contains("not enough arguments"), "{e}");
+    }
+
+    // Cluster 6 slice 2 (muse 44477/44585): radix/width/Debug.
+    #[test]
+    fn cluster6_hex_and_width_helpers() {
+        let sla = emit(
+            "fn main() -> i32 { println!(\"{:x} {:X} {:b}\", 255, 255, 5); println!(\"[{:>5}] [{:<3}] [{:05}]\", 42, 7, 13); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_fmt_int_base"), "{sla}");
+        assert!(
+            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, false, 0, 32, 1)"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, true, 0, 32, 1)"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_fmt_int_base((5 as i64), 2, 32, false, 0, 32, 1)"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_fmt_int_base((42 as i64), 10, 0, false, 5, 32, 1)"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_fmt_int_base((7 as i64), 10, 0, false, 3, 32, 0)"),
+            "{sla}"
+        );
+        assert!(
+            sla.contains("rsa_fmt_int_base((13 as i64), 10, 0, false, 5, 48, 1)"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_debug_option_match() {
+        let sla = emit(
+            "fn main() -> i32 { let o: Option<i32> = Some(3); println!(\"{:?}\", o); return 0; }",
+        );
+        assert!(sla.contains("match o {"), "{sla}");
+        assert!(
+            sla.contains("Some(__fmt_v) => { format(\"Some({})\", __fmt_v) },"),
+            "{sla}"
+        );
+        assert!(sla.contains("None => { format(\"None\") },"), "{sla}");
+    }
+
+    #[test]
+    fn cluster6_debug_string_and_width() {
+        let sla = emit(
+            "fn main() -> i32 { println!(\"{:?}\", \"hi\"); println!(\"[{:>5}]\", \"ab\"); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_debug_string"), "{sla}");
+        assert!(
+            sla.contains("rsa_debug_string(format(\"{}\", \"hi\"))"),
+            "{sla}"
+        );
+        assert!(sla.contains("fn rsa_fmt_pad_string"), "{sla}");
+        assert!(
+            sla.contains("rsa_fmt_pad_string(format(\"{}\", \"ab\"), 5, 32, 1)"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn cluster6_no_helpers_for_plain_fmt() {
+        let sla = emit("fn main() -> i32 { println!(\"hi {}\", 1); return 0; }");
+        assert!(!sla.contains("rsa_fmt_"), "{sla}");
+        assert!(!sla.contains("rsa_debug_"), "{sla}");
+    }
+
+    #[test]
+    fn cluster6_spec_rejects() {
+        let e = emit_err("fn main() -> i32 { println!(\"{:?}\", 'a'); return 0; }");
+        assert!(e.contains("`{:?}` on char"), "{e}");
+        let e = emit_err("fn main() -> i32 { println!(\"{:x}\", \"hi\"); return 0; }");
+        assert!(e.contains("radix format"), "{e}");
+        let e = emit_err(
+            "struct P { x: i32 } fn main() -> i32 { let p = P { x: 1 }; println!(\"{:>5}\", p.x); return 0; }",
+        );
+        assert!(e.contains("needs a provable argument type"), "{e}");
     }
 
     #[test]
