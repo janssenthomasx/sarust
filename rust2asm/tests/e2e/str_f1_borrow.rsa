@@ -1,0 +1,9 @@
+// D-IMPL-4-F1: interpolated format! result borrowed as &str; the view
+// must take the STRING_BUF_AS_STR form (same root as str_f1_view).
+// Expect .rsa: LOWER-OK + RUN, output ab (no trailing NULs).
+fn main() -> i32 {
+    let t = format!("{}{}", "a", "b");
+    let v: &str = &t;
+    println!("{}", v);
+    return 0;
+}

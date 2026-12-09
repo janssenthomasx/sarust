@@ -1,0 +1,10 @@
+// D-IMPL-4-F1: interpolated format! result bound to an annotated String;
+// the Str view must take the STRING_BUF_AS_STR form (a direct STR_LEN
+// would read the buffer capacity 52, not the content length 2).
+// Expect .rsa: LOWER-OK + RUN, output ab (no trailing NULs).
+fn main() -> i32 {
+    let a = "a";
+    let s: String = format!("{}{}", a, "b");
+    println!("{}", s);
+    return 0;
+}

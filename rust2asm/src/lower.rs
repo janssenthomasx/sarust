@@ -2622,7 +2622,7 @@ impl Cx {
                 if let Some(t) = ty {
                     if ty_is_str(t) {
                         if let Some(e) = init {
-                            if expr_str_kind(e, kinds, cur, self) == Some(StrKind::Raw) {
+                            if expr_str_kind(e, kinds, cur, self).is_some_and(StrKind::is_raw) {
                                 self.uses_str_view = true;
                             }
                         }
@@ -2635,7 +2635,7 @@ impl Cx {
             Stmt::Return(e) => {
                 if ret_is_str {
                     if let Some(e) = e {
-                        if expr_str_kind(e, kinds, cur, self) == Some(StrKind::Raw) {
+                        if expr_str_kind(e, kinds, cur, self).is_some_and(StrKind::is_raw) {
                             self.uses_str_view = true;
                         }
                     }
@@ -2650,7 +2650,7 @@ impl Cx {
             Stmt::Assign { target, value } => {
                 if let AssignTarget::Path(name) = target {
                     if kinds.get(name) == Some(&StrKind::Str)
-                        && expr_str_kind(value, kinds, cur, self) == Some(StrKind::Raw)
+                        && expr_str_kind(value, kinds, cur, self).is_some_and(StrKind::is_raw)
                     {
                         self.uses_str_view = true;
                     }
@@ -2700,7 +2700,7 @@ impl Cx {
                         if let Some(params) = self.fn_params(&mangled) {
                             for (i, a) in args.iter().enumerate() {
                                 if params.get(i).map(|t| ty_is_str(t)).unwrap_or(false)
-                                    && expr_str_kind(a, kinds, cur, self) == Some(StrKind::Raw)
+                                    && expr_str_kind(a, kinds, cur, self).is_some_and(StrKind::is_raw)
                                 {
                                     self.uses_str_view = true;
                                 }
@@ -2738,7 +2738,7 @@ impl Cx {
             Expr::Ref { inner, .. } => {
                 // M4 (s05f): `&m` of a raw String lowers to the Str
                 // view, which needs the STR_PTR/STR_LEN macros.
-                if expr_str_kind(inner, kinds, cur, self) == Some(StrKind::Raw) {
+                if expr_str_kind(inner, kinds, cur, self).is_some_and(StrKind::is_raw) {
                     self.uses_str_view = true;
                 }
                 self.scan_str_view_expr(inner, kinds, cur, ret_is_str);
@@ -3358,17 +3358,43 @@ fn collect_locals_expr(e: &Expr, out: &mut HashSet<String>) {
 /// What the frontend can prove about a value's string representation
 /// (S07 fix, muse 34135). `.rsa` `String`/`&str` map to SLA `Str`,
 /// but a string literal or a `format!` result is a raw SLA String,
-/// and the two do not interoperate (S05). `==`/`!=` on strings must
-/// lower to a content comparison (`str_eq` for raw, `str_equal` for
+/// and the two do not interoperate (S05). The raw form splits in two
+/// (D-IMPL-4-F1): a literal is a slice (`Raw`), a `format!` result is
+/// a String buffer (`RawBuf`), and a direct `STR_LEN` view reads the
+/// buffer capacity instead of the content length. `==`/`!=` on strings
+/// must lower to a content comparison (`str_eq` for raw, `str_equal` for
 /// Str); anything unprovable is loudly rejected, never silently
 /// compared by handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StrKind {
-    /// Raw SLA String: a string literal or a `format!` result.
+    /// Raw SLA String that is a slice: a string literal, or a local
+    /// bound from one. A direct `STR_PTR`/`STR_LEN` view reads its
+    /// true length.
     Raw,
+    /// Raw SLA String that is a String buffer (Vec): a `format!`
+    /// result, `String::new` / `String::from` / `.to_string()`, or a
+    /// local bound from one. A direct `STR_PTR`/`STR_LEN` view reads
+    /// the buffer capacity, not the content length (D-IMPL-4-F1: the
+    /// SLA codegen sizes a `format` buffer at the literal length plus
+    /// 24 per interpolated argument, and `STR_LEN` is `SLICE_GET_LEN`,
+    /// which reads the second word = capacity); views of a buffer must
+    /// go through `STRING_BUF_AS_STR` (`VEC_AS_SLICE`, which reads
+    /// `Vec_len`). A literal must NOT take that form (`VEC_AS_SLICE`
+    /// reads past a 16-byte slice: probed `BorrowConflict`,
+    /// p_f1_literal).
+    RawBuf,
     /// SLA `Str`: an annotated `String` / `&str` binding, param, or
     /// fn return.
     Str,
+}
+
+impl StrKind {
+    /// Whether this kind is a raw String in either representation
+    /// (slice or buffer). Most sites only need "raw vs Str"; the view
+    /// builders split Raw from RawBuf themselves.
+    fn is_raw(self) -> bool {
+        matches!(self, StrKind::Raw | StrKind::RawBuf)
+    }
 }
 
 /// A `.rsa` type string names a Str value iff it normalizes to
@@ -3453,23 +3479,23 @@ fn expr_str_kind(
 ) -> Option<StrKind> {
     match e {
         Expr::Str(_) => Some(StrKind::Raw),
-        Expr::BuiltinPrint { name, .. } if name == "format" => Some(StrKind::Raw),
+        Expr::BuiltinPrint { name, .. } if name == "format" => Some(StrKind::RawBuf),
         Expr::Path(p) if !p.contains("::") => local_strs.get(p).copied(),
         Expr::Call { func, args, .. } => {
             if let Expr::Path(p) = func.as_ref() {
                 // D-IMPL-3 (muse 42420): `String::new()` lowers to
-                // `format("")`, a raw String — so a let-init from it
-                // proves the local Raw.
+                // `format("")`, a raw String buffer — so a let-init from it
+                // proves the local RawBuf.
                 if p == "String::new" && args.is_empty() {
-                    return Some(StrKind::Raw);
+                    return Some(StrKind::RawBuf);
                 }
                 // D-IMPL-3 (muse 42420): `String::from(x)` lowers to
-                // `format(...)`, a raw String — so a let-init from it
-                // proves the local Raw. Gated on arity only: an
+                // `format(...)`, a raw String buffer — so a let-init from it
+                // proves the local RawBuf. Gated on arity only: an
                 // invalid argument is rejected by the lowering
                 // itself, so no kind escapes (same as `String::new`).
                 if p == "String::from" && args.len() == 1 {
-                    return Some(StrKind::Raw);
+                    return Some(StrKind::RawBuf);
                 }
                 if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
                     if let Some(Some(ret)) = cx.fn_ret(&mangled) {
@@ -3482,13 +3508,13 @@ fn expr_str_kind(
             None
         }
         // D-IMPL-3 (muse 42420): `.to_string()` on an integer lowers
-        // to `format!`, which yields a raw String — so a let-init (or
-        // assignment) from it proves the local Raw. Only when the
+        // to `format!`, which yields a raw String buffer — so a let-init (or
+        // assignment) from it proves the local RawBuf. Only when the
         // receiver is provably an integer; otherwise the lowering
         // rejects the call itself and no kind is recorded.
         Expr::MethodCall { recv, name, .. } if name == "to_string" => {
             if expr_is_int(recv, cur, cx) {
-                Some(StrKind::Raw)
+                Some(StrKind::RawBuf)
             } else {
                 None
             }
@@ -3517,7 +3543,7 @@ fn expr_str_kind(
         // lowering, and `&s` of a Str local (`&&str`) is not a Str
         // value, so neither yields a kind here.
         Expr::Ref { mutable, inner } => {
-            if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
+            if !mutable && expr_str_kind(inner, local_strs, cur, cx).is_some_and(StrKind::is_raw) {
                 Some(StrKind::Str)
             } else {
                 None
@@ -3558,8 +3584,9 @@ fn expr_is_int(e: &Expr, cur: &[String], cx: &Cx) -> bool {
     }
 }
 
-/// Build a zero-copy `Str` view of a raw SLA String (S05 fix, muse
-/// 34483, ruling A): `Str { ptr: STR_PTR(<arg>) as u64, len: STR_LEN(<arg>) }`.
+/// Build a zero-copy `Str` view of a raw SLA String that is a slice
+/// (S05 fix, muse 34483, ruling A): `Str { ptr: STR_PTR(<arg>) as u64,
+/// len: STR_LEN(<arg>) }`.
 /// Only the slice record's (ptr, len) is read; no bytes are copied.
 /// `arg` must be a cheap, single-evaluation expression (a string
 /// literal or a bare local path): the macros materialize their operand
@@ -3568,8 +3595,40 @@ fn expr_is_int(e: &Expr, cur: &[String], cx: &Cx) -> bool {
 /// Non-trivial raw values are hoisted to a temp local by
 /// `hoist_str_views` before lowering; if one still reaches here, the
 /// caller rejects loudly instead of duplicating it.
+/// A String buffer must NOT take this form (its second word is the
+/// capacity, not the length — D-IMPL-4-F1); use `str_view_of_buf`.
 fn str_view_of(arg: &str) -> String {
     format!("Str {{ ptr: STR_PTR({arg}) as u64, len: STR_LEN({arg}) }}")
+}
+
+/// Build a zero-copy `Str` view of a raw SLA String that is a String
+/// buffer (D-IMPL-4-F1): the buffer is a Vec, so the view must go
+/// through `STRING_BUF_AS_STR` (`VEC_AS_SLICE`, which reads `Vec_len`),
+/// the form the SLA codegen itself uses for String values
+/// (`println.rs` `emit_print_string_value`, `call.rs`
+/// `gen_str_eq_slice`). The macro expands twice (once per field), so
+/// the same single-evaluation gate as `str_view_of` applies: `arg`
+/// must be a bare local path. A string literal must NOT take this form
+/// (`VEC_AS_SLICE` reads `Vec_len` at offset 16, past a 16-byte slice:
+/// probed `BorrowConflict`, p_f1_literal).
+fn str_view_of_buf(arg: &str) -> String {
+    format!("Str {{ ptr: STR_PTR(STRING_BUF_AS_STR({arg})) as u64, len: STR_LEN(STRING_BUF_AS_STR({arg})) }}")
+}
+
+/// Whether `e` is a String buffer (Vec) rather than a slice: a literal
+/// is a slice; a `format!` result is a buffer; a bare local propagates
+/// its stored kind; `&raw` recurses into the inner. Only literals,
+/// bare locals and `&`-borrows reach the view builders, so anything
+/// else answers false (the caller rejects it loudly).
+fn expr_is_str_buf(e: &Expr, local_strs: &HashMap<String, StrKind>) -> bool {
+    match e {
+        Expr::Str(_) => false,
+        Expr::Path(p) if !p.contains("::") => {
+            local_strs.get(p) == Some(&StrKind::RawBuf)
+        }
+        Expr::Ref { inner, .. } => expr_is_str_buf(inner, local_strs),
+        _ => false,
+    }
 }
 
 /// A raw-String expression that may be wrapped in a view in place: a
@@ -3581,7 +3640,8 @@ fn is_view_coercible(e: &Expr) -> bool {
 }
 
 /// Lower `e` as a raw String coerced to a `Str` view (S05 fix): wrap a
-/// literal / local path in `str_view_of`; a non-trivial raw value
+/// literal / local path in `str_view_of` (a slice) or `str_view_of_buf`
+/// (a String buffer, D-IMPL-4-F1); a non-trivial raw value
 /// reaching here was missed by the hoist pass and is loudly rejected
 /// (duplicating it would evaluate it twice) instead of silently
 /// miscompiled.
@@ -3602,16 +3662,23 @@ fn lower_str_view_arg(
         )));
     }
     let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-    Ok(str_view_of(&lowered))
+    // D-IMPL-4-F1: a buffer takes the STRING_BUF_AS_STR form (a direct
+    // STR_LEN would read its capacity); a slice takes the direct form.
+    Ok(if expr_is_str_buf(e, local_strs) {
+        str_view_of_buf(&lowered)
+    } else {
+        str_view_of(&lowered)
+    })
 }
 
 /// (ptr, len) parts of a proven-string expression for the wrap-string
-/// externs (D-IMPL-3 N03 `contains`, muse 42420): a raw String
-/// contributes `STR_PTR(x)` / `STR_LEN(x)` (a bare local or literal
-/// only — a computed value would evaluate twice, S05); a Str
-/// contributes `x.ptr as ptr` / `x.len` (a bare local only, or `&raw`
-/// recursing into the inner). Anything else is a loud rejection, not
-/// a guessed view.
+/// externs (D-IMPL-3 N03 `contains`, muse 42420): a raw slice
+/// contributes `STR_PTR(x)` / `STR_LEN(x)`; a raw buffer contributes
+/// the `STRING_BUF_AS_STR` form (D-IMPL-4-F1: a direct `STR_LEN` would
+/// read its capacity); a Str contributes `x.ptr as ptr` / `x.len`
+/// (a bare local only, or `&raw` recursing into the inner). A bare
+/// local or literal only — a computed value would evaluate twice, S05.
+/// Anything else is a loud rejection, not a guessed view.
 #[allow(clippy::too_many_arguments)]
 fn str_ptr_len_parts(
     e: &Expr,
@@ -3625,22 +3692,34 @@ fn str_ptr_len_parts(
     cx: &Cx,
 ) -> RsaResult<(String, String)> {
     match kind {
-        StrKind::Raw => {
+        StrKind::Raw | StrKind::RawBuf => {
             if !is_view_coercible(e) {
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `.contains()` receiver/pattern must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
                 )));
             }
             let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-            Ok((format!("STR_PTR({lowered})"), format!("STR_LEN({lowered})")))
+            if kind == StrKind::RawBuf {
+                Ok((
+                    format!("STR_PTR(STRING_BUF_AS_STR({lowered}))"),
+                    format!("STR_LEN(STRING_BUF_AS_STR({lowered}))"),
+                ))
+            } else {
+                Ok((format!("STR_PTR({lowered})"), format!("STR_LEN({lowered})")))
+            }
         }
         StrKind::Str => {
             // `&raw` recurses into the inner: the view is of the inner.
             if let Expr::Ref { mutable, inner } = e {
-                if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
-                    return str_ptr_len_parts(
-                        inner, StrKind::Raw, in_main, fname, ret_ty, cur, locals, local_strs, cx,
-                    );
+                if !mutable {
+                    if let Some(inner_kind) = expr_str_kind(inner, local_strs, cur, cx) {
+                        if inner_kind.is_raw() {
+                            return str_ptr_len_parts(
+                                inner, inner_kind, in_main, fname, ret_ty, cur, locals,
+                                local_strs, cx,
+                            );
+                        }
+                    }
                 }
             }
             if !matches!(e, Expr::Path(_)) {
@@ -3655,12 +3734,13 @@ fn str_ptr_len_parts(
 }
 
 /// Str view expression of a proven-string expression (D-IMPL-3 N04a
-/// `trim`, muse 42420): a raw String contributes
-/// `Str { ptr: STR_PTR(x) as u64, len: STR_LEN(x) }` (a bare local or
-/// literal only — a computed value would evaluate twice, S05); a Str
+/// `trim`, muse 42420): a raw slice contributes
+/// `Str { ptr: STR_PTR(x) as u64, len: STR_LEN(x) }`; a raw buffer
+/// contributes the `STRING_BUF_AS_STR` form (D-IMPL-4-F1); a Str
 /// contributes the local itself (a bare local only, or `&raw`
-/// recursing into the inner). Anything else is a loud rejection, not
-/// a guessed view. (Sibling of `str_ptr_len_parts`, which returns the
+/// recursing into the inner). A bare local or literal only — a computed
+/// value would evaluate twice, S05. Anything else is a loud rejection,
+/// not a guessed view. (Sibling of `str_ptr_len_parts`, which returns the
 /// (ptr, len) parts for the wrap externs; trim needs the whole view
 /// for the guarded helper.)
 #[allow(clippy::too_many_arguments)]
@@ -3677,23 +3757,31 @@ fn str_view_expr(
     cx: &Cx,
 ) -> RsaResult<String> {
     match kind {
-        StrKind::Raw => {
+        StrKind::Raw | StrKind::RawBuf => {
             if !is_view_coercible(e) {
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `{method}` receiver must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
                 )));
             }
             let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-            Ok(str_view_of(&lowered))
+            Ok(if kind == StrKind::RawBuf {
+                str_view_of_buf(&lowered)
+            } else {
+                str_view_of(&lowered)
+            })
         }
         StrKind::Str => {
             // `&raw` recurses into the inner: the view is of the inner.
             if let Expr::Ref { mutable, inner } = e {
-                if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
-                    return str_view_expr(
-                        inner, StrKind::Raw, method, in_main, fname, ret_ty, cur, locals,
-                        local_strs, cx,
-                    );
+                if !mutable {
+                    if let Some(inner_kind) = expr_str_kind(inner, local_strs, cur, cx) {
+                        if inner_kind.is_raw() {
+                            return str_view_expr(
+                                inner, inner_kind, method, in_main, fname, ret_ty, cur, locals,
+                                local_strs, cx,
+                            );
+                        }
+                    }
                 }
             }
             if !matches!(e, Expr::Path(_)) {
@@ -3790,8 +3878,10 @@ fn split_call_views(
 /// of a frame-local String would dangle once the frame is gone
 /// (probed: r1_view_return prints garbage, r2_copy_return prints
 /// `hi`), so the return site copies the bytes into a fresh owned
-/// buffer with `str_from_bytes` instead of taking a view. Raw values
-/// copy from `STR_PTR`/`STR_LEN`; Str values copy from their `.ptr` /
+/// buffer with `str_from_bytes` instead of taking a view. Raw slices
+/// copy from `STR_PTR`/`STR_LEN`; raw buffers copy from the
+/// `STRING_BUF_AS_STR` form (D-IMPL-4-F1: a direct `STR_LEN` would
+/// read the buffer capacity); Str values copy from their `.ptr` /
 /// `.len` fields. The same single-evaluation gate as
 /// `lower_str_view_arg` applies: only literals and bare locals are
 /// copied in place; anything else must be hoisted first (H3).
@@ -3815,6 +3905,9 @@ fn lower_str_copy_arg(
     let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
     Ok(match kind {
         StrKind::Raw => format!("str_from_bytes(STR_PTR({lowered}) as u64, STR_LEN({lowered}))"),
+        StrKind::RawBuf => format!(
+            "str_from_bytes(STR_PTR(STRING_BUF_AS_STR({lowered})) as u64, STR_LEN(STRING_BUF_AS_STR({lowered})))"
+        ),
         StrKind::Str => format!("str_from_bytes({lowered}.ptr, {lowered}.len)"),
     })
 }
@@ -3888,7 +3981,7 @@ fn lower_expected(
     if ty_is_str_like(expected_ty) {
         if let Some(kind) = expr_str_kind(e, local_strs, cur, cx) {
             return match (site, kind) {
-                (StrSite::View, StrKind::Raw) => lower_str_view_arg(
+                (StrSite::View, StrKind::Raw | StrKind::RawBuf) => lower_str_view_arg(
                     e, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                 ),
                 (StrSite::Copy, _) => lower_str_copy_arg(
@@ -4072,7 +4165,7 @@ fn collect_local_strs_stmts(
             Stmt::Assign { target, value } => {
                 if let AssignTarget::Path(name) = target {
                     match expr_str_kind(value, out, cur, cx) {
-                        Some(StrKind::Raw) if out.get(name) == Some(&StrKind::Str) => {}
+                        Some(k) if k.is_raw() && out.get(name) == Some(&StrKind::Str) => {}
                         Some(k) => {
                             out.insert(name.clone(), k);
                         }
@@ -5062,7 +5155,7 @@ impl<'a> BorrowPass<'a> {
     ) -> RsaResult<Option<(Place, bool)>> {
         if !mutable {
             match expr_str_kind(inner, self.str_kinds, self.cur, self.cx) {
-                Some(StrKind::Raw) => return Ok(None),
+                Some(StrKind::Raw | StrKind::RawBuf) => return Ok(None),
                 Some(StrKind::Str) => {
                     return Err(self.lower_err(format!(
                         "in fn '{}': borrowing a Str value (`&s` where `s` is already a String/`&str`) lands after M4 in rust2asm v1: pass the Str value directly",
@@ -5726,7 +5819,7 @@ impl<'a> BorrowPass<'a> {
             Expr::Ref { mutable, inner } => {
                 let is_view = !mutable
                     && expr_str_kind(inner, self.str_kinds, self.cur, self.cx)
-                        == Some(StrKind::Raw);
+                        .is_some_and(StrKind::is_raw);
                 if !is_view && !in_call_arg {
                     return true;
                 }
@@ -10274,7 +10367,7 @@ fn lower_stmt(
             // S05: a raw String assigned to a Str local takes the view.
             if let AssignTarget::Path(name) = target {
                 if local_strs.get(name) == Some(&StrKind::Str)
-                    && expr_str_kind(value, local_strs, cur, cx) == Some(StrKind::Raw)
+                    && expr_str_kind(value, local_strs, cur, cx).is_some_and(StrKind::is_raw)
                 {
                     s.push_str(&lower_str_view_arg(
                         value, in_main, fname, ret_ty, cur, locals, local_strs, cx,
@@ -10506,7 +10599,7 @@ fn lower_push_str(
     }
     let arg_s = lower_expr(arg, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
     match expr_str_kind(recv, local_strs, cur, cx) {
-        Some(StrKind::Raw) => Ok(format!(
+        Some(StrKind::Raw | StrKind::RawBuf) => Ok(format!(
             "{recv_name} = format(\"{{}}{{}}\", {recv_name}, {arg_s})"
         )),
         Some(StrKind::Str) => {
@@ -10605,13 +10698,17 @@ fn lower_for(
             let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
             let view = match kind {
                 StrKind::Str => recv_s,
-                StrKind::Raw => {
+                StrKind::Raw | StrKind::RawBuf => {
                     if !is_view_coercible(recv) {
                         return Err(RsaError::lower(format!(
                             "in fn '{fname}': `.chars()` receiver must be a local String binding or a string literal (a computed String value has no proven view here)"
                         )));
                     }
-                    str_view_of(&recv_s)
+                    if kind == StrKind::RawBuf {
+                        str_view_of_buf(&recv_s)
+                    } else {
+                        str_view_of(&recv_s)
+                    }
                 }
             };
             let mut idx = format!("__s08_{var}_idx");
@@ -10905,7 +11002,7 @@ fn lower_expr(
                             )?;
                             Ok(format!("format(\"{{}}\", {view})"))
                         }
-                        Some(StrKind::Raw) => Err(RsaError::lower(format!(
+                        Some(StrKind::Raw | StrKind::RawBuf) => Err(RsaError::lower(format!(
                             "in fn '{fname}': `String::from()` takes a `&str`: pass a string literal, a `&str` value, or `&s` (a bare String value needs `&`)"
                         ))),
                         None => Err(RsaError::lower(format!(
@@ -11131,7 +11228,7 @@ fn lower_expr(
                     Expr::Str(_) => Some(StrKind::Raw),
                     Expr::Ref { mutable, inner } => {
                         if !mutable
-                            && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw)
+                            && expr_str_kind(inner, local_strs, cur, cx).is_some_and(StrKind::is_raw)
                         {
                             Some(StrKind::Str)
                         } else {
@@ -11142,7 +11239,7 @@ fn lower_expr(
                 };
                 let arg_kind = match arg_kind {
                     Some(StrKind::Str) => StrKind::Str,
-                    Some(StrKind::Raw) => {
+                    Some(StrKind::Raw | StrKind::RawBuf) => {
                         // A string literal is a `&str` pattern; a
                         // bare String local is not (it needs `&`).
                         if matches!(arg, Expr::Str(_)) {
@@ -11299,7 +11396,7 @@ fn lower_expr(
             // borrow — the view is taken of the inner value here, so
             // let-init / call-arg / return sites all see it.
             if !mutable {
-                if expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
+                if expr_str_kind(inner, local_strs, cur, cx).is_some_and(StrKind::is_raw) {
                     return lower_str_view_arg(
                         inner, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                     );
@@ -11357,7 +11454,7 @@ fn lower_expr(
                 let kl = expr_str_kind(l, local_strs, cur, cx);
                 let kr = expr_str_kind(r, local_strs, cur, cx);
                 match (kl, kr) {
-                    (Some(StrKind::Raw), Some(StrKind::Raw)) => {
+                    (Some(a), Some(b)) if a.is_raw() && b.is_raw() => {
                         let call = format!(
                             "str_eq({}, {})",
                             lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
@@ -13775,7 +13872,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(\",\") { println!(\"{}\", part); } return 0; }",
         );
         assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
-        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
         assert!(sla.contains("for __m3_part_idx in 0..len(__s09_part_parts) {"), "{sla}");
         assert!(sla.contains("let part = __s09_part_parts[__m3_part_idx];"), "{sla}");
         assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
@@ -13789,7 +13886,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"a,b,c\"); let parts: Vec<&str> = s.split(\",\").collect(); println!(\"{}\", parts[0]); return 0; }",
         );
-        assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
         assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
     }
 
@@ -13798,7 +13895,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(',') { println!(\"{}\", part); } return 0; }",
         );
-        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, str_from_rune(44))"), "{sla}");
+        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, str_from_rune(44))"), "{sla}");
     }
 
     #[test]
@@ -13871,7 +13968,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); if s.contains(\"ell\") { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(STR_PTR(s), STR_LEN(s), STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
+            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(\"ell\"), STR_LEN(\"ell\"), 0) >= 0"),
             "{sla}"
         );
         assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
@@ -13895,7 +13992,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"hello\"); let n = format!(\"ell\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
         );
         assert!(
-            sla.contains("sla_string_index_of(STR_PTR(s), STR_LEN(s), STR_PTR(n), STR_LEN(n), 0) >= 0"),
+            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(STRING_BUF_AS_STR(n)), STR_LEN(STRING_BUF_AS_STR(n)), 0) >= 0"),
             "{sla}"
         );
     }
@@ -13928,7 +14025,7 @@ mod tests {
             "fn main() -> i32 { let s = format!(\"  hi  \"); let t = s.trim(); println!(\"{}\", t); return 0; }",
         );
         assert!(
-            sla.contains("rsa_str_trim_guarded(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) })"),
+            sla.contains("rsa_str_trim_guarded(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"),
             "{sla}"
         );
         assert!(sla.contains("fn rsa_str_trim_guarded(sv: Str) -> Str"), "{sla}");
@@ -14070,7 +14167,7 @@ mod tests {
         );
         assert!(
             sla.contains(
-                "let u = format(\"{}\", Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) });"
+                "let u = format(\"{}\", Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) });"
             ),
             "{sla}"
         );
@@ -14488,7 +14585,7 @@ mod tests {
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let r = greet(m); println!(\"r={}\", r); return 0; }",
         );
         assert!(
-            sla.contains("greet(Str { ptr: STR_PTR(m) as u64, len: STR_LEN(m) })"),
+            sla.contains("greet(Str { ptr: STR_PTR(STRING_BUF_AS_STR(m)) as u64, len: STR_LEN(STRING_BUF_AS_STR(m)) })"),
             "{sla}"
         );
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
@@ -14502,7 +14599,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("greet(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            sla.contains("greet(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) })"),
             "{sla}"
         );
         assert!(!sla.contains("STR_PTR(format("), "{sla}");
@@ -14538,7 +14635,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("let s: Str = Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) };"),
+            sla.contains("let s: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) };"),
             "{sla}"
         );
         assert!(sla.contains("greet(s)"), "{sla}");
@@ -14565,7 +14662,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0));"),
+            sla.contains("return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0)));"),
             "{sla}"
         );
         assert!(sla.contains("greet(make())"), "{sla}");
@@ -14613,13 +14710,84 @@ mod tests {
         let sla = emit(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let r = greet(&m); println!(\"r={}\", r); return 0; }",
         );
-        assert!(sla.contains("STR_PTR(m)"), "{sla}");
+        assert!(sla.contains("STR_PTR(STRING_BUF_AS_STR(m))"), "{sla}");
         // But borrowing a Str value itself (`&s` where `s` is
         // already a String / `&str`) still lands after M4.
         let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let s: &str = &m; let r = greet(&s); println!(\"r={}\", r); return 0; }",
         );
         assert!(e.contains("borrowing a Str value"), "{e}");
+    }
+
+    // --- D-IMPL-4-F1: views of an interpolated format! result take the
+    // buffer form (muse 42898). A direct STR_LEN would read the buffer
+    // capacity (52 for "{}{}" + 2 args), not the content length. ---
+
+    #[test]
+    fn f1_view_interpolated_format_uses_buf_form() {
+        // The minim shape: an interpolated format! result bound to an
+        // annotated String. The Str view must go through
+        // STRING_BUF_AS_STR.
+        let sla = emit(
+            "fn main() -> i32 { let a = \"a\"; let s: String = format!(\"{}{}\", a, \"b\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"{}{}\", a, \"b\");"), "{sla}");
+        assert!(
+            sla.contains("let s: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) };"),
+            "{sla}"
+        );
+        assert!(!sla.contains("STR_LEN(__s05_view_0)"), "{sla}");
+    }
+
+    #[test]
+    fn f1_view_borrow_interpolated_format_uses_buf_form() {
+        // The &str shape: borrowing an interpolated format! result.
+        let sla = emit(
+            "fn main() -> i32 { let t = format!(\"{}{}\", \"a\", \"b\"); let v: &str = &t; println!(\"{}\", v); return 0; }",
+        );
+        assert!(
+            sla.contains("let v: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(t)) as u64, len: STR_LEN(STRING_BUF_AS_STR(t)) };"),
+            "{sla}"
+        );
+        assert!(!sla.contains("STR_LEN(t)"), "{sla}");
+    }
+
+    #[test]
+    fn f1_contains_interpolated_format_uses_buf_form() {
+        // N03 same-mechanism probe: receiver and needle are both
+        // interpolated format! results, so both (ptr, len) pairs must
+        // take the buffer form.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"{}{}\", \"a\", \"b\"); let n = format!(\"{}\", \"b\"); if s.contains(&n) { println!(\"yes\"); } else { println!(\"no\"); } return 0; }",
+        );
+        assert!(
+            sla.contains("sla_string_index_of(STR_PTR(STRING_BUF_AS_STR(s)), STR_LEN(STRING_BUF_AS_STR(s)), STR_PTR(STRING_BUF_AS_STR(n)), STR_LEN(STRING_BUF_AS_STR(n)), 0)"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn f1_return_interpolated_format_copies_buf_form() {
+        // Return-site copy of an interpolated format! result.
+        let sla = emit(
+            "fn make() -> String { return format!(\"{}{}\", \"a\", \"b\"); }\nfn main() -> i32 { let s = make(); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("let __s05_view_0 = format(\"{}{}\", \"a\", \"b\");"), "{sla}");
+        assert!(
+            sla.contains("return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0)));"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn f1_chars_interpolated_format_uses_buf_form() {
+        // `.chars()` on an interpolated format! result iterates the
+        // view; the view must carry the true length.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"{}{}\", \"a\", \"b\"); for c in s.chars() { println!(\"{}\", c); } return 0; }",
+        );
+        assert!(sla.contains("STR_PTR(STRING_BUF_AS_STR(s))"), "{sla}");
+        assert!(!sla.contains("STR_LEN(s)"), "{sla}");
     }
 
     #[test]
@@ -14684,7 +14852,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("Msg { s: Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) }, n: 3 }"),
+            sla.contains("Msg { s: Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }, n: 3 }"),
             "{sla}"
         );
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
@@ -14713,7 +14881,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return Msg { s: str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)), n: 1 };"),
+            sla.contains("return Msg { s: str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0))), n: 1 };"),
             "{sla}"
         );
     }
@@ -14725,7 +14893,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("E::S(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            sla.contains("E::S(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) })"),
             "{sla}"
         );
     }
@@ -14737,7 +14905,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return E::S(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            sla.contains("return E::S(str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0))));"),
             "{sla}"
         );
     }
@@ -14749,7 +14917,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return Ok(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            sla.contains("return Ok(str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0))));"),
             "{sla}"
         );
     }
@@ -14761,7 +14929,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("let r: Result<Str, i32> = Ok(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) });"),
+            sla.contains("let r: Result<Str, i32> = Ok(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) });"),
             "{sla}"
         );
     }
@@ -14773,7 +14941,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("take(Ok(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) }))"),
+            sla.contains("take(Ok(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) }))"),
             "{sla}"
         );
     }
@@ -14785,7 +14953,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("let o: Option<Str> = Some(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) });"),
+            sla.contains("let o: Option<Str> = Some(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) });"),
             "{sla}"
         );
     }
@@ -14797,7 +14965,7 @@ mod tests {
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return Err(str_from_bytes(STR_PTR(__s05_view_0) as u64, STR_LEN(__s05_view_0)));"),
+            sla.contains("return Err(str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0))));"),
             "{sla}"
         );
     }
@@ -14834,7 +15002,7 @@ mod tests {
         let sla = emit_sla_crate(&krate).unwrap();
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("ext_greet(Str { ptr: STR_PTR(__s05_view_0) as u64, len: STR_LEN(__s05_view_0) })"),
+            sla.contains("ext_greet(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) })"),
             "{sla}"
         );
         assert!(sla.contains("@import \"s06pkg/greeter.sla\""), "{sla}");

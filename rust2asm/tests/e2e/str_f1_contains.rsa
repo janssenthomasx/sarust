@@ -1,0 +1,12 @@
+// D-IMPL-4-F1 (N03 same-mechanism probe): receiver and needle are both
+// interpolated format! results; both (ptr, len) pairs must take the
+// STRING_BUF_AS_STR form.
+// Expect .rsa: LOWER-OK + RUN, output yes/no.
+fn main() -> i32 {
+    let s = format!("{}{}", "a", "b");
+    let n = format!("{}", "b");
+    if s.contains(&n) { println!("yes"); } else { println!("no"); }
+    let m = format!("{}", "z");
+    if s.contains(&m) { println!("yes"); } else { println!("no"); }
+    return 0;
+}
