@@ -1,0 +1,1810 @@
+//! Cluster-3 type check (muse 43869, clxvii).
+//!
+//! Rejects what rustc rejects and rust2asm used to silently accept
+//! (Hark retest A5 x7 + A7 x2, 9 probes):
+//! * E0308 mismatched types — binary operands of different integer
+//!   types, a call argument / `let` initializer / `return` value /
+//!   assignment whose type differs from the declared one, `String`
+//!   passed where `&str` is expected (no auto-borrow of an owned
+//!   value; `&String` coerces to `&str`, and `&mut T` coerces to
+//!   `&T`);
+//! * E0277 — indexing a `Vec<T>` / array with a non-`usize` index
+//!   (integer literals adapt; a `usize`-typed index is rejected
+//!   downstream by lowering, which has no SLA mapping for `usize`);
+//! * E0600 — unary `-` on an unsigned integer (including a negated
+//!   literal against an unsigned expected type);
+//! * literal out of range — an integer literal (plain, negated, or
+//!   constant-folded from two literals) that does not fit its
+//!   expected integer type;
+//! * E0616 — a struct field read from outside the struct's defining
+//!   module (all fields are private in the subset: the parser has no
+//!   `pub` field syntax);
+//! * E0106 — a fn returning `&T` whose signature does not pin the
+//!   lifetime: zero or two-or-more `&` parameters.
+//!
+//! How it works: a scoped lexical walk over the hoisted body (same
+//! shape as `check_mutability`), with a small local type inference:
+//! annotations win, then initializers; integer literals are
+//! polymorphic (they adapt to any integer type and are range-checked
+//! against the type they unify with); anything unresolvable is
+//! `Unknown` and never errors — a missed rejection is the
+//! pre-existing behaviour, a false rejection would break valid code.
+//!
+//! Registered v1 gaps (documented, not silent accepts of the 9):
+//! * `String + String` is allowed: the S03 positive lowers it
+//!   verbatim as an SLA-side extension, so `+` with a `String`
+//!   operand is not checked; `&str + &str` is likewise not checked;
+//! * indexing a `String` is not checked (the N01 negative lowers it
+//!   verbatim to measure the SLA side);
+//! * struct-literal field types are not checked (only their values
+//!   are walked);
+//! * `if` / `match` / block values whose arms disagree are Unknown,
+//!   so a mismatch through them is missed; a literal inside a
+//!   compound expression is only range-checked when it unifies with
+//!   a concrete integer type (e.g. the other binary operand);
+//! * `format!` / `println!` value arguments have no expected type,
+//!   so a bare out-of-range literal there is not flagged;
+//! * method-argument types are only checked for `push` (element),
+//!   `push_str` (`&str`), `remove` / `get` (`usize`),
+//!   `unwrap_or` (payload), `String::from` (`&str`); `split` /
+//!   `contains` / `starts_with` / `ends_with` take `Pattern` and are
+//!   not checked; tuple-struct constructor arguments are not
+//!   checked;
+//! * `as` casts are not checked (numeric casts are always allowed
+//!   in rustc; `String as i32`-style errors are E0606, out of scope);
+//! * the E0106 check only looks at a top-level `&` / `&mut` return
+//!   type (`Option<&T>` returns are not checked);
+//! * a `Range` value never unifies against an annotation (it is
+//!   opaque here); a range whose bounds are both literals is
+//!   range-checked against the default `i32`.
+
+use crate::ast::{AssignTarget, Expr, FnItem, Pattern, Stmt};
+use crate::error::{RsaError, RsaResult};
+use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
+use std::collections::HashMap;
+
+/// Types the checker distinguishes. `Unknown` = unresolvable: never
+/// an error (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ty {
+    Unknown,
+    /// Unsuffixed integer literal (possibly negated or folded from
+    /// two literals): adapts to any integer type; range-checked
+    /// against the type it unifies with. `value` is None when the
+    /// magnitude does not fit in an `i128` (then no range claim).
+    IntLit { value: Option<i128> },
+    Int(&'static str),
+    Bool,
+    Char,
+    /// Bare `str` (only ever inside `&str`).
+    Str,
+    String,
+    Unit,
+    Ref { mutable: bool, inner: Box<Ty> },
+    Vec(Box<Ty>),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    Tuple(Vec<Ty>),
+    /// `[T; N]` or `[T]`.
+    Array(Box<Ty>),
+    /// A `split()` iterator (opaque: only `next` / `collect` are
+    /// typed through it).
+    Iter,
+    /// An `a..b` range (opaque).
+    Range,
+    /// A named struct / enum / type parameter. `def_mod` is the
+    /// defining module when the name resolves to a struct (for the
+    /// E0616 check); None otherwise.
+    Named { name: String, def_mod: Option<Vec<String>> },
+}
+
+fn ty_display(t: &Ty) -> String {
+    match t {
+        Ty::Unknown => "_".to_string(),
+        Ty::IntLit { .. } => "integer literal".to_string(),
+        Ty::Int(n) => n.to_string(),
+        Ty::Bool => "bool".to_string(),
+        Ty::Char => "char".to_string(),
+        Ty::Str => "str".to_string(),
+        Ty::String => "String".to_string(),
+        Ty::Unit => "()".to_string(),
+        Ty::Ref { mutable, inner } => {
+            if *mutable {
+                format!("&mut {}", ty_display(inner))
+            } else {
+                format!("&{}", ty_display(inner))
+            }
+        }
+        Ty::Vec(e) => format!("Vec<{}>", ty_display(e)),
+        Ty::Option(e) => format!("Option<{}>", ty_display(e)),
+        Ty::Result(a, b) => format!("Result<{}, {}>", ty_display(a), ty_display(b)),
+        Ty::Tuple(es) => {
+            let parts: Vec<String> = es.iter().map(ty_display).collect();
+            format!("({})", parts.join(", "))
+        }
+        Ty::Array(e) => format!("[{}]", ty_display(e)),
+        Ty::Iter => "<split iterator>".to_string(),
+        Ty::Range => "<range>".to_string(),
+        Ty::Named { name, .. } => name.clone(),
+    }
+}
+
+/// (min, max) of an integer type, assuming 64-bit `isize` / `usize`.
+fn int_range(t: &str) -> Option<(i128, i128)> {
+    match t {
+        "i8" => Some((-128, 127)),
+        "i16" => Some((-32_768, 32_767)),
+        "i32" => Some((i32::MIN as i128, i32::MAX as i128)),
+        "i64" | "isize" => Some((i64::MIN as i128, i64::MAX as i128)),
+        "u8" => Some((0, 255)),
+        "u16" => Some((0, 65_535)),
+        "u32" => Some((0, u32::MAX as i128)),
+        "u64" | "usize" => Some((0, u64::MAX as i128)),
+        _ => None,
+    }
+}
+
+fn is_unsigned_name(t: &str) -> bool {
+    matches!(t, "u8" | "u16" | "u32" | "u64" | "usize")
+}
+
+/// Parse an integer-literal spelling (underscores, `0x` / `0o` /
+/// `0b` radix, `i32` / `u64` / ... suffix) into (suffix, value).
+/// `value` is None when the magnitude does not fit in an `i128`.
+fn parse_int_lit(s: &str) -> (Option<&'static str>, Option<i128>) {
+    let t = s.replace('_', "");
+    let mut rest = t.as_str();
+    let mut suffix = None;
+    for suf in [
+        "isize", "usize", "i32", "i64", "i16", "i8", "u32", "u64", "u16", "u8",
+    ] {
+        if let Some(r) = rest.strip_suffix(suf) {
+            // A suffix only counts when something numeric remains
+            // (`1u32` yes; a bare `u32` identifier never reaches here
+            // as an `Expr::Int`, but stay careful anyway).
+            if !r.is_empty() && r.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                suffix = Some(suf);
+                rest = r;
+                break;
+            }
+        }
+    }
+    let (radix, digits) = if let Some(d) = rest.strip_prefix("0x") {
+        (16, d)
+    } else if let Some(d) = rest.strip_prefix("0o") {
+        (8, d)
+    } else if let Some(d) = rest.strip_prefix("0b") {
+        (2, d)
+    } else {
+        (10, rest)
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return (suffix, None);
+    }
+    let mag = u128::from_str_radix(digits, radix).ok();
+    (suffix, mag.and_then(|m| i128::try_from(m).ok()))
+}
+
+/// Split a `(A, B, ...)` tuple type into its elements (same shape as
+/// the helper in moveck.rs, which is module-private).
+fn split_tuple_ty(norm: &str) -> Option<Vec<String>> {
+    if !norm.starts_with('(') || !norm.ends_with(')') {
+        return None;
+    }
+    let inner = &norm[1..norm.len() - 1];
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for ch in inner.chars() {
+        match ch {
+            '<' | '(' | '[' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' | ')' | ']' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// Parse a type string (alias-expanded, in `ctx_mod`) into a `Ty`.
+/// Strip a leading bare `mut` binding modifier from a type string
+/// (`mut i32` -> `i32`). `&mut T` is unaffected (it does not start
+/// with `mut`), and a type name merely starting with `mut` is left
+/// alone (no whitespace follows it).
+fn strip_bare_mut(ty: &str) -> &str {
+    let t = ty.trim_start();
+    match t.strip_prefix("mut") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => ty,
+    }
+}
+
+fn parse_ty_str(ty: &str, ctx_mod: &[String], cx: &Cx) -> Ty {
+    // A bare `mut` binding modifier (`mut x: i32` in a signature
+    // string) is not part of the type: strip it before alias
+    // expansion, which normalizes whitespace away (`mut i32` would
+    // otherwise become the phantom named type `muti32`, and `&mut T`
+    // would lose its `&` to the fallthrough below).
+    let ty = strip_bare_mut(ty);
+    let t = expand_alias_ty(ty, ctx_mod, cx);
+    let n = norm_ty(&t);
+    // A cyclic (or >32-deep) alias never settles: leave it Unknown
+    // so lowering's own "type expansion is too deep" diagnostic
+    // fires (rustc E0391) instead of a misleading E0308 here.
+    if cx.type_alias(ctx_mod, &n).is_some() {
+        return Ty::Unknown;
+    }
+    match n.as_str() {
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" => {
+            let name: &'static str = match n.as_str() {
+                "i8" => "i8",
+                "i16" => "i16",
+                "i32" => "i32",
+                "i64" => "i64",
+                "u8" => "u8",
+                "u16" => "u16",
+                "u32" => "u32",
+                "u64" => "u64",
+                "usize" => "usize",
+                _ => "isize",
+            };
+            Ty::Int(name)
+        }
+        "bool" => Ty::Bool,
+        "char" => Ty::Char,
+        "()" => Ty::Unit,
+        "String" => Ty::String,
+        "str" => Ty::Str,
+        "_" => Ty::Unknown,
+        _ => {
+            // `n` is whitespace-free (norm_ty), so `&mut T` has no
+            // space after `mut` here.
+            if let Some(rest) = n.strip_prefix("&mut") {
+                return Ty::Ref {
+                    mutable: true,
+                    inner: Box::new(parse_ty_str(rest, ctx_mod, cx)),
+                };
+            }
+            if let Some(rest) = n.strip_prefix('&') {
+                return Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(parse_ty_str(rest, ctx_mod, cx)),
+                };
+            }
+            if let Some((base, args)) = split_generic(&n) {
+                match (base.as_str(), args.len()) {
+                    ("Vec", 1) => {
+                        return Ty::Vec(Box::new(parse_ty_str(&args[0], ctx_mod, cx)))
+                    }
+                    ("Option", 1) => {
+                        return Ty::Option(Box::new(parse_ty_str(&args[0], ctx_mod, cx)))
+                    }
+                    ("Result", 2) => {
+                        return Ty::Result(
+                            Box::new(parse_ty_str(&args[0], ctx_mod, cx)),
+                            Box::new(parse_ty_str(&args[1], ctx_mod, cx)),
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(elems) = split_tuple_ty(&n) {
+                return Ty::Tuple(
+                    elems
+                        .iter()
+                        .map(|e| parse_ty_str(e, ctx_mod, cx))
+                        .collect(),
+                );
+            }
+            if n.starts_with('[') && n.ends_with(']') {
+                let inner = &n[1..n.len() - 1];
+                let elem = inner.split(';').next().unwrap_or(inner);
+                return Ty::Array(Box::new(parse_ty_str(elem.trim(), ctx_mod, cx)));
+            }
+            let def_mod = cx.struct_def_module(ctx_mod, &n);
+            Ty::Named {
+                name: n,
+                def_mod,
+            }
+        }
+    }
+}
+
+/// Strip one borrow layer (`&T` / `&mut T` -> `T`).
+fn strip_ref(t: &Ty) -> &Ty {
+    match t {
+        Ty::Ref { inner, .. } => inner.as_ref(),
+        _ => t,
+    }
+}
+
+fn e0308(expected: &Ty, actual: &Ty) -> String {
+    format!(
+        "mismatched types: expected `{}`, found `{}` (rustc E0308)",
+        ty_display(expected),
+        ty_display(actual)
+    )
+}
+
+/// Can `actual` reach `expected` by zero or more deref steps?
+/// Used only for the inner types of two references (`&A` vs `&B`):
+/// rustc's deref coercion (`&String` -> `&str`, `&&str` -> `&str`).
+/// Terminates: every recursive step strips one `Ref` layer.
+fn deref_coerces(actual: &Ty, expected: &Ty) -> bool {
+    if check_compat(actual, expected).is_ok() {
+        return true;
+    }
+    match actual {
+        Ty::Ref { inner, .. } => deref_coerces(inner, expected),
+        _ => false,
+    }
+}
+
+/// Is `actual` acceptable where `expected` is required? `Err(msg)`
+/// carries the full diagnostic (E0308, E0600 for a negated literal
+/// against an unsigned type, or literal-out-of-range).
+fn check_compat(actual: &Ty, expected: &Ty) -> Result<(), String> {
+    if matches!(actual, Ty::Unknown) || matches!(expected, Ty::Unknown) {
+        return Ok(());
+    }
+    // A `Range` value is opaque here (see the module docs).
+    if matches!(actual, Ty::Range) || matches!(expected, Ty::Range) {
+        return Ok(());
+    }
+    // Two integer literals unify with each other (their range is
+    // checked where they meet a concrete type).
+    if matches!(actual, Ty::IntLit { .. }) && matches!(expected, Ty::IntLit { .. }) {
+        return Ok(());
+    }
+    if let Ty::IntLit { value } = actual {
+        if let Ty::Int(t) = expected {
+            if let Some(v) = value {
+                if is_unsigned_name(t) && *v < 0 {
+                    return Err(format!(
+                        "cannot apply unary operator `-` to type `{t}` (rustc E0600)"
+                    ));
+                }
+                if let Some((lo, hi)) = int_range(t) {
+                    if *v < lo || *v > hi {
+                        return Err(format!("literal out of range for `{t}`"));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        return Err(e0308(expected, actual));
+    }
+    if let Ty::IntLit { value } = expected {
+        // `expected` is never a literal in practice (it always comes
+        // from a declared type); mirror the rule for symmetry.
+        let _ = value;
+        return Ok(());
+    }
+    match (actual, expected) {
+        (Ty::Int(a), Ty::Int(b)) => {
+            if a == b {
+                Ok(())
+            } else {
+                Err(e0308(expected, actual))
+            }
+        }
+        (Ty::Bool, Ty::Bool) | (Ty::Char, Ty::Char) | (Ty::Unit, Ty::Unit) => Ok(()),
+        (Ty::Str, Ty::Str) => Ok(()),
+        // Deref coercion: `String` counts as `str` under a borrow.
+        (Ty::String, Ty::Str) => Ok(()),
+        (Ty::String, Ty::String) => Ok(()),
+        (Ty::Ref { mutable: am, inner: a }, Ty::Ref { mutable: em, inner: e }) => {
+            if !am && *em {
+                return Err(e0308(expected, actual));
+            }
+            // Deref coercion on the inner types: `&String` reaches
+            // `&str`, `&&str` reaches `&str` (one deref step per
+            // layer). A reference never coerces to a non-reference
+            // type, so this stays inside the (Ref, Ref) arm.
+            if deref_coerces(a, e) {
+                Ok(())
+            } else {
+                Err(e0308(expected, actual))
+            }
+        }
+        (Ty::Vec(a), Ty::Vec(b))
+        | (Ty::Option(a), Ty::Option(b))
+        | (Ty::Array(a), Ty::Array(b)) => check_compat(a, b),
+        (Ty::Result(a1, a2), Ty::Result(b1, b2)) => {
+            check_compat(a1, b1)?;
+            check_compat(a2, b2)
+        }
+        (Ty::Tuple(as_), Ty::Tuple(bs)) => {
+            if as_.len() != bs.len() {
+                return Err(e0308(expected, actual));
+            }
+            for (a, b) in as_.iter().zip(bs.iter()) {
+                check_compat(a, b)?;
+            }
+            Ok(())
+        }
+        (Ty::Named { name: a, .. }, Ty::Named { name: b, .. }) => {
+            if a == b {
+                Ok(())
+            } else {
+                Err(e0308(expected, actual))
+            }
+        }
+        (Ty::Iter, Ty::Iter) => Ok(()),
+        _ => Err(e0308(expected, actual)),
+    }
+}
+
+pub(crate) struct TyCk<'a> {
+    scopes: Vec<HashMap<String, Ty>>,
+    cur: &'a [String],
+    cx: &'a Cx,
+    ret_ty: Ty,
+}
+
+impl<'a> TyCk<'a> {
+    pub(crate) fn new(f: &FnItem, cur: &'a [String], cx: &'a Cx) -> Self {
+        let mut ck = TyCk {
+            scopes: vec![HashMap::new()],
+            cur,
+            cx,
+            ret_ty: f
+                .ret
+                .as_ref()
+                .map(|r| parse_ty_str(r, cur, cx))
+                .unwrap_or(Ty::Unit),
+        };
+        for p in &f.params {
+            ck.declare(p.name.clone(), parse_ty_str(&p.ty, cur, cx));
+        }
+        ck
+    }
+
+    fn declare(&mut self, name: String, ty: Ty) {
+        if let Some(top) = self.scopes.last_mut() {
+            top.insert(name, ty);
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Ty {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.get(name).cloned())
+            .unwrap_or(Ty::Unknown)
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn err(&self, msg: String) -> RsaError {
+        RsaError::lower(msg)
+    }
+
+    /// Payload types of an enum variant, if the type is a known enum
+    /// (`Option` / `Result` are builtins).
+    fn variant_payload(&self, ty: &Ty, variant: &str) -> Option<Vec<Ty>> {
+        let t = strip_ref(ty).clone();
+        let (base, args) = match &t {
+            Ty::Option(a) => ("Option".to_string(), vec![(**a).clone()]),
+            Ty::Result(a, b) => (
+                "Result".to_string(),
+                vec![(**a).clone(), (**b).clone()],
+            ),
+            Ty::Named { name, .. } => {
+                let (b, a) = split_generic(name)
+                    .map(|(b, a)| (b, a))
+                    .unwrap_or((name.clone(), Vec::new()));
+                (
+                    b,
+                    a.iter()
+                        .map(|s| parse_ty_str(s, self.cur, self.cx))
+                        .collect(),
+                )
+            }
+            _ => return None,
+        };
+        match (base.as_str(), variant) {
+            ("Option", "Some") if args.len() == 1 => Some(vec![args[0].clone()]),
+            ("Option", "None") => Some(Vec::new()),
+            ("Result", "Ok") if args.len() == 2 => Some(vec![args[0].clone()]),
+            ("Result", "Err") if args.len() == 2 => Some(vec![args[1].clone()]),
+            _ => {
+                self.cx
+                    .enum_variants(self.cur, &base)
+                    .and_then(|vs| {
+                        vs.into_iter()
+                            .find(|(n, _)| n == variant)
+                            .map(|(_, p)| {
+                                p.iter()
+                                    .map(|s| parse_ty_str(s, self.cur, self.cx))
+                                    .collect()
+                            })
+                    })
+            }
+        }
+    }
+
+    /// Field type of a (possibly tuple-)struct type. `__tuple_N` is
+    /// the synthetic i-th tuple-struct field name (ast.rs).
+    fn field_ty(&self, ty: &Ty, name: &str) -> Ty {
+        let t = strip_ref(ty).clone();
+        match &t {
+            Ty::Tuple(es) => {
+                if let Ok(i) = name.parse::<usize>() {
+                    es.get(i).cloned().unwrap_or(Ty::Unknown)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            Ty::Named {
+                name: n,
+                def_mod,
+            } => {
+                let ctx = def_mod.clone().unwrap_or_else(|| self.cur.to_vec());
+                let base = split_generic(n).map(|(b, _)| b).unwrap_or(n.clone());
+                let Some(fields) = self.cx.struct_fields(&ctx, &base) else {
+                    return Ty::Unknown;
+                };
+                fields
+                    .into_iter()
+                    .find(|(fn_, _)| fn_ == name)
+                    .map(|(_, ft)| parse_ty_str(&ft, &ctx, self.cx))
+                    .unwrap_or(Ty::Unknown)
+            }
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Element type of `Vec<T>` / `[T; N]` (through a borrow).
+    fn elem_ty(&self, ty: &Ty) -> Ty {
+        let t = strip_ref(ty).clone();
+        match t {
+            Ty::Vec(e) | Ty::Array(e) => (*e).clone(),
+            _ => Ty::Unknown,
+        }
+    }
+
+    /// Infer the type of an expression. `Unknown` means unresolvable
+    /// — callers never error on it.
+    fn infer(&self, e: &Expr) -> Ty {
+        match e {
+            Expr::Int(s) => {
+                let (suffix, value) = parse_int_lit(s);
+                match suffix {
+                    Some(t) => Ty::Int(t),
+                    None => Ty::IntLit { value },
+                }
+            }
+            Expr::Str(_) => Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Str),
+            },
+            Expr::Char(_) => Ty::Char,
+            Expr::Bool(_) => Ty::Bool,
+            Expr::Path(n) => self.lookup(n),
+            Expr::Field { recv, name } => {
+                let rt = self.infer(recv);
+                self.field_ty(&rt, name)
+            }
+            Expr::Index { recv, .. } => {
+                let rt = self.infer(recv);
+                self.elem_ty(&rt)
+            }
+            Expr::Ref { mutable, inner } => Ty::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.infer(inner)),
+            },
+            Expr::Deref(inner) => match self.infer(inner) {
+                Ty::Ref { inner: t, .. } => (*t).clone(),
+                _ => Ty::Unknown,
+            },
+            Expr::Unary(op, x) => {
+                let it = self.infer(x);
+                match op.as_str() {
+                    "-" => match it {
+                        Ty::IntLit { value } => Ty::IntLit {
+                            value: value.map(|v| -v),
+                        },
+                        Ty::Int(t) => Ty::Int(t),
+                        _ => it,
+                    },
+                    "!" => match it {
+                        Ty::Bool => Ty::Bool,
+                        Ty::Int(t) => Ty::Int(t),
+                        Ty::IntLit { .. } => Ty::IntLit { value: None },
+                        _ => Ty::Unknown,
+                    },
+                    _ => it,
+                }
+            }
+            Expr::Binary(op, l, r) => {
+                let lt = self.infer(l);
+                let rt = self.infer(r);
+                match op.as_str() {
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => Ty::Bool,
+                    "+" => {
+                        if matches!(strip_ref(&lt), Ty::String) {
+                            return Ty::String;
+                        }
+                        self.arith_ty(op, &lt, &rt)
+                    }
+                    "-" | "*" | "/" | "%" => self.arith_ty(op, &lt, &rt),
+                    "<<" | ">>" => match (&lt, &rt) {
+                        (Ty::Int(t), _) => Ty::Int(*t),
+                        (Ty::IntLit { .. }, Ty::Int(t)) => Ty::Int(*t),
+                        (Ty::IntLit { .. }, Ty::IntLit { .. }) => Ty::IntLit { value: None },
+                        _ => Ty::Unknown,
+                    },
+                    "&" | "|" | "^" => {
+                        if matches!(lt, Ty::Bool) && matches!(rt, Ty::Bool) {
+                            Ty::Bool
+                        } else {
+                            self.arith_ty(op, &lt, &rt)
+                        }
+                    }
+                    _ => Ty::Unknown,
+                }
+            }
+            Expr::Range(_, _) => Ty::Range,
+            Expr::Cast(_, ty) => parse_ty_str(ty, self.cur, self.cx),
+            Expr::Block(stmts) => self.block_value_ty(stmts),
+            Expr::If { then, els, .. } => {
+                let t = self.block_value_ty(then);
+                let e = match els {
+                    Some(e) => self.infer(e),
+                    None => return Ty::Unknown,
+                };
+                if t == e {
+                    t
+                } else {
+                    Ty::Unknown
+                }
+            }
+            Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => Ty::Unit,
+            Expr::Match { arms, .. } => {
+                let mut ty: Option<Ty> = None;
+                for arm in arms {
+                    let at = match &arm.tail {
+                        Some(t) => self.infer(t),
+                        None => self.block_value_ty(&arm.stmts),
+                    };
+                    match &ty {
+                        None => ty = Some(at),
+                        Some(prev) if *prev == at => {}
+                        Some(_) => return Ty::Unknown,
+                    }
+                }
+                ty.unwrap_or(Ty::Unknown)
+            }
+            Expr::StructLit { name, .. } => Ty::Named {
+                def_mod: self.cx.struct_def_module(self.cur, name),
+                name: norm_ty(name),
+            },
+            Expr::BuiltinPrint { name, .. } => {
+                if name == "format" {
+                    Ty::String
+                } else {
+                    Ty::Unit
+                }
+            }
+            Expr::Try(inner) => match self.infer(inner) {
+                Ty::Option(t) => (*t).clone(),
+                Ty::Result(t, _) => (*t).clone(),
+                _ => Ty::Unknown,
+            },
+            Expr::Tuple(es) => Ty::Tuple(es.iter().map(|x| self.infer(x)).collect()),
+            Expr::Array(es) => match es.first() {
+                Some(x) => Ty::Array(Box::new(self.infer(x))),
+                None => Ty::Unknown,
+            },
+            Expr::Call { func, args, .. } => self.infer_call(func, args),
+            Expr::MethodCall { recv, name, args } => self.infer_method(recv, name, args),
+        }
+    }
+
+    /// Result type of an arithmetic / bitwise op on two operand
+    /// types: the concrete side wins; two literals fold when
+    /// computable (so `let x: i32 = 3000000000 + 1;` is caught at
+    /// the `let` site).
+    fn arith_ty(&self, op: &str, lt: &Ty, rt: &Ty) -> Ty {
+        match (lt, rt) {
+            (Ty::Int(t), _) => Ty::Int(*t),
+            (_, Ty::Int(t)) => Ty::Int(*t),
+            (Ty::IntLit { value: lv }, Ty::IntLit { value: rv }) => Ty::IntLit {
+                value: match (lv, rv) {
+                    (Some(a), Some(b)) => match op {
+                        "+" => a.checked_add(*b),
+                        "-" => a.checked_sub(*b),
+                        "*" => a.checked_mul(*b),
+                        "/" => {
+                            if *b != 0 {
+                                a.checked_div(*b)
+                            } else {
+                                None
+                            }
+                        }
+                        "%" => {
+                            if *b != 0 {
+                                a.checked_rem(*b)
+                            } else {
+                                None
+                            }
+                        }
+                        "&" => Some(a & b),
+                        "|" => Some(a | b),
+                        "^" => Some(a ^ b),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+            },
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn block_value_ty(&self, stmts: &[Stmt]) -> Ty {
+        match stmts.last() {
+            Some(Stmt::Expr(e)) => self.infer(e),
+            Some(_) => Ty::Unit,
+            None => Ty::Unit,
+        }
+    }
+
+    fn infer_call(&self, func: &Expr, args: &[Expr]) -> Ty {
+        let Expr::Path(p) = func else {
+            return Ty::Unknown;
+        };
+        match p.as_str() {
+            "Some" => match args.first() {
+                Some(a) => Ty::Option(Box::new(self.infer(a))),
+                None => Ty::Unknown,
+            },
+            "None" => Ty::Option(Box::new(Ty::Unknown)),
+            "Ok" => match args.first() {
+                Some(a) => Ty::Result(Box::new(self.infer(a)), Box::new(Ty::Unknown)),
+                None => Ty::Unknown,
+            },
+            "Err" => match args.first() {
+                Some(a) => Ty::Result(Box::new(Ty::Unknown), Box::new(self.infer(a))),
+                None => Ty::Unknown,
+            },
+            _ => {
+                // The callee's module resolves the return type: a
+                // bare `S` returned by `m::mk()` is `m`'s `S`.
+                let callee_mod = self
+                    .cx
+                    .item_module(self.cur, p)
+                    .unwrap_or_else(|| self.cur.to_vec());
+                if let Some((_, ret)) = self.cx.fn_sig(self.cur, p) {
+                    return ret
+                        .map(|r| parse_ty_str(&r, &callee_mod, self.cx))
+                        .unwrap_or(Ty::Unit);
+                }
+                if self.cx.is_struct_or_enum(self.cur, p) {
+                    return Ty::Named {
+                        def_mod: self.cx.struct_def_module(self.cur, p),
+                        name: norm_ty(p),
+                    };
+                }
+                if let Some((ty, _)) = p.rsplit_once("::") {
+                    if self.cx.is_struct_or_enum(self.cur, ty) {
+                        return Ty::Named {
+                            def_mod: self.cx.struct_def_module(self.cur, ty),
+                            name: norm_ty(ty),
+                        };
+                    }
+                }
+                let segs: Vec<&str> = p.split("::").collect();
+                if segs.len() == 2 {
+                    match (segs[0], segs[1]) {
+                        ("String", "from") | ("String", "new") => return Ty::String,
+                        ("Vec", "new") => return Ty::Vec(Box::new(Ty::Unknown)),
+                        _ => {}
+                    }
+                }
+                Ty::Unknown
+            }
+        }
+    }
+
+    fn infer_method(&self, recv: &Expr, name: &str, args: &[Expr]) -> Ty {
+        match name {
+            "split" => Ty::Iter,
+            "collect" => {
+                let rt = self.infer(recv);
+                if matches!(rt, Ty::Iter) {
+                    Ty::Vec(Box::new(Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Str),
+                    }))
+                } else {
+                    Ty::Unknown
+                }
+            }
+            "next" => {
+                let rt = self.infer(recv);
+                if matches!(rt, Ty::Iter) {
+                    Ty::Option(Box::new(Ty::Ref {
+                        mutable: false,
+                        inner: Box::new(Ty::Str),
+                    }))
+                } else {
+                    Ty::Unknown
+                }
+            }
+            "unwrap_or" | "unwrap" => {
+                let rt = self.infer(recv);
+                match rt {
+                    Ty::Option(t) => (*t).clone(),
+                    Ty::Result(t, _) => (*t).clone(),
+                    _ => Ty::Unknown,
+                }
+            }
+            // `len()` is `usize` in rustc (moveck's `Env::infer`
+            // says `i32`; that is fine for a Copy analysis, but
+            // this checker must see the real type for sa_len_as_i32).
+            "len" => Ty::Int("usize"),
+            "count" => Ty::Int("usize"),
+            "is_empty" | "contains" | "starts_with" | "ends_with" => Ty::Bool,
+            "trim" => Ty::Ref {
+                mutable: false,
+                inner: Box::new(Ty::Str),
+            },
+            "to_string" => Ty::String,
+            "clone" => self.infer(recv),
+            "push" | "push_str" | "remove" => Ty::Unit,
+            "pop" => match self.elem_ty(&self.infer(recv)) {
+                Ty::Unknown => Ty::Unknown,
+                t => Ty::Option(Box::new(t)),
+            },
+            "get" => match self.elem_ty(&self.infer(recv)) {
+                Ty::Unknown => Ty::Unknown,
+                t => Ty::Option(Box::new(t)),
+            },
+            _ => {
+                let _ = args;
+                Ty::Unknown
+            }
+        }
+    }
+
+    /// The `E0106` signature check: a fn returning a top-level `&` /
+    /// `&mut` type must have exactly one `&` parameter (lifetime
+    /// elision). Lifetimes are rejected by the parser, so a bare `&`
+    /// in the return type with 0 or 2+ `&` parameters is E0106.
+    fn check_signature(&self, f: &FnItem) -> RsaResult<()> {
+        let Some(ret) = &f.ret else {
+            return Ok(());
+        };
+        let rn = norm_ty(ret);
+        let returns_borrow = rn.starts_with('&');
+        if !returns_borrow {
+            return Ok(());
+        }
+        let n_borrowed = f
+            .params
+            .iter()
+            .filter(|p| norm_ty(&p.ty).starts_with('&'))
+            .count();
+        if n_borrowed != 1 {
+            return Err(self.err(format!(
+                "missing lifetime specifier: this function's return type contains a borrowed value, but the signature does not say which parameter it is borrowed from (rustc E0106)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check one expression against an expected type, for `let` /
+    /// argument / return / assignment positions.
+    fn check_against(&self, e: &Expr, expected: &Ty) -> RsaResult<()> {
+        let actual = self.infer(e);
+        check_compat(&actual, expected).map_err(|m| self.err(m))
+    }
+
+    /// `let` with no annotation whose initializer is an integer
+    /// literal: rustc defaults it to `i32`, so range-check it.
+    fn check_unannotated_lit(&self, e: &Expr) -> RsaResult<()> {
+        if let Ty::IntLit { .. } = self.infer(e) {
+            check_compat(&self.infer(e), &Ty::Int("i32")).map_err(|m| self.err(m))?;
+        }
+        Ok(())
+    }
+
+    /// Element type of a `for` iterable expression.
+    fn for_var_ty(&self, iter: &Expr) -> Ty {
+        match iter {
+            Expr::Range(l, r) => {
+                let lt = self.infer(l);
+                let rt = self.infer(r);
+                match (&lt, &rt) {
+                    (Ty::Int(t), _) => Ty::Int(*t),
+                    (_, Ty::Int(t)) => Ty::Int(*t),
+                    (Ty::IntLit { .. }, _) | (_, Ty::IntLit { .. }) => Ty::Int("i32"),
+                    _ => Ty::Unknown,
+                }
+            }
+            _ => match self.infer(iter) {
+                Ty::Vec(t) | Ty::Array(t) => (*t).clone(),
+                Ty::Iter => Ty::Ref {
+                    mutable: false,
+                    inner: Box::new(Ty::Str),
+                },
+                _ => Ty::Unknown,
+            },
+        }
+    }
+
+    fn walk_stmts(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
+        for s in stmts {
+            match s {
+                Stmt::Let {
+                    name,
+                    ty,
+                    init,
+                    ..
+                } => {
+                    // The initializer refers to the outer binding of
+                    // the same name (shadowing), so it is walked
+                    // before the new binding is declared.
+                    if let Some(e) = init {
+                        self.walk_expr(e)?;
+                        match ty {
+                            Some(t) => {
+                                let ann = parse_ty_str(t, self.cur, self.cx);
+                                self.check_against(e, &ann)?;
+                                self.declare(name.clone(), ann);
+                            }
+                            None => {
+                                self.check_unannotated_lit(e)?;
+                                self.declare(name.clone(), self.infer(e));
+                            }
+                        }
+                    } else if let Some(t) = ty {
+                        self.declare(name.clone(), parse_ty_str(t, self.cur, self.cx));
+                    } else {
+                        self.declare(name.clone(), Ty::Unknown);
+                    }
+                }
+                Stmt::Return(e) => {
+                    if let Some(e) = e {
+                        self.walk_expr(e)?;
+                        let ret = self.ret_ty.clone();
+                        self.check_against(e, &ret)?;
+                    } else if !matches!(self.ret_ty, Ty::Unit) {
+                        return Err(self.err(format!(
+                            "mismatched types: expected `{}`, found `()` (rustc E0308)",
+                            ty_display(&self.ret_ty)
+                        )));
+                    }
+                }
+                Stmt::Expr(e) => self.walk_expr(e)?,
+                Stmt::Assign { target, value } => {
+                    self.walk_expr(value)?;
+                    self.walk_target(target)?;
+                    let target_ty = self.target_ty(target);
+                    self.check_against(value, &target_ty)?;
+                }
+                Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn target_ty(&self, t: &AssignTarget) -> Ty {
+        match t {
+            AssignTarget::Path(n) => self.lookup(n),
+            AssignTarget::Field { recv, name } => {
+                let rt = self.infer(recv);
+                self.field_ty(&rt, name)
+            }
+            AssignTarget::Index { recv, .. } => {
+                let rt = self.infer(recv);
+                self.elem_ty(&rt)
+            }
+            AssignTarget::Deref(inner) => match self.infer(inner) {
+                Ty::Ref { inner: t, .. } => (*t).clone(),
+                _ => Ty::Unknown,
+            },
+        }
+    }
+
+    fn walk_target(&mut self, t: &AssignTarget) -> RsaResult<()> {
+        match t {
+            AssignTarget::Path(_) => Ok(()),
+            AssignTarget::Field { recv, .. } => self.walk_expr(recv),
+            AssignTarget::Index { recv, idx } => {
+                self.walk_expr(recv)?;
+                self.walk_expr(idx)
+            }
+            AssignTarget::Deref(inner) => self.walk_expr(inner),
+        }
+    }
+
+    /// Check call arguments against a callee's parameter types
+    /// (parsed in the callee's module). Arity mismatches are left
+    /// to lowering (E0061 is out of scope).
+    fn check_call_args(&self, args: &[Expr], params: &[Ty]) -> RsaResult<()> {
+        for (arg, param) in args.iter().zip(params.iter()) {
+            self.check_against(arg, param)?;
+        }
+        Ok(())
+    }
+
+    /// Check the arguments of a plain call `p(...)`.
+    fn check_call(&self, p: &str, args: &[Expr]) -> RsaResult<()> {
+        match p {
+            "Some" | "None" | "Ok" | "Err" => return Ok(()),
+            "String::from" => {
+                if let Some(a) = args.first() {
+                    // `From<T> for T`: a `String` argument is the
+                    // identity conversion (rustc accepts
+                    // `String::from(s)` for `s: String`, cluster 3);
+                    // anything else must be `&str`.
+                    if matches!(self.infer(a), Ty::String) {
+                        return Ok(());
+                    }
+                    return self.check_against(
+                        a,
+                        &Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(Ty::Str),
+                        },
+                    );
+                }
+                return Ok(());
+            }
+            "String::new" | "Vec::new" => return Ok(()),
+            _ => {}
+        }
+        // Enum-variant constructor (`Shape::Circle(r)`): the payload
+        // types are the parameter types.
+        if let Some((ty, variant)) = p.rsplit_once("::") {
+            if self.cx.is_struct_or_enum(self.cur, ty) {
+                let base = norm_ty(ty);
+                if let Some(vs) = self.cx.enum_variants(self.cur, &base) {
+                    if let Some((_, payload)) = vs.into_iter().find(|(n, _)| n == variant) {
+                        let params: Vec<Ty> = payload
+                            .iter()
+                            .map(|s| parse_ty_str(s, self.cur, self.cx))
+                            .collect();
+                        return self.check_call_args(args, &params);
+                    }
+                }
+            }
+        }
+        if let Some((params, _)) = self.cx.fn_sig(self.cur, p) {
+            let callee_mod = self
+                .cx
+                .item_module(self.cur, p)
+                .unwrap_or_else(|| self.cur.to_vec());
+            let params: Vec<Ty> = params
+                .iter()
+                .map(|s| parse_ty_str(s, &callee_mod, self.cx))
+                .collect();
+            return self.check_call_args(args, &params);
+        }
+        Ok(())
+    }
+
+    fn check_method_args(&self, recv: &Expr, name: &str, args: &[Expr]) -> RsaResult<()> {
+        match name {
+            "push" => {
+                if let Some(a) = args.first() {
+                    let elem = self.elem_ty(&self.infer(recv));
+                    if !matches!(elem, Ty::Unknown) {
+                        return self.check_against(a, &elem);
+                    }
+                }
+            }
+            "push_str" => {
+                if let Some(a) = args.first() {
+                    return self.check_against(
+                        a,
+                        &Ty::Ref {
+                            mutable: false,
+                            inner: Box::new(Ty::Str),
+                        },
+                    );
+                }
+            }
+            "remove" | "get" => {
+                if let Some(a) = args.first() {
+                    return self.check_against(a, &Ty::Int("usize"));
+                }
+            }
+            "unwrap_or" => {
+                if let Some(a) = args.first() {
+                    let payload = match self.infer(recv) {
+                        Ty::Option(t) => (*t).clone(),
+                        Ty::Result(t, _) => (*t).clone(),
+                        _ => Ty::Unknown,
+                    };
+                    if !matches!(payload, Ty::Unknown) {
+                        return self.check_against(a, &payload);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_binary(&self, op: &str, l: &Expr, r: &Expr) -> RsaResult<()> {
+        let lt = self.infer(l);
+        let rt = self.infer(r);
+        match op {
+            "&&" | "||" => {
+                check_compat(&lt, &Ty::Bool).map_err(|m| self.err(m))?;
+                check_compat(&rt, &Ty::Bool).map_err(|m| self.err(m))?;
+                Ok(())
+            }
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                // `String == &str` (either order) is legal.
+                let str_mix = matches!(
+                    (&lt, &rt),
+                    (Ty::String, Ty::Ref { inner, .. })
+                        | (Ty::Ref { inner, .. }, Ty::String)
+                        if matches!(inner.as_ref(), Ty::Str)
+                );
+                if str_mix {
+                    return Ok(());
+                }
+                if matches!(lt, Ty::IntLit { .. }) {
+                    check_compat(&lt, &rt).map_err(|m| self.err(m))
+                } else if matches!(rt, Ty::IntLit { .. }) {
+                    check_compat(&rt, &lt).map_err(|m| self.err(m))
+                } else {
+                    check_compat(&lt, &rt).map_err(|m| self.err(m))
+                }
+            }
+            "+" | "-" | "*" | "/" | "%" => {
+                // S03: `String + String` lowers verbatim as an
+                // SLA-side extension; `&str + &str` is likewise not
+                // checked here.
+                if op == "+" {
+                    let lstr = matches!(strip_ref(&lt), Ty::String | Ty::Str);
+                    let rstr = matches!(strip_ref(&rt), Ty::String | Ty::Str);
+                    if lstr || rstr {
+                        return Ok(());
+                    }
+                }
+                self.check_int_operands(&lt, &rt)
+            }
+            "<<" | ">>" => self.check_int_operands(&lt, &rt),
+            "&" | "|" | "^" => {
+                if matches!(lt, Ty::Bool) && matches!(rt, Ty::Bool) {
+                    return Ok(());
+                }
+                self.check_int_operands(&lt, &rt)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Both operands must be integer types (literals adapt, and are
+    /// range-checked against the concrete side). Non-integer sides
+    /// are E0308.
+    fn check_int_operands(&self, lt: &Ty, rt: &Ty) -> RsaResult<()> {
+        let intish = |t: &Ty| matches!(t, Ty::Unknown | Ty::Int(_) | Ty::IntLit { .. });
+        if !intish(lt) || !intish(rt) {
+            let bad = if !intish(lt) { lt } else { rt };
+            return Err(self.err(format!(
+                "mismatched types: expected an integer type, found `{}` (rustc E0308)",
+                ty_display(bad)
+            )));
+        }
+        if matches!(lt, Ty::IntLit { .. }) {
+            check_compat(lt, rt).map_err(|m| self.err(m))?;
+        } else if matches!(rt, Ty::IntLit { .. }) {
+            check_compat(rt, lt).map_err(|m| self.err(m))?;
+        } else if let (Ty::Int(a), Ty::Int(b)) = (lt, rt) {
+            if a != b {
+                return Err(self.err(e0308(rt, lt)));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_index(&self, recv: &Expr, idx: &Expr) -> RsaResult<()> {
+        let rt = strip_ref(&self.infer(recv)).clone();
+        if !matches!(rt, Ty::Vec(_) | Ty::Array(_)) {
+            // A `String` receiver is the N01 negative (lowers
+            // verbatim); anything else is not a typecheck claim.
+            return Ok(());
+        }
+        let it = self.infer(idx);
+        match &it {
+            Ty::Unknown => Ok(()),
+            Ty::IntLit { .. } => {
+                check_compat(&it, &Ty::Int("usize")).map_err(|m| self.err(m))
+            }
+            Ty::Int("usize") => Ok(()),
+            _ => Err(self.err(format!(
+                "the type `{}` cannot be indexed by `{}` (rustc E0277)",
+                ty_display(&rt),
+                ty_display(&it)
+            ))),
+        }
+    }
+
+    /// E0616: a field read on a struct defined in another module.
+    /// `cur` is the accessing fn's module; a struct's private
+    /// fields are visible in its defining module and descendants.
+    fn check_field_vis(&self, recv: &Expr, name: &str) -> RsaResult<()> {
+        let rt = strip_ref(&self.infer(recv)).clone();
+        let Ty::Named {
+            name: struct_name,
+            def_mod,
+        } = &rt
+        else {
+            return Ok(());
+        };
+        let Some(def) = def_mod else {
+            return Ok(());
+        };
+        // Tuple-struct synthetic fields live with the struct; the
+        // same visibility rule applies.
+        if self.cur.len() < def.len() || self.cur[..def.len()] != def[..] {
+            return Err(self.err(format!(
+                "field `{name}` of struct `{struct_name}` is private (rustc E0616)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn walk_expr(&mut self, e: &Expr) -> RsaResult<()> {
+        match e {
+            Expr::Int(s) => {
+                // A suffixed literal is ill-typed by itself when it
+                // does not fit its suffix type (`3000000000i32`).
+                let (suffix, value) = parse_int_lit(s);
+                if let Some(t) = suffix {
+                    if let Some(v) = value {
+                        if let Some((lo, hi)) = int_range(t) {
+                            if v < lo || v > hi {
+                                return Err(self.err(format!(
+                                    "literal out of range for `{t}`"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Expr::Str(_) | Expr::Char(_) | Expr::Bool(_) | Expr::Path(_) => Ok(()),
+            Expr::Call { func, args, .. } => {
+                self.walk_expr(func)?;
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                if let Expr::Path(p) = func.as_ref() {
+                    self.check_call(p, args)?;
+                }
+                Ok(())
+            }
+            Expr::MethodCall { recv, name, args } => {
+                self.walk_expr(recv)?;
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                self.check_method_args(recv, name, args)
+            }
+            Expr::Field { recv, name } => {
+                self.walk_expr(recv)?;
+                self.check_field_vis(recv, name)
+            }
+            Expr::Index { recv, idx } => {
+                self.walk_expr(recv)?;
+                self.walk_expr(idx)?;
+                self.check_index(recv, idx)
+            }
+            Expr::Ref { inner, .. }
+            | Expr::Deref(inner)
+            | Expr::Cast(inner, _)
+            | Expr::Try(inner) => self.walk_expr(inner),
+            Expr::Unary(op, inner) => {
+                self.walk_expr(inner)?;
+                let it = self.infer(inner);
+                match op.as_str() {
+                    "-" => match &it {
+                        Ty::Unknown | Ty::IntLit { .. } => Ok(()),
+                        Ty::Int(t) if !is_unsigned_name(t) => Ok(()),
+                        _ => Err(self.err(format!(
+                            "cannot apply unary operator `-` to type `{}` (rustc E0600)",
+                            ty_display(&it)
+                        ))),
+                    },
+                    "!" => match &it {
+                        Ty::Bool | Ty::Int(_) | Ty::IntLit { .. } | Ty::Unknown => Ok(()),
+                        _ => Err(self.err(format!(
+                            "cannot apply unary operator `!` to type `{}` (rustc E0600)",
+                            ty_display(&it)
+                        ))),
+                    },
+                    _ => Ok(()),
+                }
+            }
+            Expr::Binary(op, l, r) => {
+                self.walk_expr(l)?;
+                self.walk_expr(r)?;
+                self.check_binary(op, l, r)
+            }
+            Expr::Range(l, r) => {
+                self.walk_expr(l)?;
+                self.walk_expr(r)?;
+                // Both-literal bounds default to `i32`.
+                let lt = self.infer(l);
+                let rt = self.infer(r);
+                if matches!(lt, Ty::IntLit { .. }) && matches!(rt, Ty::IntLit { .. }) {
+                    check_compat(&lt, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+                    check_compat(&rt, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+                }
+                Ok(())
+            }
+            Expr::Block(stmts) => {
+                self.push_scope();
+                let r = self.walk_stmts(stmts);
+                self.pop_scope();
+                r
+            }
+            Expr::If { cond, then, els } => {
+                self.walk_expr(cond)?;
+                let ct = self.infer(cond);
+                check_compat(&ct, &Ty::Bool).map_err(|m| self.err(m))?;
+                self.push_scope();
+                let r = self.walk_stmts(then);
+                self.pop_scope();
+                r?;
+                if let Some(e) = els {
+                    self.walk_expr(e)?;
+                }
+                Ok(())
+            }
+            Expr::Loop(body) => {
+                self.push_scope();
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::While { cond, body } => {
+                self.walk_expr(cond)?;
+                let ct = self.infer(cond);
+                check_compat(&ct, &Ty::Bool).map_err(|m| self.err(m))?;
+                self.push_scope();
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::For { var, iter, body } => {
+                self.walk_expr(iter)?;
+                let vt = self.for_var_ty(iter);
+                self.push_scope();
+                self.declare(var.clone(), vt);
+                let r = self.walk_stmts(body);
+                self.pop_scope();
+                r
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.walk_expr(scrutinee)?;
+                let st = self.infer(scrutinee);
+                for arm in arms {
+                    self.push_scope();
+                    if let Pattern::Variant { path, bindings } = &arm.pattern {
+                        let variant = path.rsplit("::").next().unwrap_or(path);
+                        if let Some(payload) = self.variant_payload(&st, variant) {
+                            for (b, t) in bindings.iter().zip(payload.iter()) {
+                                if b != "_" {
+                                    self.declare(b.clone(), t.clone());
+                                }
+                            }
+                            // A binding with no payload type is
+                            // Unknown (declared so later uses do not
+                            // trip on a missing name).
+                            for b in bindings.iter().skip(payload.len()) {
+                                if b != "_" {
+                                    self.declare(b.clone(), Ty::Unknown);
+                                }
+                            }
+                        } else {
+                            for b in bindings {
+                                if b != "_" {
+                                    self.declare(b.clone(), Ty::Unknown);
+                                }
+                            }
+                        }
+                    }
+                    self.walk_stmts(&arm.stmts)?;
+                    if let Some(t) = &arm.tail {
+                        self.walk_expr(t)?;
+                    }
+                    self.pop_scope();
+                }
+                Ok(())
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.walk_expr(v)?;
+                }
+                Ok(())
+            }
+            Expr::BuiltinPrint { args, .. } => {
+                for a in args {
+                    self.walk_expr(a)?;
+                }
+                Ok(())
+            }
+            Expr::Tuple(es) | Expr::Array(es) => {
+                for x in es {
+                    self.walk_expr(x)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Cluster 3: type check (rustc E0308 / E0277 / E0600 / literal
+/// out of range / E0616 / E0106) for one function. Called from
+/// `moveck::check_fn` after `check_mutability` and before the
+/// borrow/move dataflow check, on the hoisted body.
+pub(crate) fn check_types(f: &FnItem, cur: &[String], cx: &Cx) -> RsaResult<()> {
+    let mut ck = TyCk::new(f, cur, cx);
+    ck.check_signature(f)?;
+    ck.walk_stmts(&f.body)
+}
+
+// ---------- unit tests ----------
+
+#[cfg(test)]
+mod tests {
+    /// Lowering error message for a source that must be rejected.
+    fn check_err(src: &str) -> String {
+        match crate::emit_sla(src) {
+            Ok(sla) => panic!("expected a lowering error, got SLA:\n{sla}\nfor source:\n{src}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn expect_code(src: &str, code: &str) {
+        let msg = check_err(src);
+        assert!(
+            msg.contains(code),
+            "expected {code} in error, got: {msg}\nfor source:\n{src}"
+        );
+    }
+
+    fn expect_ok(src: &str) {
+        if let Err(e) = crate::emit_sla(src) {
+            panic!("expected lowering to succeed, got error: {e}\nfor source:\n{src}");
+        }
+    }
+
+    // A5: the 7 probe sources verbatim (Hark retest A5).
+    #[test]
+    fn t_type_i32_i64() {
+        expect_code(
+            "fn main() -> i32 { let a: i32 = 1; let b: i64 = 2; let c = a + b; println!(\"{}\", c); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_type_arg() {
+        expect_code(
+            "fn f(a: i64) -> i64 { return a; } fn main() -> i32 { let x: i32 = 5; println!(\"{}\", f(x)); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_index_i32() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); let i: i32 = 0; println!(\"{}\", v[i]); return 0; }",
+            "E0277",
+        );
+    }
+
+    #[test]
+    fn t_len_as_i32() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); let n: i32 = v.len(); println!(\"{}\", n); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_string_to_str_param() {
+        expect_code(
+            "fn g(s: &str) -> i32 { println!(\"{}\", s); return 0; } fn main() -> i32 { let s = String::from(\"x\"); g(s); println!(\"{}\", s); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_neg_unsigned() {
+        expect_code(
+            "fn main() -> i32 { let b: u32 = -1; println!(\"{}\", b); return 0; }",
+            "E0600",
+        );
+    }
+
+    #[test]
+    fn t_lit_overflow() {
+        expect_code(
+            "fn main() -> i32 { let x: i32 = 3000000000; println!(\"{}\", x); return 0; }",
+            "literal out of range for `i32`",
+        );
+    }
+
+    // A7: the 2 probe sources verbatim (Hark retest A7).
+    #[test]
+    fn t_private_field() {
+        expect_code(
+            "mod m { pub struct S { a: i32 } pub fn mk() -> S { return S { a: 4 }; } } fn main() -> i32 { let s = m::mk(); println!(\"{}\", s.a); return 0; }",
+            "E0616",
+        );
+    }
+
+    #[test]
+    fn t_return_ref_two_params() {
+        expect_code(
+            "fn pick(a: &i32, b: &i32) -> &i32 { return a; } fn main() -> i32 { let x = 1; let y = 2; println!(\"{}\", *pick(&x, &y)); return 0; }",
+            "E0106",
+        );
+    }
+
+    // Same-class extensions of the 9 probes.
+    #[test]
+    fn t_return_ref_no_param() {
+        expect_code(
+            "fn pick() -> &i32 { let x = 1; return &x; } fn main() -> i32 { return 0; }",
+            "E0106",
+        );
+    }
+
+    #[test]
+    fn t_let_annot_mismatch() {
+        expect_code(
+            "fn main() -> i32 { let x: i32 = 5; let y: i64 = x; println!(\"{}\", y); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_push_elem_mismatch() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(\"x\"); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_push_str_owned_string() {
+        expect_code(
+            "fn main() -> i32 { let mut s = String::from(\"a\"); let t = String::from(\"b\"); s.push_str(t); println!(\"{}\", s); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_remove_i32() {
+        expect_code(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); let i: i32 = 0; v.remove(i); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_return_mismatch() {
+        expect_code(
+            "fn f() -> i64 { let x: i32 = 5; return x; } fn main() -> i32 { println!(\"{}\", f()); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_assign_mismatch() {
+        expect_code(
+            "fn main() -> i32 { let mut x: i32 = 0; let y: i64 = 5; x = y; println!(\"{}\", x); return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_cond_int() {
+        expect_code("fn main() -> i32 { if 1 { println!(\"x\"); } return 0; }", "E0308");
+    }
+
+    #[test]
+    fn t_cmp_mixed_int_bool() {
+        expect_code(
+            "fn main() -> i32 { let x: i32 = 1; if x == true { println!(\"x\"); } return 0; }",
+            "E0308",
+        );
+    }
+
+    #[test]
+    fn t_neg_unsigned_var() {
+        expect_code(
+            "fn main() -> i32 { let b: u32 = 1; let c = -b; println!(\"{}\", c); return 0; }",
+            "E0600",
+        );
+    }
+
+    #[test]
+    fn t_lit_overflow_folded() {
+        expect_code(
+            "fn main() -> i32 { let x: i32 = 3000000000 + 1; println!(\"{}\", x); return 0; }",
+            "literal out of range for `i32`",
+        );
+    }
+
+    #[test]
+    fn t_lit_overflow_unannotated() {
+        expect_code(
+            "fn main() -> i32 { let x = 3000000000; println!(\"{}\", x); return 0; }",
+            "literal out of range for `i32`",
+        );
+    }
+
+    #[test]
+    fn t_string_from_owned() {
+        // rustc ACCEPTS `String::from(s)` for `s: String` (the
+        // identity `From<String>` impl), so no E0308 here. The chain
+        // restricts `String::from()` to `&str` args and rejects a
+        // bare String loudly; that rejection is pinned by
+        // `rejects_string_from_bare_string` in lower.rs, and this
+        // test pins the same message from the typeck side.
+        expect_code(
+            "fn main() -> i32 { let s = String::from(\"x\"); let t = String::from(s); println!(\"{}\", t); return 0; }",
+            "takes a `&str`",
+        );
+    }
+
+    // Controls: the same shapes, legal — must keep lowering.
+    #[test]
+    fn t_add_same_i32() {
+        expect_ok(
+            "fn main() -> i32 { let a: i32 = 1; let b: i32 = 2; let c = a + b; println!(\"{}\", c); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_add_i64() {
+        expect_ok(
+            "fn main() -> i32 { let a: i64 = 1; let b: i64 = 2; let c = a + b; println!(\"{}\", c); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_index_lit() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); println!(\"{}\", v[0]); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_len_infer() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); let n = v.len(); println!(\"{}\", n); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_len_as_i32_cast() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(5); let n: i32 = v.len() as i32; println!(\"{}\", n); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_str_borrow_param() {
+        expect_ok(
+            "fn g(s: &str) -> i32 { println!(\"{}\", s); return 0; } fn main() -> i32 { let s = String::from(\"x\"); g(&s); println!(\"{}\", s); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_arg_i64() {
+        expect_ok(
+            "fn f(a: i64) -> i64 { return a; } fn main() -> i32 { let x: i64 = 5; println!(\"{}\", f(x)); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_neg_i32() {
+        expect_ok("fn main() -> i32 { let b: i32 = -1; println!(\"{}\", b); return 0; }");
+    }
+
+    #[test]
+    fn t_lit_in_range_i64() {
+        expect_ok(
+            "fn main() -> i32 { let x: i64 = 3000000000; println!(\"{}\", x); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_pick_one_ref() {
+        expect_ok(
+            "fn pick(a: &i32) -> &i32 { return a; } fn main() -> i32 { let x = 1; println!(\"{}\", *pick(&x)); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_same_mod_field() {
+        expect_ok(
+            "pub struct S { a: i32 } fn mk() -> S { return S { a: 4 }; } fn main() -> i32 { let s = mk(); println!(\"{}\", s.a); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_pub_fn_field() {
+        expect_ok(
+            "mod m { pub struct S { a: i32 } pub fn mk() -> S { return S { a: 4 }; } pub fn show(s: S) -> i32 { println!(\"{}\", s.a); return 0; } } fn main() -> i32 { let s = m::mk(); m::show(s); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_range_for_usize() {
+        expect_ok(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); for i in 0..v.len() { println!(\"{}\", v[i]); } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_string_eq_str() {
+        expect_ok(
+            "fn main() -> i32 { let s = String::from(\"x\"); if s == \"x\" { println!(\"eq\"); } return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_string_plus_string_allowed() {
+        // S03: `String + String` lowers verbatim as an SLA-side
+        // extension; the checker deliberately does not flag it.
+        expect_ok(
+            "fn main() -> i32 { let a = format!(\"foo\"); let b = format!(\"bar\"); let c = a + b; println!(\"{}\", c); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_string_index_allowed() {
+        // N01: String indexing lowers verbatim to measure the SLA
+        // side; the checker deliberately does not flag it.
+        expect_ok(
+            "fn main() -> i32 { let s = format!(\"hello\"); println!(\"{}\", s[0]); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_int_lit_adapts() {
+        expect_ok(
+            "fn f(a: i64) -> i64 { return a; } fn main() -> i32 { println!(\"{}\", f(5)); return 0; }",
+        );
+    }
+
+    #[test]
+    fn t_shadow_lit_adapts() {
+        expect_ok(
+            "fn main() -> i32 { let x = 5; let y: i64 = x; println!(\"{}\", y); return 0; }",
+        );
+    }
+}

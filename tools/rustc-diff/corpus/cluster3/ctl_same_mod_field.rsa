@@ -1,0 +1,7 @@
+pub struct S { a: i32 }
+fn mk() -> S { return S { a: 4 }; }
+fn main() -> i32 {
+    let s = mk();
+    println!("{}", s.a);
+    return 0;
+}

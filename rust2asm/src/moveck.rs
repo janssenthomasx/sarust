@@ -117,6 +117,15 @@
 //!   (An alias to a `&mut` type is expanded for annotations and
 //!   params; only an unannotated `let` relies on the initializer's
 //!   shape.)
+//!
+//! Cluster 3 — type check (muse 43869, clxvii): the checks live in
+//! `typeck.rs` and run from `check_fn` after `check_mutability`:
+//! mismatched types (rustc E0308), indexing by a non-`usize` type
+//! (E0277), unary `-` on an unsigned type (E0600), integer literals
+//! out of range, private-field reads across modules (E0616), and
+//! missing lifetime specifiers on `&`-returning fns (E0106). The
+//! checker shares this file's conventions: annotations win, integer
+//! literals are polymorphic, anything unresolvable is allowed.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -3389,6 +3398,11 @@ pub(crate) fn check_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> Rs
     // (rustc E0596) — lexical, runs before the dataflow check so the
     // first error matches rustc's source order.
     check_mutability(f, cur, cx)?;
+    // Cluster 3 (muse 43869, clxvii): type check (rustc E0308 /
+    // E0277 / E0600 / literal out of range / E0616 / E0106) — runs
+    // after mutability so the first error matches rustc's source
+    // order as closely as the lexical checks allow.
+    crate::typeck::check_types(f, cur, cx)?;
     let an = Analysis::build(f, mangled, cur, cx);
     let ck = Checker::new(&an);
     ck.check()

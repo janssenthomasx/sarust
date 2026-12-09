@@ -1,0 +1,21 @@
+name	rustc_rc	rustc_err_code	rustc_out_b64
+ctl_add_i64	0		Mwo=
+ctl_add_same_i32	0		Mwo=
+ctl_arg_i64	0		NQo=
+ctl_index_lit	0		NQo=
+ctl_len_infer	0		MQo=
+ctl_lit_in_range	0		MjAwMDAwMDAwMAo=
+ctl_neg_i32	0		LTEK
+ctl_pick_one_ref	0		MQo=
+ctl_pub_fn_field	0		NAo=
+ctl_same_mod_field	0		NAo=
+ctl_str_borrow_param	0		eAp4Cg==
+sa_index_i32	1	error[E0277]	
+sa_len_as_i32	1	error[E0308]	
+sa_lit_overflow	1	error: literal out of range for `i32` 	
+sa_neg_unsigned	1	error[E0600]	
+sa_private_field	1	error[E0616]	
+sa_return_ref_param_mismatch	1	error[E0106]	
+sa_string_to_str_param	1	error[E0308]	
+sa_type_arg	1	error[E0308]	
+sa_type_i32_i64	1	error[E0308]	

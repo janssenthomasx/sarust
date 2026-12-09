@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let mut v: Vec<i32> = Vec::new();
+    v.push(5);
+    let n: i32 = v.len();
+    println!("{}", n);
+    return 0;
+}

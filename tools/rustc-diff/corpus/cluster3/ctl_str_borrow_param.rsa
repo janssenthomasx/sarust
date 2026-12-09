@@ -1,0 +1,10 @@
+fn g(s: &str) -> i32 {
+    println!("{}", s);
+    return 0;
+}
+fn main() -> i32 {
+    let s = String::from("x");
+    g(&s);
+    println!("{}", s);
+    return 0;
+}

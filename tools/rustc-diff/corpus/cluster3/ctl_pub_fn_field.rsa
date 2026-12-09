@@ -1,0 +1,10 @@
+mod m {
+    pub struct S { a: i32 }
+    pub fn mk() -> S { return S { a: 4 }; }
+    pub fn show(s: S) -> i32 { println!("{}", s.a); return 0; }
+}
+fn main() -> i32 {
+    let s = m::mk();
+    m::show(s);
+    return 0;
+}

@@ -14,6 +14,7 @@ pub mod lexer;
 pub mod lower;
 pub mod moveck;
 pub mod parser;
+pub mod typeck;
 
 pub use ast::File;
 pub use error::{RsaError, RsaResult};

@@ -1,0 +1,8 @@
+fn f(a: i64) -> i64 {
+    return a;
+}
+fn main() -> i32 {
+    let x: i64 = 5;
+    println!("{}", f(x));
+    return 0;
+}

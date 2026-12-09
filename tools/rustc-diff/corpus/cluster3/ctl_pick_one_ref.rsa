@@ -1,0 +1,8 @@
+fn pick(a: &i32) -> &i32 {
+    return a;
+}
+fn main() -> i32 {
+    let x = 1;
+    println!("{}", *pick(&x));
+    return 0;
+}

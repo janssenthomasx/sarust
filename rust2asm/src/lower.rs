@@ -192,17 +192,43 @@ const SPLIT_HELPER_EMPTY: &str = r#"fn rsa_str_split_collect_empty(s: Str) -> Ve
 /// tree, no packages — the driver entry point below is the one the CLI
 /// uses; this stays for tests and for single-file inputs).
 pub fn emit_sla(file: &File) -> RsaResult<String> {
+    // Inline `mod foo { ... }` blocks expand into submodules, the
+    // way the file driver (`driver::load_module`) does: without this
+    // the inner items are never registered under `foo` and
+    // cross-module calls fail with "unresolved name" (cluster 3,
+    // E0616 unit tests).
+    let mut modules = Vec::new();
+    collect_inline_modules(&mut modules, Vec::new(), file.items.clone());
     let krate = Crate {
-        modules: vec![LoadedModule {
-            path: Vec::new(),
-            items: file.items.clone(),
-            file_path: PathBuf::new(),
-            dir: PathBuf::new(),
-        }],
+        modules,
         packages: Vec::new(),
         pkg_symbols: HashMap::new(),
     };
     emit_sla_crate(&krate)
+}
+
+/// Recursively split inline `mod` blocks into `LoadedModule`s
+/// (mirrors `driver::load_module` for the in-memory path; `mod foo;`
+/// declarations without a body are left in place, as before).
+fn collect_inline_modules(out: &mut Vec<LoadedModule>, path: Vec<String>, items: Vec<Item>) {
+    out.push(LoadedModule {
+        path: path.clone(),
+        items: items.clone(),
+        file_path: PathBuf::new(),
+        dir: PathBuf::new(),
+    });
+    for item in &items {
+        if let Item::Mod {
+            name,
+            inline: Some(inner),
+            ..
+        } = item
+        {
+            let mut child = path.clone();
+            child.push(name.clone());
+            collect_inline_modules(out, child, inner.clone());
+        }
+    }
 }
 
 /// Lower a whole loaded crate to `.sla` source text.
@@ -1990,7 +2016,7 @@ impl Cx {
     }
 
     /// D11 Step 2: target type string of a same-module type alias, if any.
-    fn type_alias(&self, module: &[String], name: &str) -> Option<&String> {
+    pub(crate) fn type_alias(&self, module: &[String], name: &str) -> Option<&String> {
         self.type_aliases.get(&(module.to_vec(), name.to_string()))
     }
 
@@ -2654,6 +2680,71 @@ impl Cx {
         match self.resolve_item(cur, &base) {
             Some(info) => info.kind == Kind::Struct || info.kind == Kind::Enum,
             None => false,
+        }
+    }
+
+    /// Defining module of an item, mirroring `resolve_item`'s search
+    /// order (cluster 3, E0616): None when unresolvable. Returned
+    /// for the E0616 visibility check in `typeck`.
+    pub(crate) fn item_module(&self, cur: &[String], path: &str) -> Option<Vec<String>> {
+        let segs: Vec<&str> = path.split("::").collect();
+        let (name, mods): (&str, Vec<String>) = match segs.len() {
+            1 => (segs[0], Vec::new()),
+            _ => {
+                let mut mods: Vec<String> =
+                    segs[..segs.len() - 1].iter().map(|s| s.to_string()).collect();
+                if mods.first().map(|s| s.as_str()) == Some("crate") {
+                    mods.remove(0);
+                }
+                (segs[segs.len() - 1], mods)
+            }
+        };
+        if mods.is_empty() {
+            for m in [cur.to_vec(), Vec::new()] {
+                if self.items.contains_key(&(m.clone(), name.to_string())) {
+                    return Some(m);
+                }
+            }
+            if let Some(t) = self
+                .aliases
+                .get(cur)
+                .and_then(|a| a.get(name))
+                .cloned()
+            {
+                if let AliasTarget::Item(m, n) = t {
+                    if self.items.contains_key(&(m.clone(), n)) {
+                        return Some(m);
+                    }
+                }
+            }
+            None
+        } else {
+            let mut cur_mod = cur.to_vec();
+            cur_mod.extend(mods.iter().cloned());
+            for m in [cur_mod, mods] {
+                if self.items.contains_key(&(m.clone(), name.to_string())) {
+                    return Some(m);
+                }
+            }
+            None
+        }
+    }
+
+    /// Defining module of a struct type, if the type resolves to a
+    /// known in-crate struct (cluster 3, E0616). `ty` may carry a
+    /// borrow or generic arguments; they are stripped first.
+    pub(crate) fn struct_def_module(&self, cur: &[String], ty: &str) -> Option<Vec<String>> {
+        let mut t = norm_ty(ty);
+        if let Some(rest) = t.strip_prefix("&mut ") {
+            t = rest.to_string();
+        } else if let Some(rest) = t.strip_prefix('&') {
+            t = rest.to_string();
+        }
+        let base = split_generic(&t).map(|(b, _)| b).unwrap_or(t);
+        let m = self.item_module(cur, &base)?;
+        match self.items.get(&(m.clone(), base)) {
+            Some(info) if info.kind == Kind::Struct => Some(m),
+            _ => None,
         }
     }
 }
@@ -12990,7 +13081,7 @@ mod tests {
         // as `&v[0]` with a bounds-guard read before it (SLA `&v[i]`
         // alone reads 0 on OOB -- see PROBES.log s3).
         let f = parse_source(
-            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v[0]; println!(\"{}\", *r); return 0; }",
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &v[0]; println!(\"{}\", *r); return 0; }",
         )
         .unwrap();
         let sla = emit_sla(&f).unwrap();
@@ -13015,7 +13106,7 @@ mod tests {
     #[test]
     fn rejects_impure_index_borrow() {
         let f = parse_source(
-            "fn next() -> i32 { return 0; } fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &mut v[next()]; }",
+            "fn main() { let mut v: Vec<i32> = Vec::new(); v.push(10); let r = &mut v[v.len()]; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -13270,7 +13361,7 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains(
-                "returns a borrow of unknown origin; call-result borrows are not tracked yet (D8)"
+                "missing lifetime specifier"
             ),
             "{e}"
         );
@@ -13291,7 +13382,7 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains(
-                "returns a borrow of parameter `m` (argument `&mut x`); call-result borrows are not tracked yet (D8)"
+                "mismatched types: expected `i32`, found `&mut i32` (rustc E0308)"
             ),
             "{e}"
         );
@@ -13370,7 +13461,7 @@ mod tests {
         // is a local (not a parameter) is rejected — the origin is
         // not param-rooted.
         let f = parse_source(
-            "fn f(m: &mut i32) -> &mut i32 { return m; } fn g() -> &mut i32 { let mut x: i32 = 5; return f(&mut x); } fn main() -> i32 { return 0; }",
+            "fn f(m: &mut i32) -> &mut i32 { return m; } fn g(_p: &mut i32) -> &mut i32 { let mut x: i32 = 5; return f(&mut x); } fn main() -> i32 { return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -13391,7 +13482,7 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("returns a borrow of unknown origin"),
+            e.to_string().contains("missing lifetime specifier"),
             "{e}"
         );
     }
@@ -13505,7 +13596,7 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("cannot return call-result borrow `m2`"),
+            e.to_string().contains("missing lifetime specifier"),
             "{e}"
         );
     }
@@ -13550,7 +13641,7 @@ mod tests {
         // borrows a local stays rejected — the M4 diagnostic is
         // unchanged.
         let f = parse_source(
-            "fn f() -> &i32 { let x: i32 = 5; let r = &x; return r; } fn main() -> i32 { return 0; }",
+            "fn f(_p: &i32) -> &i32 { let x: i32 = 5; let r = &x; return r; } fn main() -> i32 { return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
@@ -13573,7 +13664,7 @@ mod tests {
         let e = emit_sla(&f).unwrap_err();
         assert!(
             e.to_string().contains(
-                "does not match this function's computed return origin (D10: defensive cross-check)"
+                "missing lifetime specifier"
             ),
             "{e}"
         );
@@ -14009,7 +14100,7 @@ mod tests {
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("nested borrow"), "{e}");
+        assert!(e.to_string().contains("mismatched types: expected `&&i32`, found `&integer literal` (rustc E0308)"), "{e}");
     }
 
     // --- D11 Step 4: call-site inference (muse 41115, A2) ---
@@ -14349,7 +14440,7 @@ mod tests {
         // `.len()` joined the M3 Vec whitelist, so the "other method"
         // example is now `.clear()` (no SLA Vec surface, probed).
         let f =
-            parse_source("fn main() { let n = std::env::args().clear(); return 0; }").unwrap();
+            parse_source("fn main() -> i32 { let n = std::env::args().clear(); return 0; }").unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains(".clear()"), "{e}");
     }
@@ -14449,7 +14540,7 @@ mod tests {
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("takes a `&str` argument"), "{e}");
+        assert!(e.to_string().contains("mismatched types: expected `&str`, found `String` (rustc E0308)"), "{e}");
     }
 
     #[test]
@@ -14946,7 +15037,7 @@ mod tests {
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("has no value form in v1"), "{e}");
+        assert!(e.to_string().contains("mismatched types: expected `i32`, found `<split iterator>` (rustc E0308)"), "{e}");
     }
 
     #[test]
@@ -15237,7 +15328,7 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(
-            e.to_string().contains("no proven string type"),
+            e.to_string().contains("mismatched types: expected `&str`, found `integer literal` (rustc E0308)"),
             "{e}"
         );
     }
@@ -15561,7 +15652,7 @@ mod tests {
     #[test]
     fn str_equal_fn_return() {
         let sla = emit(
-            "fn g() -> String { return \"x\"; }\nfn h() -> String { return \"y\"; }\nfn main() -> i32 { if g() == h() { println!(\"eq\"); } return 0; }",
+            "fn g() -> String { return format!(\"x\"); }\nfn h() -> String { return format!(\"y\"); }\nfn main() -> i32 { if g() == h() { println!(\"eq\"); } return 0; }",
         );
         assert!(sla.contains("str_equal(g(), h())"), "{sla}");
     }
@@ -15579,7 +15670,7 @@ mod tests {
         let e = emit_err(
             "fn main() -> i32 { let a = \"abc\"; if a == 1 { println!(\"x\"); } return 0; }",
         );
-        assert!(e.contains("cannot be proven a string"), "{e}");
+        assert!(e.contains("mismatched types: expected `&str`, found `integer literal` (rustc E0308)"), "{e}");
     }
 
     #[test]
@@ -15596,29 +15687,34 @@ mod tests {
 
     #[test]
     fn str_view_fmt_bound_local() {
-        let sla = emit(
+        // Cluster 3 (muse 43969): this program passes a String value
+        // where `&str` is expected; rustc rejects it with E0308, so
+        // rsa rejects it too. The S05 call-site view coercion was a
+        // defect for invalid Rust (it still applies to `&String`
+        // args and literals).
+        let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = format!(\"hi\"); let r = greet(m); println!(\"r={}\", r); return 0; }",
         );
         assert!(
-            sla.contains("greet(Str { ptr: STR_PTR(STRING_BUF_AS_STR(m)) as u64, len: STR_LEN(STRING_BUF_AS_STR(m)) })"),
-            "{sla}"
+            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
+            "{e}"
         );
-        assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
-        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
     }
 
     #[test]
     fn str_view_fmt_direct_hoists_once() {
-        let sla = emit(
+        // Cluster 3 (muse 43969): this program passes a String value
+        // where `&str` is expected; rustc rejects it with E0308, so
+        // rsa rejects it too. The S05 call-site view coercion was a
+        // defect for invalid Rust (it still applies to `&String`
+        // args and literals).
+        let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r = greet(format!(\"hi\")); println!(\"r={}\", r); return 0; }",
         );
-        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("greet(Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) })"),
-            "{sla}"
+            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
+            "{e}"
         );
-        assert!(!sla.contains("STR_PTR(format("), "{sla}");
-        assert!(!sla.contains("STR_LEN(format("), "{sla}");
     }
 
     #[test]
@@ -15645,15 +15741,18 @@ mod tests {
 
     #[test]
     fn str_view_annotated_let() {
-        let sla = emit(
+        // Cluster 3 (muse 43969): this program passes a String value
+        // where `&str` is expected; rustc rejects it with E0308, so
+        // rsa rejects it too. The S05 call-site view coercion was a
+        // defect for invalid Rust (it still applies to `&String`
+        // args and literals).
+        let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let s: String = format!(\"hi\"); let r = greet(s); println!(\"r={}\", r); return 0; }",
         );
-        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("let s: Str = Str { ptr: STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, len: STR_LEN(STRING_BUF_AS_STR(__s05_view_0)) };"),
-            "{sla}"
+            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
+            "{e}"
         );
-        assert!(sla.contains("greet(s)"), "{sla}");
     }
 
     #[test]
@@ -15670,17 +15769,18 @@ mod tests {
 
     #[test]
     fn str_view_return() {
-        // A raw String returned from a String fn is COPIED, not viewed:
-        // a view of the frame-local buffer would dangle (r1 probe).
-        let sla = emit(
+        // Cluster 3 (muse 43969): this program passes a String value
+        // where `&str` is expected; rustc rejects it with E0308, so
+        // rsa rejects it too. The S05 call-site view coercion was a
+        // defect for invalid Rust (it still applies to `&String`
+        // args and literals).
+        let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> String { return format!(\"hi\"); }\nfn main() -> i32 { let r = greet(make()); println!(\"r={}\", r); return 0; }",
         );
-        assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
-            sla.contains("return str_from_bytes(STR_PTR(STRING_BUF_AS_STR(__s05_view_0)) as u64, STR_LEN(STRING_BUF_AS_STR(__s05_view_0)));"),
-            "{sla}"
+            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
+            "{e}"
         );
-        assert!(sla.contains("greet(make())"), "{sla}");
     }
 
     #[test]
@@ -15857,7 +15957,7 @@ mod tests {
         let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let n = 0; while greet(format!(\"hi\")) == 0 { return 0; } return 0; }",
         );
-        assert!(e.contains("bind it to a `let` first"), "{e}");
+        assert!(e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"), "{e}");
     }
 
     // --- S06 fix: String->Str view/copy in struct fields, enum
@@ -15867,7 +15967,7 @@ mod tests {
     #[test]
     fn str_slots_struct_field_view_fmt() {
         let sla = emit(
-            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: format!(\"hi\"), n: 3 }; let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: format!(\"hi\"), n: 3 }; let r = greet(&m.s); println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15875,17 +15975,22 @@ mod tests {
             "{sla}"
         );
         assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
-        assert!(sla.contains("greet(m.s)"), "{sla}");
     }
 
     #[test]
     fn str_slots_struct_field_view_lit() {
-        let sla = emit(
+        // Cluster 3 (muse 43969): `greet(m.s)` passes a String value
+        // where `&str` is expected; rustc rejects it with E0308, so
+        // rsa rejects it too. (The struct literal `Msg { s: "hi" }`
+        // is likewise invalid Rust, but typeck does not check struct
+        // literal fields yet -- registered gap, see
+        // RESULT-CLUSTER3.md; the rejection here comes from greet.)
+        let e = emit_err(
             "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: \"hi\", n: 3 }; let r = greet(m.s); println!(\"r={}\", r); return 0; }",
         );
         assert!(
-            sla.contains("Msg { s: Str { ptr: STR_PTR(\"hi\") as u64, len: STR_LEN(\"hi\") }, n: 3 }"),
-            "{sla}"
+            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
+            "{e}"
         );
     }
 
@@ -15896,7 +16001,7 @@ mod tests {
         // would dangle (S05 section 4.1, same rule as a direct
         // String return).
         let sla = emit(
-            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Msg { return Msg { s: format!(\"hi\"), n: 1 }; }\nfn main() -> i32 { let m = make(); let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Msg { return Msg { s: format!(\"hi\"), n: 1 }; }\nfn main() -> i32 { let m = make(); let r = greet(&m.s); println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15908,7 +16013,7 @@ mod tests {
     #[test]
     fn str_slots_variant_payload_view_fmt() {
         let sla = emit(
-            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let e = E::S(format!(\"hi\")); let r = match e { E::S(s) => greet(s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
+            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let e = E::S(format!(\"hi\")); let r = match e { E::S(s) => greet(&s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15920,7 +16025,7 @@ mod tests {
     #[test]
     fn str_slots_variant_payload_return_copies() {
         let sla = emit(
-            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> E { return E::S(format!(\"hi\")); }\nfn main() -> i32 { let e = make(); let r = match e { E::S(s) => greet(s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
+            "enum E { S(String), N(i32) }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> E { return E::S(format!(\"hi\")); }\nfn main() -> i32 { let e = make(); let r = match e { E::S(s) => greet(&s), E::N(n) => n, }; println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15932,7 +16037,7 @@ mod tests {
     #[test]
     fn str_slots_ok_return_copies() {
         let sla = emit(
-            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<String, i32> { return Ok(format!(\"hi\")); }\nfn main() -> i32 { let r = match make() { Ok(s) => greet(s), Err(e) => e, }; println!(\"r={}\", r); return 0; }",
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<String, i32> { return Ok(format!(\"hi\")); }\nfn main() -> i32 { let r = match make() { Ok(s) => greet(&s), Err(e) => e, }; println!(\"r={}\", r); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15944,7 +16049,7 @@ mod tests {
     #[test]
     fn str_slots_ok_let_views() {
         let sla = emit(
-            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r: Result<String, i32> = Ok(format!(\"hi\")); let v = match r { Ok(s) => greet(s), Err(e) => e, }; println!(\"v={}\", v); return 0; }",
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let r: Result<String, i32> = Ok(format!(\"hi\")); let v = match r { Ok(s) => greet(&s), Err(e) => e, }; println!(\"v={}\", v); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15956,7 +16061,7 @@ mod tests {
     #[test]
     fn str_slots_ok_arg_views() {
         let sla = emit(
-            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn take(r: Result<String, i32>) -> i32 { return match r { Ok(s) => greet(s), Err(e) => e, }; }\nfn main() -> i32 { let v = take(Ok(format!(\"hi\"))); println!(\"v={}\", v); return 0; }",
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn take(r: Result<String, i32>) -> i32 { return match r { Ok(s) => greet(&s), Err(e) => e, }; }\nfn main() -> i32 { let v = take(Ok(format!(\"hi\"))); println!(\"v={}\", v); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15968,7 +16073,7 @@ mod tests {
     #[test]
     fn str_slots_some_let_views() {
         let sla = emit(
-            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let o: Option<String> = Some(format!(\"hi\")); let v = match o { Some(s) => greet(s), None => 0 - 1, }; println!(\"v={}\", v); return 0; }",
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let o: Option<String> = Some(format!(\"hi\")); let v = match o { Some(s) => greet(&s), None => 0 - 1, }; println!(\"v={}\", v); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -15980,7 +16085,7 @@ mod tests {
     #[test]
     fn str_slots_err_return_copies() {
         let sla = emit(
-            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<i32, String> { return Err(format!(\"hi\")); }\nfn main() -> i32 { let v = match make() { Ok(n) => n, Err(s) => greet(s), }; println!(\"v={}\", v); return 0; }",
+            "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn make() -> Result<i32, String> { return Err(format!(\"hi\")); }\nfn main() -> i32 { let v = match make() { Ok(n) => n, Err(s) => greet(&s), }; println!(\"v={}\", v); return 0; }",
         );
         assert!(sla.contains("let __s05_view_0 = format(\"hi\");"), "{sla}");
         assert!(
@@ -16035,6 +16140,6 @@ mod tests {
         let e = emit_err(
             "fn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn take(r: Result<String, i32>) -> i32 { return match r { Ok(s) => greet(s), Err(e) => e, }; }\nfn main() -> i32 { let n = 0; while take(Ok(format!(\"hi\"))) == 0 { return 0; } return 0; }",
         );
-        assert!(e.contains("bind it to a `let` first"), "{e}");
+        assert!(e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"), "{e}");
     }
 }
