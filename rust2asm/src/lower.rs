@@ -77,6 +77,43 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
 }
 "#;
 
+/// Desugar helper for `.split()` (D-IMPL-4, muse 42833): `s.split(sep)`
+/// lowers to a call to this helper, emitted once per file when any
+/// `.split()` is used (same pattern as `TRIM_HELPER`). The helper is the
+/// d2 desugar shape from the D-IMPL-4 prep (probed: dimpl4 d2 — a `Str`
+/// accumulator + direct `parts.push(cur)` of Str values, never a `&cur`
+/// view): a `str_rune_step` traversal, `str_equal` against the
+/// single-rune separator, `str_concat` to grow the accumulator (fresh
+/// owned buffer per call, so pushed parts never alias a rewritten
+/// buffer). Views are taken only from no-argument `format("")` results
+/// (F1: a `format!` result with interpolation args has a wrong
+/// `STR_LEN` view — the helper never builds one). Empty input, leading
+/// and trailing separators fall out of the final push (`""` -> `[""]`,
+/// `"a,"` -> `["a", ""]`, `",a"` -> `["", "a"]`); a multi-rune or empty
+/// separator is rejected at lowering time (the per-rune comparison
+/// could never match it), never silently.
+const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let __split_view_0 = format("");
+    let cur: Str = Str { ptr: STR_PTR(__split_view_0) as u64, len: STR_LEN(__split_view_0) };
+    let __split_idx: u64 = 0;
+    while __split_idx < str_len(s) {
+        let __split_st = str_rune_step(s, __split_idx);
+        let c = str_from_rune(__split_st.r);
+        if (str_equal(c, sep)) {
+            parts.push(cur);
+            let __split_view_1 = format("");
+            cur = Str { ptr: STR_PTR(__split_view_1) as u64, len: STR_LEN(__split_view_1) };
+        } else {
+            cur = str_concat(cur, c);
+        };
+        __split_idx = __split_idx + __split_st.w;
+    }
+    parts.push(cur);
+    return parts;
+}
+"#;
+
 /// Lower a parsed single `.rsa` file to `.sla` source text (no module
 /// tree, no packages — the driver entry point below is the one the CLI
 /// uses; this stays for tests and for single-file inputs).
@@ -235,6 +272,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // D-IMPL-3 N04a (muse 42420): `.trim()` lowers to the
         // guarded helper `rsa_str_trim_guarded` (see TRIM_HELPER).
         out.push_str(TRIM_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_split {
+        // D-IMPL-4 (muse 42833): `.split()` lowers to the desugar
+        // helper `rsa_str_split_collect` (see SPLIT_HELPER).
+        out.push_str(SPLIT_HELPER);
         out.push('\n');
     }
     out.push_str(&body);
@@ -1502,6 +1545,10 @@ struct Cx {
     /// guarded helper `rsa_str_trim_guarded` must be emitted (see
     /// `TRIM_HELPER`).
     uses_trim: bool,
+    /// Set when `.split()` is used (D-IMPL-4, muse 42833): the
+    /// desugar helper `rsa_str_split_collect` must be emitted (see
+    /// `SPLIT_HELPER`).
+    uses_split: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1576,6 +1623,7 @@ impl Cx {
             uses_str_view: false,
             uses_str_wrap: false,
             uses_trim: false,
+            uses_split: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -2887,6 +2935,24 @@ impl Cx {
                     self.uses_str_view = true;
                     self.uses_str_wrap = true;
                 }
+                // D-IMPL-4 (muse 42833): `.split()` lowers to the
+                // desugar helper `rsa_str_split_collect`, which needs
+                // the str import (`str_len` / `str_rune_step` /
+                // `str_from_rune` / `str_equal` / `str_concat`), the
+                // string.sa macros (STR_PTR/STR_LEN for the
+                // accumulator views), the fmt import (`format("")`
+                // for the empty accumulator — fmt.sai arrives only
+                // under `uses_print`, so split sets it even when the
+                // file has no `println!`) and the Vec import
+                // (`Vec::new` / `push` for the collected parts).
+                if name == "split" {
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_format = true;
+                    self.uses_print = true;
+                    self.uses_vec = true;
+                    self.uses_split = true;
+                }
                 // D-IMPL-3 (muse 42420): `.trim()` lowers to the
                 // guarded helper `rsa_str_trim_guarded`, so it needs
                 // the str import (`str_slice`) plus the wrap/string.sla
@@ -3601,6 +3667,7 @@ fn str_ptr_len_parts(
 fn str_view_expr(
     e: &Expr,
     kind: StrKind,
+    method: &str,
     in_main: bool,
     fname: &str,
     ret_ty: &str,
@@ -3613,7 +3680,7 @@ fn str_view_expr(
         StrKind::Raw => {
             if !is_view_coercible(e) {
                 return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.trim()` receiver must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
+                    "in fn '{fname}': `{method}` receiver must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
                 )));
             }
             let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
@@ -3624,18 +3691,99 @@ fn str_view_expr(
             if let Expr::Ref { mutable, inner } = e {
                 if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
                     return str_view_expr(
-                        inner, StrKind::Raw, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                        inner, StrKind::Raw, method, in_main, fname, ret_ty, cur, locals,
+                        local_strs, cx,
                     );
                 }
             }
             if !matches!(e, Expr::Path(_)) {
                 return Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.trim()` receiver must be a local `&str` binding (a computed Str value has no proven view here - bind it to a `let` first)"
+                    "in fn '{fname}': `{method}` receiver must be a local `&str` binding (a computed Str value has no proven view here - bind it to a `let` first)"
                 )));
             }
             lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
     }
+}
+
+/// Validate a `.split()` separator and lower it to a Str view
+/// (D-IMPL-4, muse 42833). v1 accepts only statically-proven
+/// single-rune separators: a char literal (`str_from_rune` of its code
+/// — escapes handled by `char_code`) or a one-rune string literal (a
+/// `Str` view of the literal). Anything else is a loud rejection, not
+/// a guess: the desugar compares one rune at a time, so a multi-rune
+/// separator could never match and would silently return the whole
+/// string as one part; an empty separator would split per character,
+/// which the desugar cannot express; and a `&str` local or computed
+/// value cannot be proven single-rune here (D-IMPL-4-G1 — no
+/// literal-value tracking yet, and no runtime abort exists in this
+/// frontend to guard it: `panic!` lowering is not implemented).
+fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<String> {
+    match arg {
+        Expr::Char(c) => Ok(format!("str_from_rune({})", char_code(c, fname)?)),
+        Expr::Str(s) => {
+            // The lexer stores escapes verbatim (backslash pairs), so
+            // only a single non-escape rune counts; an escape
+            // separator must use the char form (e.g. a newline is
+            // written as a char literal, not a string literal).
+            if s.chars().count() == 1 && !s.starts_with('\\') {
+                Ok(str_view_of(&format!("\"{s}\"")))
+            } else if s.is_empty() {
+                Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.split()` takes a single-rune separator: an empty separator splits per character, which is not in the D-IMPL-4 slice"
+                )))
+            } else if s.starts_with('\\') {
+                Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.split()` takes a single-rune separator: write an escape separator as a char literal, not a string literal"
+                )))
+            } else {
+                Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.split()` takes a single-rune separator: \"{s}\" has more than one rune (multi-rune separators are not in the D-IMPL-4 slice; see D-IMPL-4-G1)"
+                )))
+            }
+        }
+        _ => Err(RsaError::lower(format!(
+            "in fn '{fname}': `.split()` takes a single-rune literal separator (a char literal like ',' or a one-rune string literal like \",\"): a `&str` local or computed separator cannot be proven single-rune here (D-IMPL-4-G1)"
+        ))),
+    }
+}
+
+/// Validate one `.split(recv, sep)` call site (shared by the `for`
+/// arm in `lower_for` and the `.collect()` arm in `lower_expr`) and
+/// lower both sides to `Str` views for the desugar helper. The
+/// receiver follows the proven-string rule of `.trim()` /
+/// `.contains()` (a raw String literal/local, a Str local, or `&raw`);
+/// the separator follows `split_sep_view`.
+#[allow(clippy::too_many_arguments)]
+fn split_call_views(
+    recv: &Expr,
+    args: &[Expr],
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<(String, String)> {
+    if args.len() != 1 {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': `.split()` takes exactly one argument"
+        )));
+    }
+    let recv_kind = match expr_str_kind(recv, local_strs, cur, cx) {
+        Some(k) => k,
+        None => {
+            return Err(RsaError::lower(format!(
+                "in fn '{fname}': `.split()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+            )));
+        }
+    };
+    let recv_view = str_view_expr(
+        recv, recv_kind, ".split()", in_main, fname, ret_ty, cur, locals, local_strs, cx,
+    )?;
+    let sep_view = split_sep_view(&args[0], fname)?;
+    Ok((recv_view, sep_view))
 }
 
 /// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
@@ -10498,6 +10646,49 @@ fn lower_for(
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
+        Expr::MethodCall { recv, name, args } if name == "split" => {
+            // D-IMPL-4 (muse 42833): `for part in s.split(sep) { ... }`
+            // desugars to one helper call plus the existing M3 Vec
+            // loop: the helper eagerly collects the parts (d2 shape),
+            // then the loop variable iterates the collected `Vec<Str>`
+            // — so `part` is a Str in the body, like the `chars` arm.
+            // Eager, not lazy: a `break` still splits the whole
+            // string (extra work, same answers); `.next()` / bare
+            // value position stays rejected (see `lower_expr`).
+            let (recv_view, sep_view) = split_call_views(
+                recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+            )?;
+            let mut parts = format!("__s09_{var}_parts");
+            let mut n = 2;
+            while locals.contains(&parts) {
+                parts = format!("__s09_{var}_parts_{n}");
+                n += 1;
+            }
+            let mut body_strs = local_strs.clone();
+            body_strs.insert(var.to_string(), StrKind::Str);
+            // The synthesized `parts` binding is a real local from
+            // here on: the Vec arm resolves its iterable through
+            // `lower_expr`, which requires bare names to be locals.
+            let mut for_locals = locals.clone();
+            for_locals.insert(parts.clone());
+            let mut s = format!(
+                "{pad}let {parts}: Vec<Str> = rsa_str_split_collect({recv_view}, {sep_view});\n"
+            );
+            s.push_str(&lower_for(
+                var,
+                &Expr::Path(parts),
+                body,
+                ind,
+                in_main,
+                ret_ty,
+                fname,
+                cur,
+                &for_locals,
+                &body_strs,
+                cx,
+            )?);
+            Ok(s)
+        }
         _ => Err(RsaError::lower(format!(
             "in fn '{fname}': `for..in` over this iterable is not in the M3 slice: iterate a Vec binding/field or a range 'a..b' (iterators and call results land later)"
         ))),
@@ -10709,8 +10900,8 @@ fn lower_expr(
                                 )));
                             }
                             let view = str_view_expr(
-                                arg, StrKind::Str, in_main, fname, ret_ty, cur, locals,
-                                local_strs, cx,
+                                arg, StrKind::Str, "`String::from()`", in_main, fname, ret_ty,
+                                cur, locals, local_strs, cx,
                             )?;
                             Ok(format!("format(\"{{}}\", {view})"))
                         }
@@ -10905,7 +11096,8 @@ fn lower_expr(
                     }
                 };
                 let view = str_view_expr(
-                    recv, recv_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    recv, recv_kind, ".trim()", in_main, fname, ret_ty, cur, locals, local_strs,
+                    cx,
                 )?;
                 return Ok(format!("rsa_str_trim_guarded({view})"));
             }
@@ -10984,6 +11176,42 @@ fn lower_expr(
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `.chars()` only lowers as a `for..in` iterable, not as a value"
                 )));
+            }
+            // D-IMPL-4 (muse 42833): `.split()` only lowers as a
+            // `for..in` iterable (see `lower_for`) or with `.collect()`
+            // (see below); a bare value is an iterator in Rust, which
+            // has no lowering here — a loud rejection, not a whitelist
+            // miss (same shape as the `.chars()` rule above).
+            if name == "split" {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.split()` only lowers as a `for..in` iterable or with `.collect()`, not as a bare value"
+                )));
+            }
+            // D-IMPL-4 (muse 42833): `.collect()` only lowers on a
+            // `.split()` receiver, to the desugar helper (d2 shape);
+            // any other receiver falls through to the M3 whitelist
+            // rejection below (same message as the m2/m3 evidence).
+            if name == "collect" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.collect()` takes no arguments"
+                    )));
+                }
+                if let Expr::MethodCall {
+                    recv: srecv,
+                    name: sname,
+                    args: sargs,
+                } = recv.as_ref()
+                {
+                    if sname.as_str() == "split" {
+                        let (recv_view, sep_view) = split_call_views(
+                            srecv, sargs, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                        )?;
+                        return Ok(format!(
+                            "rsa_str_split_collect({recv_view}, {sep_view})"
+                        ));
+                    }
+                }
             }
             // D-IMPL-3 (muse 42420): `.push_str()` returns
             // `()` and lowers to an assignment, so it is only handled
@@ -13537,6 +13765,102 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    // --- D-IMPL-4 (muse 42833): `.split()` ---
+
+    #[test]
+    fn emits_split_for_via_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(\",\") { println!(\"{}\", part); } return 0; }",
+        );
+        assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("for __m3_part_idx in 0..len(__s09_part_parts) {"), "{sla}");
+        assert!(sla.contains("let part = __s09_part_parts[__m3_part_idx];"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/string.sa\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/vec.sa\""), "{sla}");
+        assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_collect_via_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let parts: Vec<&str> = s.split(\",\").collect(); println!(\"{}\", parts[0]); return 0; }",
+        );
+        assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_char_sep_via_rune() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); for part in s.split(',') { println!(\"{}\", part); } return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_collect(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) }, str_from_rune(44))"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_helper_imports_fmt_without_print() {
+        // No `println!` / `format!` in the file: the fmt.sai import
+        // for the helper's `format("")` must still arrive (split sets
+        // `uses_print` in the scan pass for exactly this).
+        let sla = emit(
+            "fn main() -> i32 { let s = \"a,b\"; let parts: Vec<&str> = s.split(\",\").collect(); return parts.len() as i32; }",
+        );
+        assert!(sla.contains("@import \"sa_std/fmt.sai\""), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_split_multichar_sep() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a::b\"); for part in s.split(\"::\") { println!(\"{}\", part); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("single-rune separator"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_empty_sep() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"ab\"); for part in s.split(\"\") { println!(\"{}\", part); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("single-rune separator"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_local_sep() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let sep: &str = \",\"; for part in s.split(sep) { println!(\"{}\", part); } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("cannot be proven single-rune"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_bare_value() {
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let parts = s.split(\",\"); println!(\"{}\", parts.len()); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("only lowers as a `for..in` iterable or with `.collect()`"), "{e}");
+    }
+
+    #[test]
+    fn rejects_collect_non_split() {
+        let f = parse_source(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); let w = v.collect(); println!(\"{}\", w); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("not on the M3 Vec whitelist"), "{e}");
     }
 
     // --- D-IMPL-3 (muse 42420): `.contains()` ---

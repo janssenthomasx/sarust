@@ -1,8 +1,9 @@
-// N04b negative: split has no SLA Str-level export (and returns an iterator).
-// Expect .rsa: LOWER-REJECTED (not on the M3 Vec whitelist).
+// N04b: split lowers via the D-IMPL-4 desugar (muse 42833): for over s.split(",").
+// Expect .rsa: LOWER-OK + RUN, output a/b/c.
 fn main() -> i32 {
-    let s = format!("a,b");
-    let parts = s.split(",");
-    println!("{}", parts);
+    let s = format!("a,b,c");
+    for part in s.split(",") {
+        println!("{}", part);
+    }
     return 0;
 }

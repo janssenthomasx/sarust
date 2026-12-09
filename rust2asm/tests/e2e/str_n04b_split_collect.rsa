@@ -1,0 +1,11 @@
+// N04b: split + collect lowers via the D-IMPL-4 desugar (muse 42833).
+// Expect .rsa: LOWER-OK + RUN, output a/b/c/n=3.
+fn main() -> i32 {
+    let s = format!("a,b,c");
+    let parts: Vec<&str> = s.split(",").collect();
+    println!("{}", parts[0]);
+    println!("{}", parts[1]);
+    println!("{}", parts[2]);
+    println!("n={}", parts.len());
+    return 0;
+}

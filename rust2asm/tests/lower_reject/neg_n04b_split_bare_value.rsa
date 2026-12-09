@@ -1,0 +1,10 @@
+// expect: `.split()` only lowers as a `for..in` iterable or with `.collect()`
+// N04b (D-IMPL-4): a bare `.split()` value is an iterator in Rust, which has
+// no lowering here — the old e2e sample shape (printing the bare split
+// value) stays a loud rejection.
+fn main() -> i32 {
+    let s = format!("a,b");
+    let parts = s.split(",");
+    println!("{}", parts);
+    return 0;
+}
