@@ -59,6 +59,24 @@ const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
 }
 "#;
 
+/// Guarded trim helper (D-IMPL-3 N04a, muse 42420): `.trim()` lowers
+/// to a call to this helper, emitted once per file when any `.trim()`
+/// is used (same pattern as `ARGS_COUNT_HELPER`). The wrap externs
+/// give (lo, hi) with hi an END index; an all-whitespace input yields
+/// lo > hi, and `str_slice` would underflow (`len: hi - lo` on u64),
+/// so the helper returns an empty Str in that case (probed:
+/// probes-n p_n04a_trim + p_n04a_helper — `hi`/2, empty/0, `hi`/2,
+/// `x`/1).
+const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
+    let lo = sla_str_trim_ascii_start_index(sv.ptr as ptr, sv.len);
+    let hi = sla_str_trim_ascii_end_len(sv.ptr as ptr, sv.len);
+    if lo >= hi {
+        return Str { ptr: sv.ptr, len: 0 };
+    };
+    return str_slice(sv, lo, hi);
+}
+"#;
+
 /// Lower a parsed single `.rsa` file to `.sla` source text (no module
 /// tree, no packages — the driver entry point below is the one the CLI
 /// uses; this stays for tests and for single-file inputs).
@@ -211,6 +229,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     }
     if cx.uses_args {
         out.push_str(ARGS_COUNT_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_trim {
+        // D-IMPL-3 N04a (muse 42420): `.trim()` lowers to the
+        // guarded helper `rsa_str_trim_guarded` (see TRIM_HELPER).
+        out.push_str(TRIM_HELPER);
         out.push('\n');
     }
     out.push_str(&body);
@@ -1474,6 +1498,10 @@ struct Cx {
     /// 42420): `sla_std/wrap/string.sla` must be imported
     /// (`sla_string_index_of` for `.contains()`).
     uses_str_wrap: bool,
+    /// Set when `.trim()` is used (D-IMPL-3 N04a, muse 42420): the
+    /// guarded helper `rsa_str_trim_guarded` must be emitted (see
+    /// `TRIM_HELPER`).
+    uses_trim: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1547,6 +1575,7 @@ impl Cx {
             uses_str: false,
             uses_str_view: false,
             uses_str_wrap: false,
+            uses_trim: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -2858,6 +2887,17 @@ impl Cx {
                     self.uses_str_view = true;
                     self.uses_str_wrap = true;
                 }
+                // D-IMPL-3 (muse 42420): `.trim()` lowers to the
+                // guarded helper `rsa_str_trim_guarded`, so it needs
+                // the str import (`str_slice`) plus the wrap/string.sla
+                // import (the trim externs) and the string.sa macros
+                // (STR_PTR/STR_LEN for the receiver view).
+                if name == "trim" {
+                    self.uses_str = true;
+                    self.uses_str_view = true;
+                    self.uses_str_wrap = true;
+                    self.uses_trim = true;
+                }
                 if name == "pop" {
                     self.uses_option = true;
                 }
@@ -3365,6 +3405,18 @@ fn expr_str_kind(
                 None
             }
         }
+        // D-IMPL-3 (muse 42420): `.trim()` on a proven string lowers
+        // to the guarded helper, which yields a Str — so a let-init (or
+        // assignment) from it proves the local Str. Only when the
+        // receiver is provably a string; otherwise the lowering
+        // rejects the call itself and no kind is recorded.
+        Expr::MethodCall { recv, name, .. } if name == "trim" => {
+            if expr_str_kind(recv, local_strs, cur, cx).is_some() {
+                Some(StrKind::Str)
+            } else {
+                None
+            }
+        }
         Expr::Cast(_, ty) => {
             if ty_is_str(ty) {
                 Some(StrKind::Str)
@@ -3510,6 +3562,56 @@ fn str_ptr_len_parts(
             }
             let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
             Ok((format!("{lowered}.ptr as ptr"), format!("{lowered}.len")))
+        }
+    }
+}
+
+/// Str view expression of a proven-string expression (D-IMPL-3 N04a
+/// `trim`, muse 42420): a raw String contributes
+/// `Str { ptr: STR_PTR(x) as u64, len: STR_LEN(x) }` (a bare local or
+/// literal only — a computed value would evaluate twice, S05); a Str
+/// contributes the local itself (a bare local only, or `&raw`
+/// recursing into the inner). Anything else is a loud rejection, not
+/// a guessed view. (Sibling of `str_ptr_len_parts`, which returns the
+/// (ptr, len) parts for the wrap externs; trim needs the whole view
+/// for the guarded helper.)
+#[allow(clippy::too_many_arguments)]
+fn str_view_expr(
+    e: &Expr,
+    kind: StrKind,
+    in_main: bool,
+    fname: &str,
+    ret_ty: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    match kind {
+        StrKind::Raw => {
+            if !is_view_coercible(e) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.trim()` receiver must be a local String binding or a string literal (a computed String value has no proven view here - bind it to a `let` first)"
+                )));
+            }
+            let lowered = lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+            Ok(str_view_of(&lowered))
+        }
+        StrKind::Str => {
+            // `&raw` recurses into the inner: the view is of the inner.
+            if let Expr::Ref { mutable, inner } = e {
+                if !mutable && expr_str_kind(inner, local_strs, cur, cx) == Some(StrKind::Raw) {
+                    return str_view_expr(
+                        inner, StrKind::Raw, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    );
+                }
+            }
+            if !matches!(e, Expr::Path(_)) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': `.trim()` receiver must be a local `&str` binding (a computed Str value has no proven view here - bind it to a `let` first)"
+                )));
+            }
+            lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)
         }
     }
 }
@@ -10684,6 +10786,34 @@ fn lower_expr(
                 let recv_s = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
                 return Ok(format!("format(\"{{}}\", {recv_s})"));
             }
+            // D-IMPL-3 (muse 42420): `.trim()` lowers to the guarded
+            // helper `rsa_str_trim_guarded` (probed: probes-n
+            // p_n04a_trim + p_n04a_helper — the wrap externs give (lo,
+            // hi) with hi an END index; an all-whitespace input yields
+            // lo > hi, and `str_slice` would underflow, so the helper
+            // returns an empty Str). The receiver must be a proven
+            // string: a raw String (literal/local) or a Str (local, or
+            // `&raw`). A computed String/Str value has no proven view
+            // here (S05) and is a loud rejection.
+            if name == "trim" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.trim()` takes no arguments"
+                    )));
+                }
+                let recv_kind = match expr_str_kind(recv, local_strs, cur, cx) {
+                    Some(k) => k,
+                    None => {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `.trim()` receiver has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
+                        )));
+                    }
+                };
+                let view = str_view_expr(
+                    recv, recv_kind, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )?;
+                return Ok(format!("rsa_str_trim_guarded({view})"));
+            }
             // D-IMPL-3 (muse 42420): `.contains()` lowers to the
             // wrap-string extern `sla_string_index_of` (probed:
             // probes-n p_n03_index_of — index, or -1 on miss, 0 for
@@ -13369,6 +13499,61 @@ mod tests {
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
         assert!(e.to_string().contains("takes a `&str` pattern"), "{e}");
+    }
+
+    // --- D-IMPL-3 (muse 42420): `.trim()` ---
+
+    #[test]
+    fn emits_trim_raw_receiver_via_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"  hi  \"); let t = s.trim(); println!(\"{}\", t); return 0; }",
+        );
+        assert!(
+            sla.contains("rsa_str_trim_guarded(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) })"),
+            "{sla}"
+        );
+        assert!(sla.contains("fn rsa_str_trim_guarded(sv: Str) -> Str"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/wrap/string.sla\""), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_trim_str_receiver_direct() {
+        let sla = emit(
+            "fn main() -> i32 { let t = format!(\"hi\"); let s = &t; let u = s.trim(); println!(\"{}\", u); return 0; }",
+        );
+        assert!(sla.contains("rsa_str_trim_guarded(s)"), "{sla}");
+    }
+
+    #[test]
+    fn emits_trim_helper_guards_all_whitespace() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"   \"); let t = s.trim(); println!(\"{}\", t); return 0; }",
+        );
+        assert!(
+            sla.contains("if lo >= hi {\n        return Str { ptr: sv.ptr, len: 0 };"),
+            "{sla}"
+        );
+    }
+
+    #[test]
+    fn rejects_trim_int_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let n = 42; let t = n.trim(); println!(\"{}\", t); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven string type"), "{e}");
+    }
+
+    #[test]
+    fn rejects_trim_computed_receiver() {
+        let f = parse_source(
+            "fn main() -> i32 { let t = format!(\"  hi  \").trim(); println!(\"{}\", t); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("no proven view"), "{e}");
     }
 
     #[test]

@@ -1,5 +1,6 @@
-// N04a negative: trim has no SLA Str-level export.
-// Expect .rsa: LOWER-REJECTED (not on the M3 Vec whitelist).
+// N04a: `.trim()` lowers to the guarded helper `rsa_str_trim_guarded`
+// (D-IMPL-3, muse 42420): wrap externs give (lo, hi), all-whitespace
+// input yields lo > hi and the helper returns an empty Str.
 fn main() -> i32 {
     let s = format!("  hi  ");
     let t = s.trim();
