@@ -89,8 +89,9 @@ const TRIM_HELPER: &str = r#"fn rsa_str_trim_guarded(sv: Str) -> Str {
 /// (F1: a `format!` result with interpolation args has a wrong
 /// `STR_LEN` view — the helper never builds one). Empty input, leading
 /// and trailing separators fall out of the final push (`""` -> `[""]`,
-/// `"a,"` -> `["a", ""]`, `",a"` -> `["", "a"]`); an empty separator is
-/// rejected at lowering time (G2), never silently. A multi-rune
+/// `"a,"` -> `["a", ""]`, `",a"` -> `["", "a"]`); an empty separator
+/// never reaches this helper — it takes `SPLIT_HELPER_EMPTY` below
+/// (D-IMPL-4-G2, muse 43115). A multi-rune
 /// separator does NOT use this helper — it takes `SPLIT_HELPER_MULTI`
 /// below (D-IMPL-4-G1, muse 43115).
 const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {
@@ -130,9 +131,9 @@ const SPLIT_HELPER: &str = r#"fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<
 /// The shared-view form stays deferred until the G3 borrow
 /// registration lands (split's parts must first be registered as a
 /// borrow of the receiver).
-/// Empty separators never reach this helper (G2 rejects them at
-/// lowering time), so `sep.len >= 1` and `start` strictly advances —
-/// no infinite loop. Needs the wrap/string.sla import
+/// Empty separators never reach this helper (they take
+/// `SPLIT_HELPER_EMPTY`, D-IMPL-4-G2), so `sep.len >= 1` and `start`
+/// strictly advances — no infinite loop. Needs the wrap/string.sla import
 /// (`uses_str_wrap`) plus the str import (`str_slice` / `str_concat`).
 const SPLIT_HELPER_MULTI: &str = r#"fn rsa_str_split_collect_multi(s: Str, sep: Str) -> Vec<Str> {
     let parts: Vec<Str> = Vec::new();
@@ -148,6 +149,41 @@ const SPLIT_HELPER_MULTI: &str = r#"fn rsa_str_split_collect_multi(s: Str, sep: 
         parts.push(str_concat(__split_empty_str, str_slice(s, start, idx as u64)));
         start = idx as u64 + sep.len;
     }
+    return parts;
+}
+"#;
+
+/// Empty-separator `.split()` helper (D-IMPL-4-G2, muse 43115): the
+/// per-rune arm. An empty separator splits per Unicode scalar value
+/// (Rust: `"ab".split("") == ["", "a", "b", ""]`, `"".split("") ==
+/// `["", ""]`), so this helper walks the receiver with `str_rune_step`
+/// and pushes one `str_from_rune` part per rune, with a leading and a
+/// trailing empty part (the `p_g2_chars_split` shape from the
+/// D-IMPL-4-GAPS-PREP, probed on the current SLA head: `"ab"` -> 4
+/// parts, `""` -> 2 parts, both correct). The empty parts are views of
+/// the static `""` literal (never a rewritten buffer); the per-rune
+/// parts are fresh owned buffers from `str_from_rune` — so mutating
+/// the receiver after splitting cannot corrupt the parts (same
+/// owned-copy guarantee as the single/multi arms after G1-R1; probed:
+/// minim g2h). Takes only the receiver: the separator is always the
+/// empty literal, so there is no `sep` parameter and the two call
+/// sites build a one-argument call for this arm. Multi-byte receivers
+/// are covered by the same `str_rune_step` traversal (S08: it steps by
+/// rune, not by byte); the ASCII-first scope means multi-byte
+/// behaviour is claimed only where a minim proves it (g2f/g2g).
+/// Needs only the str import (`str_len` / `str_rune_step` /
+/// `str_from_rune`) plus the Vec import — no wrap import, no `format!`.
+const SPLIT_HELPER_EMPTY: &str = r#"fn rsa_str_split_collect_empty(s: Str) -> Vec<Str> {
+    let parts: Vec<Str> = Vec::new();
+    let empty = Str { ptr: STR_PTR("") as u64, len: STR_LEN("") };
+    parts.push(empty);
+    let idx: u64 = 0;
+    while idx < str_len(s) {
+        let st = str_rune_step(s, idx);
+        parts.push(str_from_rune(st.r));
+        idx = idx + st.w;
+    }
+    parts.push(empty);
     return parts;
 }
 "#;
@@ -322,6 +358,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // D-IMPL-4-G1 (muse 43115): a multi-rune literal separator
         // lowers to the `index_of` helper (see SPLIT_HELPER_MULTI).
         out.push_str(SPLIT_HELPER_MULTI);
+        out.push('\n');
+    }
+    if cx.uses_split_empty {
+        // D-IMPL-4-G2 (muse 43115): an empty literal separator
+        // lowers to the per-rune helper (see SPLIT_HELPER_EMPTY).
+        out.push_str(SPLIT_HELPER_EMPTY);
         out.push('\n');
     }
     out.push_str(&body);
@@ -1601,6 +1643,11 @@ struct Cx {
     /// `rsa_str_split_collect_multi` must be emitted (see
     /// `SPLIT_HELPER_MULTI`).
     uses_split_multi: bool,
+    /// Set when a `.split()` with an empty literal separator is used
+    /// (D-IMPL-4-G2, muse 43115): the per-rune helper
+    /// `rsa_str_split_collect_empty` must be emitted (see
+    /// `SPLIT_HELPER_EMPTY`).
+    uses_split_empty: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1677,6 +1724,7 @@ impl Cx {
             uses_trim: false,
             uses_split: false,
             uses_split_multi: false,
+            uses_split_empty: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -3008,7 +3056,9 @@ impl Cx {
                     self.uses_format = true;
                     self.uses_print = true;
                     self.uses_vec = true;
-                    if args.iter().any(|a| split_sep_is_multi(a)) {
+                    if args.iter().any(|a| split_sep_is_empty(a)) {
+                        self.uses_split_empty = true;
+                    } else if args.iter().any(|a| split_sep_is_multi(a)) {
                         self.uses_split_multi = true;
                         self.uses_str_wrap = true;
                     } else {
@@ -3857,9 +3907,11 @@ fn str_view_expr(
 }
 
 /// Which desugar arm a `.split()` separator takes (D-IMPL-4-G1,
-/// muse 43115): single-rune separators keep the owned-element helper
-/// (`rsa_str_split_collect`); multi-rune separators take the
-/// `index_of` helper (`rsa_str_split_collect_multi`). The arm is
+/// muse 43115; D-IMPL-4-G2 adds the empty arm): single-rune separators
+/// keep the owned-element helper (`rsa_str_split_collect`); multi-rune
+/// separators take the `index_of` helper
+/// (`rsa_str_split_collect_multi`); an empty separator takes the
+/// per-rune helper (`rsa_str_split_collect_empty`). The arm is
 /// decided once, in `split_sep_view`, from the literal;
 /// `split_call_views` carries it to both call sites (`for` and
 /// `.collect()`).
@@ -3867,6 +3919,7 @@ fn str_view_expr(
 enum SplitArm {
     Single,
     Multi,
+    Empty,
 }
 
 /// Decode a string literal body (escapes stored verbatim by the lexer)
@@ -3911,6 +3964,20 @@ fn decode_str_lit_runes(s: &str) -> Option<(Vec<char>, bool)> {
     Some((out, sla_safe))
 }
 
+/// Whether a `.split()` separator expression is an empty string
+/// literal (D-IMPL-4-G2, muse 43115): the scan pass uses this to set
+/// `uses_split_empty` without duplicating the lowering-time
+/// classification in `split_sep_view` — both call
+/// `decode_str_lit_runes`, so they cannot disagree.
+fn split_sep_is_empty(arg: &Expr) -> bool {
+    match arg {
+        Expr::Str(s) => decode_str_lit_runes(s)
+            .map(|(runes, _)| runes.is_empty())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Whether a `.split()` separator expression is a multi-rune string
 /// literal (D-IMPL-4-G1, muse 43115): the scan pass uses this to set
 /// `uses_split_multi` (and `uses_str_wrap`) without duplicating the
@@ -3933,7 +4000,7 @@ fn split_sep_is_multi(arg: &Expr) -> bool {
 /// (D-IMPL-4-GAPS-PREP §2.4 risk 3: do not write it as two-way now):
 /// a char literal or a one-rune string literal keeps the single-rune
 /// arm; a multi-rune string literal takes the `index_of` arm; an
-/// empty literal is still a loud rejection (G2, not this segment).
+/// empty literal takes the per-rune arm (D-IMPL-4-G2, muse 43115).
 /// Only literals are accepted this segment (muse 43115): a `&str`
 /// local or computed separator is a loud rejection, deferred. An
 /// escape that decodes to a single rune (`"\n"`) routes to the char
@@ -3957,9 +4024,13 @@ fn split_sep_view(arg: &Expr, fname: &str) -> RsaResult<(String, SplitArm)> {
                 )));
             };
             if runes.is_empty() {
-                Err(RsaError::lower(format!(
-                    "in fn '{fname}': `.split()` takes a single-rune separator: an empty separator splits per character, which is not in the D-IMPL-4 slice"
-                )))
+                // Empty separator (D-IMPL-4-G2, muse 43115): split
+                // per rune — the `""` view is never used by the
+                // helper (it takes only the receiver), but the
+                // separator literal is still validated here, so a
+                // `&str` local or computed empty separator is a
+                // loud rejection like any other non-literal.
+                Ok((str_view_of("\"\""), SplitArm::Empty))
             } else if runes.len() == 1 {
                 if s.contains('\\') {
                     // Escape-decoded single rune (muse 43115): the
@@ -10911,9 +10982,19 @@ fn lower_for(
             let (recv_view, sep_view, arm) = split_call_views(
                 recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
             )?;
-            let helper = match arm {
-                SplitArm::Single => "rsa_str_split_collect",
-                SplitArm::Multi => "rsa_str_split_collect_multi",
+            // D-IMPL-4-G2 (muse 43115): the empty separator
+            // takes the per-rune helper, which takes only the
+            // receiver (the separator is unused there).
+            let call = match arm {
+                SplitArm::Single => {
+                    format!("rsa_str_split_collect({recv_view}, {sep_view})")
+                }
+                SplitArm::Multi => {
+                    format!("rsa_str_split_collect_multi({recv_view}, {sep_view})")
+                }
+                SplitArm::Empty => {
+                    format!("rsa_str_split_collect_empty({recv_view})")
+                }
             };
             let mut parts = format!("__s09_{var}_parts");
             let mut n = 2;
@@ -10928,9 +11009,7 @@ fn lower_for(
             // `lower_expr`, which requires bare names to be locals.
             let mut for_locals = locals.clone();
             for_locals.insert(parts.clone());
-            let mut s = format!(
-                "{pad}let {parts}: Vec<Str> = {helper}({recv_view}, {sep_view});\n"
-            );
+            let mut s = format!("{pad}let {parts}: Vec<Str> = {call};\n");
             s.push_str(&lower_for(
                 var,
                 &Expr::Path(parts),
@@ -11464,13 +11543,21 @@ fn lower_expr(
                         let (recv_view, sep_view, arm) = split_call_views(
                             srecv, sargs, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                         )?;
-                        let helper = match arm {
-                            SplitArm::Single => "rsa_str_split_collect",
-                            SplitArm::Multi => "rsa_str_split_collect_multi",
+                        // D-IMPL-4-G2 (muse 43115): the empty
+                        // separator takes the per-rune helper, which
+                        // takes only the receiver.
+                        let call = match arm {
+                            SplitArm::Single => format!(
+                                "rsa_str_split_collect({recv_view}, {sep_view})"
+                            ),
+                            SplitArm::Multi => format!(
+                                "rsa_str_split_collect_multi({recv_view}, {sep_view})"
+                            ),
+                            SplitArm::Empty => format!(
+                                "rsa_str_split_collect_empty({recv_view})"
+                            ),
                         };
-                        return Ok(format!(
-                            "{helper}({recv_view}, {sep_view})"
-                        ));
+                        return Ok(call);
                     }
                 }
             }
@@ -14185,14 +14272,69 @@ mod tests {
         assert!(e.to_string().contains("does not decode"), "{e}");
     }
 
+    // --- D-IMPL-4-G2 (muse 43115): empty separator ---
+
     #[test]
-    fn rejects_split_empty_sep() {
-        let f = parse_source(
+    fn emits_split_empty_sep_for_via_helper() {
+        // An empty separator splits per rune (D-IMPL-4-G2, muse
+        // 43115): the `for` form takes the per-rune helper, which
+        // takes only the receiver — no single/multi helper.
+        let sla = emit(
             "fn main() -> i32 { let s = format!(\"ab\"); for part in s.split(\"\") { println!(\"{}\", part); } return 0; }",
+        );
+        assert!(sla.contains("fn rsa_str_split_collect_empty(s: Str) -> Vec<Str> {"), "{sla}");
+        assert!(sla.contains("let __s09_part_parts: Vec<Str> = rsa_str_split_collect_empty(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) });"), "{sla}");
+        assert!(!sla.contains("fn rsa_str_split_collect(s: Str, sep: Str) -> Vec<Str> {"), "{sla}");
+        assert!(!sla.contains("fn rsa_str_split_collect_multi("), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_empty_sep_collect_via_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"ab\"); let parts: Vec<&str> = s.split(\"\").collect(); println!(\"{}\", parts[1]); return 0; }",
+        );
+        assert!(sla.contains("let parts: Vec<Str> = rsa_str_split_collect_empty(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) });"), "{sla}");
+        assert!(sla.contains("fn rsa_str_split_collect_empty(s: Str) -> Vec<Str> {"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_empty_sep_empty_input() {
+        // Empty input still takes the per-rune helper (the helper
+        // itself yields the two empty parts; runtime in minim g2c/g2d).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"\"); for part in s.split(\"\") { println!(\"{}\", part); } return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_collect_empty(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_empty_sep_single_char_input() {
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a\"); let parts: Vec<&str> = s.split(\"\").collect(); println!(\"{}\", parts[1]); return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_collect_empty(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_empty_sep_multibyte_input() {
+        // A multi-byte receiver takes the same per-rune helper
+        // (`str_rune_step` steps by rune, S08); runtime in minim g2f/g2g.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"é\"); for part in s.split(\"\") { println!(\"{}\", part); } return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_collect_empty(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_split_empty_sep_local() {
+        // Literals only (muse 43115): a `&str` local separator is a
+        // loud rejection even when it is empty.
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"ab\"); let sep: &str = \"\"; for part in s.split(sep) { println!(\"{}\", part); } return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("single-rune separator"), "{e}");
+        assert!(e.to_string().contains("takes a literal separator"), "{e}");
     }
 
     #[test]

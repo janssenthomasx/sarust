@@ -1,0 +1,12 @@
+// N04b-G2: split with an empty separator lowers via the D-IMPL-4-G2 per-rune arm (muse 43115).
+// Expect .rsa: LOWER-OK + RUN, output /a/b//n=4.
+fn main() -> i32 {
+    let s = format!("ab");
+    let parts: Vec<&str> = s.split("").collect();
+    println!("{}", parts[0]);
+    println!("{}", parts[1]);
+    println!("{}", parts[2]);
+    println!("{}", parts[3]);
+    println!("n={}", parts.len());
+    return 0;
+}
