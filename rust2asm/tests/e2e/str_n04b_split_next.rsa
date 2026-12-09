@@ -1,0 +1,17 @@
+// D-IMPL-4-G3 (muse 43317): split iterator value position —
+// `it.next()` + `unwrap_or`, including exhaustion (fourth call
+// returns None, so the default prints).
+// Expect .rsa: LOWER-OK + RUN, output a=a/b=b/c=c/d=none.
+fn main() -> i32 {
+    let s = format!("a,b,c");
+    let it = s.split(",");
+    let a = it.next().unwrap_or("none");
+    println!("a={}", a);
+    let b = it.next().unwrap_or("none");
+    println!("b={}", b);
+    let c = it.next().unwrap_or("none");
+    println!("c={}", c);
+    let d = it.next().unwrap_or("none");
+    println!("d={}", d);
+    return 0;
+}

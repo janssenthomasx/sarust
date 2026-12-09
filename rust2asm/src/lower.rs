@@ -3079,6 +3079,16 @@ impl Cx {
                 if name == "pop" {
                     self.uses_option = true;
                 }
+                // D-IMPL-4-G3 (muse 43317): `it.next()` emits
+                // `Some(...)` / `None`, and `it.next().unwrap_or(..)`
+                // emits a `Some` / `None` match — both need the
+                // option import, which the scan must set from the
+                // method name (the emitted constructors are SLA text,
+                // not `.rsa` calls, so no `Some` call is ever scanned
+                // for them).
+                if matches!(name.as_str(), "next" | "unwrap_or") {
+                    self.uses_option = true;
+                }
                 self.scan_expr(recv);
                 for a in args {
                     self.scan_expr(a);
@@ -3369,6 +3379,19 @@ fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                 out.insert(name.clone());
                 if let Some(e) = init {
                     collect_locals_expr(e, out);
+                    // D-IMPL-4-G3 (muse 43317): a split iterator
+                    // binding `let <name> = <recv>.split(...)` also
+                    // declares its two synthetic bindings (see the
+                    // Stmt::Let arm in `lower_stmt`), so the
+                    // `it.next()` / bare-use guards in `lower_expr`
+                    // can tell an iterator name from any other local
+                    // by the synthetic `parts` name alone.
+                    if let Expr::MethodCall { name: mname, .. } = e {
+                        if mname == "split" {
+                            out.insert(split_iter_parts_name(name));
+                            out.insert(split_iter_idx_name(name));
+                        }
+                    }
                 }
             }
             Stmt::Return(e) => {
@@ -3638,6 +3661,25 @@ fn expr_str_kind(
         // rejects the call itself and no kind is recorded.
         Expr::MethodCall { recv, name, .. } if name == "trim" => {
             if expr_str_kind(recv, local_strs, cur, cx).is_some() {
+                Some(StrKind::Str)
+            } else {
+                None
+            }
+        }
+        // D-IMPL-4-G3 (muse 43317): `it.next().unwrap_or(d)`
+        // yields a `&str` when the default is a proven string (the
+        // receiver is always a split iterator's `.next()`, i.e.
+        // `Option<&str>`, so the result is `&str` iff the default is
+        // string-like) — so a let-init from it proves the local Str,
+        // like `.trim()`. Anything else lowers (or is rejected) at
+        // the call site, so no kind escapes here either.
+        Expr::MethodCall { recv, name, args } if name == "unwrap_or" => {
+            let is_next =
+                matches!(recv.as_ref(), Expr::MethodCall { name: n, .. } if n == "next");
+            if is_next
+                && args.len() == 1
+                && expr_str_kind(&args[0], local_strs, cur, cx).is_some()
+            {
                 Some(StrKind::Str)
             } else {
                 None
@@ -4093,6 +4135,48 @@ fn split_call_views(
     )?;
     let (sep_view, arm) = split_sep_view(&args[0], fname)?;
     Ok((recv_view, sep_view, arm))
+}
+
+/// Synthetic binding names for a split iterator (D-IMPL-4-G3,
+/// muse 43317): `let it = <recv>.split(<sep>);` desugars to
+/// `__g3_<it>_parts: Vec<Str>` (the eager collect) plus
+/// `__g3_<it>_idx: u64` (the cursor). The names are a deterministic
+/// function of the iterator name alone, so the `it.next()` arm in
+/// `lower_expr` can derive them without a threaded table (the
+/// lowering carries no iterator map — see `is_split_iter`).
+/// `__g3_<it>_v` is the per-call temp inside the `next()` if-branch.
+fn split_iter_parts_name(it: &str) -> String {
+    format!("__g3_{it}_parts")
+}
+
+fn split_iter_idx_name(it: &str) -> String {
+    format!("__g3_{it}_idx")
+}
+
+fn split_iter_value_name(it: &str) -> String {
+    format!("__g3_{it}_v")
+}
+
+/// Whether `name` is a split-iterator binding in this fn:
+/// `collect_locals` records the synthetic `parts` binding for every
+/// `let <name> = <recv>.split(...)`, so an iterator name is
+/// recognizable from the `locals` set alone (no new parameter
+/// threaded through the lowering functions).
+fn is_split_iter(name: &str, locals: &HashSet<String>) -> bool {
+    locals.contains(&split_iter_parts_name(name))
+}
+
+/// The `it.next()` if-else expression (D-IMPL-4-G3, muse 43317):
+/// `if __g3_it_idx < __g3_it_parts.len() { let __g3_it_v =
+/// __g3_it_parts[__g3_it_idx]; __g3_it_idx = __g3_it_idx + 1;
+/// Some(__g3_it_v) } else { None }` — the prep's g3g shape, probed
+/// as `.sla` P1 (SLA accepts if-else as a value, with statements in
+/// the branches). Exhaustion returns None and the cursor stays put.
+fn split_iter_next_expr(it: &str) -> String {
+    let parts = split_iter_parts_name(it);
+    let idx = split_iter_idx_name(it);
+    let v = split_iter_value_name(it);
+    format!("if {idx} < {parts}.len() {{ let {v} = {parts}[{idx}]; {idx} = {idx} + 1; Some({v}) }} else {{ None }}")
 }
 
 /// Lower `e` at a Str return site as an OWNED copy (S05 fix): a view
@@ -5274,7 +5358,18 @@ fn rebind_indices(stmts: &[Stmt], name: &str) -> Vec<usize> {
 
 /// Mutating method names (M3 whitelist): calling one through a
 /// shared borrow is a P08 write.
-const MUTATING_METHODS: [&str; 3] = ["push", "pop", "remove"];
+/// D-IMPL-4-G3 (muse 43317): `push_str` joins the list. It was the
+/// one mutating String method the borrow pass could not see (a
+/// `Stmt::Expr`, not an `Assign`, so `check_assign` never fires for
+/// it — probed pb2: `s.push_str(..)` while `&mut s` was live slipped
+/// past the frontend and only failed at the SLA layer with
+/// `BorrowConflict`). With it here, `check_mutating_method` rejects
+/// `s.push_str(..)` while a shared borrow of `s` is live — which is
+/// what the G3 hard condition needs (`let it = s.split(..);` registers
+/// `it` as a shared borrow of `s`, so a `push_str` while `it` lives is
+/// a loud DEF-RSA-PUSH-WHILE-SHARED-LIVE rejection, NLL-relaxed once
+/// `it` is dead, exactly like `push` / `pop` / `remove`).
+const MUTATING_METHODS: [&str; 4] = ["push", "pop", "remove", "push_str"];
 
 struct BorrowPass<'a> {
     fname: &'a str,
@@ -5292,6 +5387,13 @@ struct BorrowPass<'a> {
     cell_n: usize,
     guard_n: usize,
     taken: HashSet<String>,
+    /// Split-iterator bindings registered by this pass
+    /// (D-IMPL-4-G3, muse 43317): names whose `let it =
+    /// <recv>.split(..)` registered `it` as a shared borrow of the
+    /// receiver. `push_relaxed` consults this set for the
+    /// generation-less scan fallback (an iterator has no dseg
+    /// generation, so the table cannot prove it dead).
+    iter_borrows: HashSet<String>,
     /// Names that have ever been borrow bindings in this function
     /// (from a `let` creation or a rebind). A released borrow is
     /// removed from `live`, but its name still counts as a borrow
@@ -7028,6 +7130,36 @@ impl<'a> BorrowPass<'a> {
         let (Some(dseg), Some(list)) = (self.dseg.as_ref(), self.cur_list) else {
             return false;
         };
+        // D-IMPL-4-G3 (muse 43317): a split iterator has no
+        // generation in the dseg table (it is not a Ref init), so
+        // `is_live_at_point` conservatively calls it live and the
+        // relaxation below can never fire for it — a push after the
+        // iterator's last use would be over-rejected (the D6
+        // over-rejections this relaxation exists to close). Fall back
+        // to the per-list scan (the same fallback `last_use_of` uses
+        // for generation-less names, D10 Step 2 (2c)) — but ONLY for
+        // the top list, where the scan sees every use in the function
+        // (nested uses count at their head statement). In a nested
+        // list the scan cannot see uses after the enclosing
+        // statement, so there the conservative answer stands (a push
+        // inside a branch after the iterator's death stays rejected —
+        // registered limitation, same class as D11's call-result
+        // borrow branch limitation).
+        if self.iter_borrows.contains(bname) && dseg.uk.gens_of(bname).is_empty() {
+            let is_top = !dseg.cfg.list_owner.contains_key(&list);
+            if !is_top {
+                return false;
+            }
+            if let Some(j) = last_use_in_range(stmts, bname, 0, stmts.len()) {
+                if j >= i {
+                    return false;
+                }
+            }
+            if self.escape_ref_places.iter().any(|p| p.overlaps(target)) {
+                return false;
+            }
+            return true;
+        }
         if dseg.is_live_at_point(list, i, bname) {
             return false;
         }
@@ -8250,6 +8382,48 @@ impl<'a> BorrowPass<'a> {
                             };
                             self.borrow_names.insert(name.clone());
                             live.insert(name.clone(), bind);
+                        }
+                        // D-IMPL-4-G3 (muse 43317): `let it =
+                        // <recv>.split(<sep>);` registers `it` as a
+                        // shared borrow of the receiver place (hard
+                        // condition, muse 43115 + 43317). While `it`
+                        // is live, `check_assign` rejects a rebind of
+                        // the receiver and `check_mutating_method`
+                        // rejects `push_str` on it (see
+                        // MUTATING_METHODS); the pass releases `it`
+                        // after its last use (`!it;`, swallowed by the
+                        // lowering — there is no SLA binding `it`).
+                        // A computed receiver (no place) registers
+                        // nothing: there is no local to protect. A
+                        // `&`-receiver borrows its inner place.
+                        if let Expr::MethodCall {
+                            recv,
+                            name: mname,
+                            args: margs,
+                        } = &init_e
+                        {
+                            if mname == "split" && margs.len() == 1 {
+                                let place = match recv.as_ref() {
+                                    Expr::Ref { inner, .. } => effective_place(inner, live),
+                                    _ => effective_place(recv, live),
+                                };
+                                if let Some(place) = place {
+                                    self.seen_shared.push((name.clone(), place.clone()));
+                                    let bind = BorrowBind {
+                                        name: name.clone(),
+                                        mutable: false,
+                                        target: place,
+                                        cell: None,
+                                        created: i,
+                                        created_here: true,
+                                        reborrow_of: None,
+                                        from_call: false,
+                                    };
+                                    self.borrow_names.insert(name.clone());
+                                    self.iter_borrows.insert(name.clone());
+                                    live.insert(name.clone(), bind);
+                                }
+                            }
                         }
                     }
                     *init = Some(init_e);
@@ -10397,6 +10571,7 @@ fn desugar_borrows(
         guard_n: 0,
         taken,
         borrow_names: HashSet::new(),
+        iter_borrows: HashSet::new(),
         seen_shared: Vec::new(),
         seen_mut: Vec::new(),
         escape_ref_places,
@@ -10535,6 +10710,51 @@ fn lower_stmt(
                     "in fn '{fname}': `let {name}` without initializer is not in the M1 preview slice"
                 ))
             })?;
+            // D-IMPL-4-G3 (muse 43317): `let it =
+            // <recv>.split(<sep>);` is an iterator binding, not a
+            // value: it desugars to the two synthetic bindings the
+            // helper call fills (arm selection reuses the for/collect
+            // split — `split_call_views`, so the separator is still
+            // literal-only, G1/G2 rules unchanged). No binding for
+            // `it` itself is emitted (there is no SLA iterator
+            // value); `it` is only usable through `.next()` (and
+            // `.unwrap_or(...)` on it). The borrow pass has already
+            // registered `it` as a shared borrow of the receiver (see
+            // `transform_stmt`), so a mutation of the receiver while
+            // `it` lives never reaches here. An annotated iterator
+            // let has no type to name in v1 and is a loud rejection.
+            // (`let mut it` is accepted like `let it`: the synthetic
+            // cursor, not `it`, is what gets assigned.)
+            if let Expr::MethodCall { recv, name: mname, args } = init {
+                if mname == "split" {
+                    if ty.is_some() {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': `let {name}: <type> = <recv>.split(...)` has no iterator type to name in v1: write it without an annotation (`let {name} = <recv>.split(...)`)"
+                        )));
+                    }
+                    let (recv_view, sep_view, arm) = split_call_views(
+                        recv, args, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    )?;
+                    let call = match arm {
+                        SplitArm::Single => {
+                            format!("rsa_str_split_collect({recv_view}, {sep_view})")
+                        }
+                        SplitArm::Multi => {
+                            format!("rsa_str_split_collect_multi({recv_view}, {sep_view})")
+                        }
+                        SplitArm::Empty => {
+                            format!("rsa_str_split_collect_empty({recv_view})")
+                        }
+                    };
+                    let parts = split_iter_parts_name(name);
+                    let idx = split_iter_idx_name(name);
+                    return Ok(format!(
+                        "{pad}let {parts}: Vec<Str> = {call};
+{pad}let {idx}: u64 = 0;
+"
+                    ));
+                }
+            }
             let mut s = format!("{pad}let {name}");
             if let Some(t) = ty {
                 s.push_str(": ");
@@ -10558,6 +10778,18 @@ fn lower_stmt(
             Ok(s)
         }
         Stmt::Assign { target, value } => {
+            // D-IMPL-4-G3 (muse 43317): a split iterator binding
+            // cannot be reassigned (`it = ...`): the synthetic
+            // bindings are owned by the creation site, and a rebind
+            // would strand them. Re-create the iterator with a fresh
+            // `let` instead.
+            if let AssignTarget::Path(n) = target {
+                if is_split_iter(n, locals) {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': cannot reassign split iterator `{n}` in v1: create a new iterator with a fresh `let` instead (see D-IMPL-4-G3)"
+                    )));
+                }
+            }
             let mut s = String::new();
             match target {
                 AssignTarget::Path(name) => {
@@ -10613,7 +10845,18 @@ fn lower_stmt(
         Stmt::Continue => Ok(format!("{pad}continue;\n")),
         // M4 (B desugar): explicit borrow release, emitted by the
         // borrow pass after the binding's last use.
-        Stmt::Release(name) => Ok(format!("{pad}!{name};\n")),
+        // D-IMPL-4-G3 (muse 43317): the borrow pass releases a split
+        // iterator after its last use (`!it;`), but there is no SLA
+        // binding `it` to release (the iterator is only its two
+        // synthetic bindings) — emit nothing for it. A real borrow
+        // still releases verbatim.
+        Stmt::Release(name) => {
+            if is_split_iter(name, locals) {
+                Ok(String::new())
+            } else {
+                Ok(format!("{pad}!{name};\n"))
+            }
+        }
         Stmt::Return(e) => {
             let mut s = format!("{pad}return");
             match e {
@@ -11116,6 +11359,16 @@ fn lower_expr(
                     Err(e) => Err(RsaError::lower(format!("in fn '{fname}': {e}"))),
                 };
             }
+            // D-IMPL-4-G3 (muse 43317): a split iterator has no
+            // value form — only `it.next()` (and `.unwrap_or(...)`
+            // on it) lowers. A bare `it` (rebind, call argument,
+            // print, ...) is a loud rejection, not a use of an
+            // unbound SLA name.
+            if is_split_iter(p, locals) {
+                return Err(RsaError::lower(format!(
+                    "in fn '{fname}': split iterator `{p}` has no value form in v1: only `{p}.next()` lowers (a bare iterator cannot be rebound, borrowed, or passed as an argument - see D-IMPL-4-G3)"
+                )));
+            }
             // Bare name: a local bound in this fn wins (verbatim);
             // otherwise it must be an in-crate item (or an alias).
             if locals.contains(p) {
@@ -11513,11 +11766,79 @@ fn lower_expr(
                     "in fn '{fname}': `.chars()` only lowers as a `for..in` iterable, not as a value"
                 )));
             }
+            // D-IMPL-4-G3 (muse 43317): `it.next()` on a split
+            // iterator lowers to the if-else expression the prep
+            // probed (g3g shape; P1 `.sla` probe: SLA accepts
+            // if-else as a value, with statements in the branches).
+            // Exhaustion returns None and the cursor stays put (no
+            // rollback). A `.next()` on a non-iterator name falls
+            // through to the M3 whitelist rejection below. `.nth()`
+            // / `.count()` / `.last()` are not in v1 and take the
+            // same fall-through.
+            if name == "next" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.next()` takes no arguments"
+                    )));
+                }
+                if let Expr::Path(n) = recv.as_ref() {
+                    if is_split_iter(n, locals) {
+                        return Ok(split_iter_next_expr(n));
+                    }
+                }
+            }
+            // D-IMPL-4-G3 (muse 43317): `it.next().unwrap_or(d)` —
+            // v1 only on a direct `.next()` receiver (the only
+            // `.next()` in the subset). Desugars to a match over the
+            // next() if-expression (pure tails, the `describe`
+            // shape; P6 `.sla` probe): `match <next> {
+            // Some(__g3_uo_v) => { __g3_uo_v }, None => { <view of
+            // d> }, }`. The default lowers against `&str` (View
+            // site), so a string literal / String local takes the Str
+            // view here.
+            if name == "unwrap_or" {
+                if args.len() != 1 {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': `.unwrap_or()` takes exactly one argument"
+                    )));
+                }
+                if let Expr::MethodCall {
+                    recv: nrecv,
+                    name: nname,
+                    args: nargs,
+                } = recv.as_ref()
+                {
+                    if nname == "next" && nargs.is_empty() {
+                        if let Expr::Path(n) = nrecv.as_ref() {
+                            if is_split_iter(n, locals) {
+                                let next_s = split_iter_next_expr(n);
+                                let dflt = lower_expected(
+                                    &args[0],
+                                    "&str",
+                                    StrSite::View,
+                                    in_main,
+                                    fname,
+                                    ret_ty,
+                                    cur,
+                                    locals,
+                                    local_strs,
+                                    cx,
+                                )?;
+                                return Ok(format!(
+                                    "match {next_s} {{\n    Some(__g3_uo_v) => {{ __g3_uo_v }},\n    None => {{ {dflt} }},\n}}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             // D-IMPL-4 (muse 42833): `.split()` only lowers as a
             // `for..in` iterable (see `lower_for`) or with `.collect()`
-            // (see below); a bare value is an iterator in Rust, which
-            // has no lowering here — a loud rejection, not a whitelist
-            // miss (same shape as the `.chars()` rule above).
+            // (see below) — except the `let it = ...` iterator
+            // binding (see the Stmt::Let arm, D-IMPL-4-G3). Any other
+            // bare value is an iterator in Rust, which has no lowering
+            // here — a loud rejection, not a whitelist miss (same
+            // shape as the `.chars()` rule above).
             if name == "split" {
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `.split()` only lowers as a `for..in` iterable or with `.collect()`, not as a bare value"
@@ -11643,6 +11964,18 @@ fn lower_expr(
             lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
         Expr::Ref { mutable, inner } => {
+            // D-IMPL-4-G3 (muse 43317): a split iterator cannot be
+            // borrowed (`&it` / `&mut it`): it is not a value. (The
+            // borrow pass already rejects this as a nested borrow in
+            // most positions; this is the lowering-side guard for the
+            // positions it does not reach.)
+            if let Expr::Path(n) = inner.as_ref() {
+                if is_split_iter(n, locals) {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': cannot borrow split iterator `{n}` in v1: only `{n}.next()` lowers (see D-IMPL-4-G3)"
+                    )));
+                }
+            }
             // M4 (s05f): `&m` of a raw String is the Str view, not a
             // borrow — the view is taken of the inner value here, so
             // let-init / call-arg / return sites all see it.
@@ -14348,13 +14681,163 @@ mod tests {
     }
 
     #[test]
-    fn rejects_split_bare_value() {
+    fn rejects_split_iter_bare_use() {
+        // D-IMPL-4-G3 (muse 43317): the G3 flip of the old
+        // `rejects_split_bare_value` — `let parts = s.split(",")`
+        // itself now lowers (it is an iterator binding), but using
+        // the bare iterator as a value (`parts.len()`) is still a
+        // loud rejection, now with the iterator message.
         let f = parse_source(
             "fn main() -> i32 { let s = format!(\"a,b\"); let parts = s.split(\",\"); println!(\"{}\", parts.len()); return 0; }",
         )
         .unwrap();
         let e = emit_sla(&f).unwrap_err();
-        assert!(e.to_string().contains("only lowers as a `for..in` iterable or with `.collect()`"), "{e}");
+        assert!(e.to_string().contains("has no value form in v1"), "{e}");
+    }
+
+    // --- D-IMPL-4-G3 (muse 43317): split iterator value position ---
+
+    #[test]
+    fn emits_split_iter_next() {
+        // `let it = s.split(",")` desugars to the two synthetic
+        // bindings; `it.next()` to the if-else expression (P1 probe
+        // shape). No binding for `it` itself is emitted, and no
+        // `!it;` release reaches the `.sla`.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        );
+        assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) }, Str { ptr: STR_PTR(\",\") as u64, len: STR_LEN(\",\") });"), "{sla}");
+        assert!(sla.contains("let __g3_it_idx: u64 = 0;"), "{sla}");
+        assert!(sla.contains("let first = if __g3_it_idx < __g3_it_parts.len() { let __g3_it_v = __g3_it_parts[__g3_it_idx]; __g3_it_idx = __g3_it_idx + 1; Some(__g3_it_v) } else { None };"), "{sla}");
+        assert!(!sla.contains("let it ="), "{sla}");
+        assert!(!sla.contains("!it;"), "{sla}");
+        assert!(sla.contains("@import \"sa_std/core/option.sa\""), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_iter_next_multi_sep() {
+        // The multi-rune arm (G1) is reused by the iterator binding.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a::b\"); let it = s.split(\"::\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        );
+        assert!(sla.contains("rsa_str_split_collect_multi("), "{sla}");
+        assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect_multi("), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_iter_next_empty_sep() {
+        // The empty arm (G2) is reused by the iterator binding.
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"ab\"); let it = s.split(\"\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        );
+        assert!(sla.contains("let __g3_it_parts: Vec<Str> = rsa_str_split_collect_empty("), "{sla}");
+    }
+
+    #[test]
+    fn emits_split_iter_unwrap_or() {
+        // `it.next().unwrap_or(d)` desugars to a match over the
+        // next() if-expression; the string-literal default takes the
+        // Str view in the None arm (P6 probe shape).
+        let sla = emit(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let it = s.split(\",\"); let a = it.next().unwrap_or(\"none\"); println!(\"a={}\", a); return 0; }",
+        );
+        assert!(sla.contains("match if __g3_it_idx < __g3_it_parts.len()"), "{sla}");
+        assert!(sla.contains("Some(__g3_uo_v) => { __g3_uo_v },"), "{sla}");
+        assert!(sla.contains("None => { Str { ptr: STR_PTR(\"none\") as u64, len: STR_LEN(\"none\") } },"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_split_iter_mutate_while_live() {
+        // Hard condition (muse 43115 + 43317): `s.push_str(..)`
+        // while `it` is live is a loud DEF-RSA-PUSH-WHILE-SHARED-LIVE
+        // rejection — the borrow pass registers `it` as a shared
+        // borrow of `s`.
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); s.push_str(\",c\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("DEF-RSA-PUSH-WHILE-SHARED-LIVE"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_iter_rebind_assign_while_live() {
+        // A rebind of the receiver while `it` is live is the same
+        // hard condition through `check_assign` (M4 write-vs-live).
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); s = format!(\"x,y\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("while borrow `it` is still live"), "{e}");
+    }
+
+    #[test]
+    fn emits_split_iter_push_str_after_dead() {
+        // NLL: once `it` is dead (last `next()` before the push),
+        // `s.push_str(..)` lowers fine — and no `!it;` release
+        // reaches the `.sla`.
+        let sla = emit(
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let it = s.split(\",\"); let first = it.next(); match first { Some(v) => { println!(\"got {}\", v); }, None => { println!(\"got none\"); }, } s.push_str(\",c\"); println!(\"{}\", s); return 0; }",
+        );
+        assert!(sla.contains("s = format(\"{}{}\", s, \",c\");"), "{sla}");
+        assert!(!sla.contains("!it;"), "{sla}");
+    }
+
+    #[test]
+    fn rejects_split_iter_rebind() {
+        // `let it2 = it;` — a bare iterator use.
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let it = s.split(\",\"); let it2 = it; println!(\"done\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("has no value form in v1"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_iter_borrow() {
+        // `&it` — the borrow pass rejects it as a nested borrow.
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b\"); let it = s.split(\",\"); let r = &it; println!(\"done\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("nested borrow"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_iter_call_arg() {
+        // `it` as a function argument — a bare iterator use.
+        let f = parse_source(
+            "fn take(x: i32) -> i32 { return x; }\nfn main() -> i32 { let s = format!(\"a,b\"); let it = s.split(\",\"); let r = take(it); println!(\"{}\", r); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("has no value form in v1"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_iter_nth() {
+        // `.nth()` is not in v1 (G3 scope): the M3 whitelist
+        // rejection, not a silent lowering.
+        let f = parse_source(
+            "fn main() -> i32 { let s = format!(\"a,b,c\"); let it = s.split(\",\"); let second = it.nth(1); println!(\"done\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("not on the M3 Vec whitelist"), "{e}");
+    }
+
+    #[test]
+    fn rejects_split_iter_assign() {
+        // `it = ...` — a split iterator binding cannot be reassigned.
+        let f = parse_source(
+            "fn main() -> i32 { let mut s = format!(\"a,b\"); let mut it = s.split(\",\"); it = s.split(\",\"); println!(\"done\"); return 0; }",
+        )
+        .unwrap();
+        let e = emit_sla(&f).unwrap_err();
+        assert!(e.to_string().contains("cannot reassign split iterator"), "{e}");
     }
 
     #[test]
