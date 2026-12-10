@@ -1,6 +1,9 @@
 // expect: cannot return a borrow
 // P11: return a borrow of a function-local value.
-fn f() -> &i32 {
+// (muse 46699, option b): f takes a borrow parameter so the typeck
+// signature check (E0106) passes and the lowering escape rejection
+// is reached; the no-param form is rejected by typeck first.
+fn f(v: &i32) -> &i32 {
     let x = 1;
     return &x;
 }

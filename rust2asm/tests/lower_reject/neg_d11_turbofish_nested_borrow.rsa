@@ -1,12 +1,17 @@
 // expect: nested borrow
 // D11 Step 3 (muse 41060): id::<&i32> on &T substitutes to &&i32.
+// (muse 46699, option b): bind the inner borrow first (the parser
+// rejects a literal &&a) so the call type-checks against the
+// substituted &&i32 param and reaches the lowering nested-borrow
+// rejection; &a trips typeck E0308 first.
 fn id<T>(x: &T) -> &T {
     return x;
 }
 
 fn main() -> i32 {
     let a = 5;
-    let r = id::<&i32>(&a);
+    let aa = &a;
+    let r = id::<&i32>(&aa);
     println!("r={}", *r);
     return 0;
 }

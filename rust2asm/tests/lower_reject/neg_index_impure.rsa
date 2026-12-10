@@ -1,12 +1,17 @@
 // expect: impure index
 // Index borrow (muse 36151): &mut v[next()] — the index calls a function,
 // so the cell copy-back would evaluate it a second time.
+// (muse 46699, option b): the index casts the i32 call result to usize
+// so the typeck index-type check (E0277) passes; index_has_call recurses
+// through the cast, so the lowering impure-index rejection is reached.
+// (A user fn cannot return usize in this slice: lowering fn next itself
+// would fail with 'type usize has no SLA mapping in the M2 second step'.)
 fn next() -> i32 { return 0; }
 fn main() -> i32 {
     let mut v: Vec<i32> = Vec::new();
     v.push(10);
     v.push(20);
-    let r = &mut v[next()];
+    let r = &mut v[next() as usize];
     *r = 1;
     println!("v0={}", v[0]);
     return 0;
