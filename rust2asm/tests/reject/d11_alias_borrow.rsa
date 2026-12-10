@@ -1,3 +1,4 @@
+// expect: lifetime
 // D11 Step 2 (muse 41011/41012): type alias to a borrow type, used as a param type.
 type R = &i32;
 

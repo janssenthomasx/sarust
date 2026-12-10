@@ -604,6 +604,20 @@ impl Parser {
                     }
                     self.expect_punct("=")?;
                     let target = self.parse_type()?;
+                    // Cluster 11 (muse 46638): a type-alias target
+                    // with a bare reference (`type R = &i32;`) is
+                    // rustc E0106 (missing lifetime specifier) --
+                    // elided lifetimes are not allowed in alias
+                    // position. `parse_type` already rejects
+                    // explicit lifetimes, so any `&` here is bare.
+                    if target.contains('&') {
+                        return Err(self.err(
+                            &t,
+                            format!(
+                                "type alias '{name}' target '{target}' contains a reference without a lifetime specifier (rustc E0106: missing lifetime specifier); references in type aliases are rejected in rust2asm v1 because lifetimes are out of the subset"
+                            ),
+                        ));
+                    }
                     self.expect_punct(";")?;
                     Ok(Some(Item::TypeAlias {
                         name,

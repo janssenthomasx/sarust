@@ -16272,15 +16272,16 @@ mod tests {
     }
 
     #[test]
-    fn type_alias_borrow_param_maps() {
-        // D11 Step 2 (muse 41011/41012): `type R = &i32;` expands in
-        // a parameter type.
-        let f = parse_source(
+    fn rejects_type_alias_bare_reference() {
+        // Cluster 11 (muse 46638): `type R = &i32;` is rustc E0106
+        // (missing lifetime specifier); rust2asm v1 rejects it at
+        // parse. (Was `type_alias_borrow_param_maps`: the D11 Step
+        // 2 form is now a loud rejection, not a lowering case.)
+        let e = parse_source(
             "type R = &i32; fn get(r: R) -> i32 { return *r; } fn main() -> i32 { let a = 5; println!(\"{}\", get(&a)); return 0; }",
         )
-        .unwrap();
-        let sla = emit_sla(&f).unwrap();
-        assert!(sla.contains("fn get(r: &i32) -> i32 {"), "{sla}");
+        .unwrap_err();
+        assert!(e.to_string().contains("lifetime"), "{e}");
     }
 
     #[test]

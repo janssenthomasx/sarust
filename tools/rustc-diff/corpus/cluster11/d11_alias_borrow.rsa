@@ -1,0 +1,13 @@
+// expect: lifetime
+// D11 Step 2 (muse 41011/41012): type alias to a borrow type, used as a param type.
+type R = &i32;
+
+fn get(r: R) -> i32 {
+    return *r;
+}
+
+fn main() -> i32 {
+    let a = 5;
+    println!("g={}", get(&a));
+    return 0;
+}

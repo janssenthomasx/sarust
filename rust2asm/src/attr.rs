@@ -17,7 +17,10 @@
 //!
 //! Scope/visibility backstop: no attribute in the erasable whitelist can
 //! change scope or visibility (lint levels, docs, `must_use`,
-//! `deprecated`, builtin `derive`s, `rustfmt::skip`). Visibility comes
+//! `deprecated`, `rustfmt::skip`). `derive` is NOT erasable: it
+//! generates code (trait impls) that rust2asm v1 does not emit, so
+//! every `#[derive(...)]` is loudly rejected (cluster 11, muse
+//! 46638). Visibility comes
 //! only from `pub` tokens (`parse_vis`); the erase pass never touches
 //! `vis`, and the unit tests assert a `pub` item keeps its visibility
 //! after erasure. Everything scope-affecting (`cfg`, `cfg_attr`,
@@ -73,13 +76,6 @@ pub fn render_token(tok: &Tok) -> String {
         Tok::Eof => String::new(),
     }
 }
-
-/// Builtin derives (Rust reference): the only `derive` entries that are
-/// erased. Anything else (e.g. `Serialize`) names a proc-macro derive
-/// that generates arbitrary code and is rejected.
-const BUILTIN_DERIVES: &[&str] = &[
-    "Clone", "Copy", "Debug", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash",
-];
 
 fn reject(attr: &Attr, why: &str) -> RsaError {
     RsaError::new(
@@ -167,50 +163,17 @@ pub fn classify(attr: &Attr) -> RsaResult<()> {
 }
 
 fn classify_derive(attr: &Attr) -> RsaResult<()> {
-    let args = match &attr.args {
-        Some(a) => a,
-        None => {
-            return Err(reject(
-                attr,
-                "'derive' needs a list, e.g. #[derive(Debug, Clone)]",
-            ))
-        }
-    };
-    let entries: Vec<String> = args
-        .split(',')
-        .map(|e| e.chars().filter(|c| !c.is_whitespace()).collect())
-        .filter(|e: &String| !e.is_empty())
-        .collect();
-    if entries.is_empty() {
-        return Err(reject(
-            attr,
-            "'derive' with an empty list names no builtin derive",
-        ));
-    }
-    for e in &entries {
-        let ok_path = e.split("::").all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_')
-                && seg
-                    .chars()
-                    .next()
-                    .map(|c| c.is_alphabetic() || c == '_')
-                    .unwrap_or(false)
-        });
-        let leaf = e.rsplit("::").next().unwrap_or(e.as_str());
-        if !ok_path || !BUILTIN_DERIVES.contains(&leaf) {
-            return Err(reject(
-                attr,
-                &format!(
-                    "proc-macro derive '{e}' is rejected: only builtin derives ({}) are erased",
-                    BUILTIN_DERIVES.join(", ")
-                ),
-            ));
-        }
-    }
-    Ok(())
+    // Cluster 11 (muse 46638): EVERY derive is rejected, builtin
+    // ones included. A derive generates code (a trait impl) that
+    // rust2asm v1 does not emit, so erasing it would silently drop
+    // semantics (the `#[derive(Debug)]` probe: the struct lowers
+    // as a plain struct and the derived impl is gone).
+    // `#[derive(Serialize)]` / `#[derive()]` were already
+    // rejected; this closes the builtin gap.
+    Err(reject(
+        attr,
+        "derive generates code (trait impls) that rust2asm v1 does not emit; erasing it would silently drop semantics",
+    ))
 }
 
 /// Erase pass (layer 1): walk every item (recursing into inline mods),
@@ -316,7 +279,7 @@ mod tests {
     #[test]
     fn erasure_leaves_no_trace_in_ast() {
         let with = parse_source(
-            "#[allow(dead_code)] #[derive(Debug, Clone)] pub struct S { a: i32 } \
+            "#[allow(dead_code)] pub struct S { a: i32 } \
              #[allow(dead_code)] fn helper() -> i32 { return 1; } \
              fn main() { return; }",
         )
@@ -351,6 +314,8 @@ mod tests {
             "#[test] fn f() {} fn main() { return; }",
             "#[frobnicate] fn f() {} fn main() { return; }",
             "#[derive(Serialize)] struct S { a: i32 } fn main() { return; }",
+            "#[derive(Debug)] struct S { a: i32 } fn main() { return; }",
+            "#[derive(Debug, Clone)] struct S { a: i32 } fn main() { return; }",
             "#[derive()] struct S { a: i32 } fn main() { return; }",
             "#[non_exhaustive] struct S { a: i32 } fn main() { return; }",
             "#[track_caller] fn f() {} fn main() { return; }",
