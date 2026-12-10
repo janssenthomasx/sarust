@@ -1934,6 +1934,13 @@ pub(crate) struct Cx {
     /// `rsa_rem_raw_i{bits}` / `rsa_rem_raw_u` panic helpers (see
     /// `arith_rem_helper`).
     uses_arith_rem: bool,
+    /// Cluster 8 (muse 44846): the local-type map and module path
+    /// of the fn currently being scanned — a char argument to
+    /// println!/format! lowers to `str_from_rune` (str.sla), so the
+    /// scan sets `uses_str` for it. Scratch for one `scan_fn` call
+    /// only.
+    scan_tys: HashMap<String, String>,
+    scan_cur: Vec<String>,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -2016,6 +2023,8 @@ impl Cx {
             uses_fmt_debug_string: false,
             uses_arith_div: false,
             uses_arith_rem: false,
+            scan_tys: HashMap::new(),
+            scan_cur: Vec::new(),
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -3033,6 +3042,10 @@ impl Cx {
     }
 
     fn scan_fn(&mut self, f: &FnItem, cur: &[String]) {
+        // Cluster 8 (muse 44846): local types + module path for
+        // the fmt scan below (char-arg detection needs type inference).
+        self.scan_tys = collect_local_tys(f, cur, self);
+        self.scan_cur = cur.to_vec();
         for p in &f.params {
             self.scan_ty(&p.ty);
         }
@@ -3463,8 +3476,49 @@ impl Cx {
                     if let Some(Expr::Str(fmt)) = args.first() {
                         if let Ok(segs) = parse_fmt(fmt, "<scan>") {
                             let mut any = false;
+                            let mut implicit: usize = 0;
                             for seg in &segs {
-                                if let FmtSeg::Hole { spec, .. } = seg {
+                                if let FmtSeg::Hole { arg, spec, .. } = seg {
+                                    // Cluster 8 (muse 44846): a char
+                                    // argument is rendered via
+                                    // `str_from_rune` (str.sla), so the
+                                    // str import is needed. Resolve the
+                                    // hole the way `rewrite_print` does
+                                    // and infer its type the way
+                                    // `rewrite_hole` does (a fn call
+                                    // returning char counts too).
+                                    let resolved: Option<&Expr> = match arg {
+                                        FmtArgRef::Implicit => {
+                                            let a = args.get(1 + implicit);
+                                            implicit += 1;
+                                            a
+                                        }
+                                        FmtArgRef::Positional(n) => {
+                                            args.get(1 + *n)
+                                        }
+                                        FmtArgRef::Named(nm) => {
+                                            if self
+                                                .scan_tys
+                                                .get(nm)
+                                                .is_some_and(|t| t == "char")
+                                            {
+                                                self.uses_str = true;
+                                            }
+                                            None
+                                        }
+                                    };
+                                    if let Some(a) = resolved {
+                                        if infer_expr_ty(
+                                            a,
+                                            &self.scan_tys,
+                                            &self.scan_cur,
+                                            self,
+                                        )
+                                        .is_some_and(|t| norm_ty(&t) == "char")
+                                        {
+                                            self.uses_str = true;
+                                        }
+                                    }
                                     if spec.debug {
                                         self.uses_fmt_debug_string = true;
                                         any = true;
@@ -3521,6 +3575,16 @@ impl Cx {
                 // the option import too.
                 if matches!(name.as_str(), "push" | "pop" | "remove" | "len") {
                     self.uses_vec = true;
+                }
+                // Cluster 8 (muse 44846): `.len()` on a string
+                // lowers to `str_len` (str.sla) of a Str view
+                // (STR_PTR/STR_LEN macros). The scan cannot tell a
+                // string receiver from a Vec receiver, so the str
+                // imports are set for any `.len()` (superset; an
+                // unused import is harmless).
+                if name == "len" {
+                    self.uses_str = true;
+                    self.uses_str_view = true;
                 }
                 // D-IMPL-3 (muse 42420): `push_str` lowers to
                 // `format!` (raw String receiver) or `str_concat`
@@ -12104,6 +12168,13 @@ fn rewrite_hole(
 ) -> RsaResult<Expr> {
     if spec.is_plain() {
         if let Some(t) = infer_expr_ty(&arg, tys, cur, cx) {
+            // Cluster 8 (muse 44846): SLA has no char type or
+            // literal (probed: q_char.sla), so a char keeps its
+            // integer code internally and is rendered as a 1-char
+            // Str here, via `str_from_rune` (str.sla).
+            if norm_ty(&t) == "char" {
+                return Ok(fmt_call("str_from_rune", vec![arg]));
+            }
             if let Some((base, _)) = split_generic(&norm_ty(&t)) {
                 if base == "Option" || base == "Result" {
                     return Err(RsaError::lower(format!(
@@ -12180,12 +12251,19 @@ fn rewrite_hole(
             ],
         ));
     }
-    if ty_is_str_like(&t) || t == "bool" {
+    if ty_is_str_like(&t) || t == "bool" || t == "char" {
         let (w, fill, align) = fmt_pad_params(spec, false);
+        // Cluster 8 (muse 44846): a char pads like a string, after
+        // the `str_from_rune` rendering (see the plain branch).
+        let arg = if t == "char" {
+            fmt_copy(fmt_call("str_from_rune", vec![arg]))
+        } else {
+            fmt_copy(arg)
+        };
         return Ok(fmt_call(
             "rsa_fmt_pad_string",
             vec![
-                fmt_copy(arg),
+                arg,
                 Expr::Int(w.to_string()),
                 Expr::Int(fill.to_string()),
                 Expr::Int(align.to_string()),
@@ -13505,13 +13583,16 @@ fn lower_expr(
             // plainly (casts, format! copies and matches included).
             // Cluster 7 (muse 44732, extended muse 44811): same
             // treatment for the per-width div/rem panic helpers built
-            // by `desugar_arith`.
+            // by `desugar_arith`. Cluster 8 (muse 44846): same for
+            // `str_from_rune`, the char rendering built by
+            // `desugar_fmt`.
             Expr::Path(p)
                 if p == "rsa_fmt_int_base"
                     || p == "rsa_fmt_pad_str"
                     || p == "rsa_fmt_pad_string"
                     || p == "rsa_debug_str"
                     || p == "rsa_debug_string"
+                    || p == "str_from_rune"
                     || p.starts_with("rsa_div_raw")
                     || p.starts_with("rsa_rem_raw") =>
             {
@@ -13519,6 +13600,7 @@ fn lower_expr(
                     "rsa_fmt_int_base" => 7,
                     "rsa_fmt_pad_str" | "rsa_fmt_pad_string" => 4,
                     "rsa_debug_str" | "rsa_debug_string" => 1,
+                    "str_from_rune" => 1,
                     _ if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") => 2,
                     _ => unreachable!(),
                 };
@@ -13859,6 +13941,27 @@ fn lower_expr(
                 return Err(RsaError::lower(format!(
                     "in fn '{fname}': `.push_str()` returns `()`; use it as a statement, not a value"
                 )));
+            }
+            // Cluster 8 (muse 44846): `.len()` on a proven string
+            // lowers to `str_len(<Str view>)` — never to SLA
+            // `.len()`: on a string literal SLA `.len()` returns a
+            // constant 2 (probed: q_len3.sla), and on a Str value it
+            // emits `EXPAND len` -> UndefinedMacro at SA build
+            // (probed: q_len4.sla; D-IMPL-4-F1-LEN). A non-string
+            // receiver falls through to the Vec whitelist below.
+            if name == "len" {
+                if !args.is_empty() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': '.len()' takes no arguments"
+                    )));
+                }
+                if let Some(kind) = expr_str_kind(recv, local_strs, cur, cx) {
+                    let view = str_view_expr(
+                        recv, kind, ".len()", in_main, fname, ret_ty, cur, locals, local_strs,
+                        cx,
+                    )?;
+                    return Ok(format!("str_len({view})"));
+                }
             }
             // M3 Vec whitelist (m3-vec-probe/REPORT.md): the SLA text
             // backend (a29ba05) surfaces exactly push / pop / remove /
@@ -14927,6 +15030,118 @@ mod tests {
         );
         assert!(sla.contains("(p.x / 2)"), "{sla}");
         assert!(!sla.contains("rsa_div_raw_i32(p.x, 2)"), "{sla}");
+    }
+
+    // Cluster 8 (muse 44846): a char local prints as the character,
+    // not its code — `str_from_rune` of the i32 code (SLA has no
+    // char type or literal, probed: q_char.sla).
+    #[test]
+    fn cluster8_char_print_local() {
+        let sla = emit(
+            "fn main() -> i32 { let c = 'x'; println!(\"{}\", c); return 0; }",
+        );
+        assert!(sla.contains("str_from_rune(c)"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    // Cluster 8: a call returning char renders the same way (the
+    // scan must import str.sla for it too — the literal/local-only
+    // scan missed this shape and the SLA build failed with
+    // `Undefined call: str_from_rune`).
+    #[test]
+    fn cluster8_char_fnret() {
+        let sla = emit(
+            "fn get() -> char { return 'A'; } fn main() -> i32 { println!(\"{}\", get()); return 0; }",
+        );
+        assert!(sla.contains("str_from_rune(get())"), "{sla}");
+        assert!(sla.contains("@import \"sla_std/str.sla\""), "{sla}");
+    }
+
+    // Cluster 8: a char literal in a format hole renders the same way.
+    #[test]
+    fn cluster8_char_print_literal() {
+        let sla = emit(
+            "fn main() -> i32 { println!(\"{}\", 'x'); return 0; }",
+        );
+        assert!(sla.contains("str_from_rune(120)"), "{sla}");
+    }
+
+    // Cluster 8: a width on a char pads like a string, after the
+    // `str_from_rune` rendering.
+    #[test]
+    fn cluster8_char_print_width() {
+        let sla = emit(
+            "fn main() -> i32 { let c = 'x'; println!(\"{:5}\", c); return 0; }",
+        );
+        assert!(sla.contains("str_from_rune(c)"), "{sla}");
+        assert!(sla.contains("rsa_fmt_pad_string"), "{sla}");
+    }
+
+    // Cluster 8: `.len()` on a string literal is `str_len` of the
+    // S05 view — never SLA `.len()` (which returns a constant 2,
+    // probed: q_len3.sla).
+    #[test]
+    fn cluster8_strlen_literal() {
+        let sla = emit(
+            "fn main() -> i32 { println!(\"{}\", \"abc\".len()); return 0; }",
+        );
+        assert!(
+            sla.contains("str_len(Str { ptr: STR_PTR(\"abc\") as u64, len: STR_LEN(\"abc\") })"),
+            "{sla}"
+        );
+        assert!(!sla.contains(".len()"), "{sla}");
+    }
+
+    // Cluster 8: `.len()` on a local bound from a literal takes the
+    // direct slice view.
+    #[test]
+    fn cluster8_strlen_raw_local() {
+        let sla = emit(
+            "fn main() -> i32 { let s = \"abc\"; println!(\"{}\", s.len()); return 0; }",
+        );
+        assert!(
+            sla.contains("str_len(Str { ptr: STR_PTR(s) as u64, len: STR_LEN(s) })"),
+            "{sla}"
+        );
+        assert!(!sla.contains(".len()"), "{sla}");
+    }
+
+    // Cluster 8: `.len()` on a String buffer takes the
+    // STRING_BUF_AS_STR view (D-IMPL-4-F1: a direct STR_LEN would
+    // read the capacity).
+    #[test]
+    fn cluster8_strlen_string_buf() {
+        let sla = emit(
+            "fn main() -> i32 { let s = String::from(\"ab\"); println!(\"{}\", s.len()); return 0; }",
+        );
+        assert!(
+            sla.contains("str_len(Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) })"),
+            "{sla}"
+        );
+        assert!(!sla.contains(".len()"), "{sla}");
+    }
+
+    // Cluster 8: `.len()` on a `&str` parameter is `str_len` of the
+    // Str local itself (D-IMPL-4-F1-LEN: SLA `.len()` on a Str value
+    // emits `EXPAND len` -> UndefinedMacro, probed: q_len4.sla).
+    #[test]
+    fn cluster8_strlen_str_param() {
+        let sla = emit(
+            "fn f(s: &str) -> i32 { let n = s.len(); return n as i32; } fn main() -> i32 { println!(\"{}\", f(\"abc\")); return 0; }",
+        );
+        assert!(sla.contains("str_len(s)"), "{sla}");
+        assert!(!sla.contains(".len()"), "{sla}");
+    }
+
+    // Cluster 8: `.len()` on a Vec still lowers to SLA `.len()`
+    // (the string arm only fires for proven-string receivers).
+    #[test]
+    fn cluster8_strlen_vec_unchanged() {
+        let sla = emit(
+            "fn main() -> i32 { let mut v: Vec<i32> = Vec::new(); v.push(1); println!(\"{}\", v.len()); return 0; }",
+        );
+        assert!(sla.contains("v.len()"), "{sla}");
+        assert!(!sla.contains("str_len("), "{sla}");
     }
 
     #[test]
