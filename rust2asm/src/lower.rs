@@ -378,6 +378,57 @@ const FMT_DEBUG_STRING_HELPER: &str = r#"fn rsa_debug_string(s: String) -> Strin
     return rsa_debug_str(view);
 }"#;
 
+/// Cluster 7 div/rem helpers (muse 44732, extended muse 44811),
+/// probed in /media/vdb/ruili/cluster7/probe/q_panic.sla,
+/// s_u64div.sla, p_mindiv.sla, p_mindiv32.sla and p_minrem.sla.
+/// SLA `panic(N)` writes `PANIC: code=<N>` to stderr and exits
+/// 128 + (N & 0x7F); the codes extend the frozen mir2sa line's 18xx
+/// arithmetic panic block (1801/1802/1803 were add/sub/mul overflow;
+/// 1804/1805 div/rem-by-zero, 1806/1807 div/rem MIN/-1 overflow).
+/// Signed helpers are emitted per width (i8/i16/i32/i64) so the
+/// MIN/-1 check can name the width's MIN: the helper takes i64
+/// params (callers store narrow values in 64-bit slots, so a narrow
+/// MIN arrives sign-extended) and panics 1806 (div) / 1807 (rem)
+/// when `b == -1 && a == MIN` — muse 44811 rules MIN/-1 must panic
+/// like rustc. The MIN literal is written `(0 - MAX - 1)` (i64:
+/// `(-9223372036854775807 - 1)`) so no literal exceeds its range.
+/// Emitted by `emit_sla_crate` when the scan flags them (see
+/// `uses_arith_div` / `uses_arith_rem`); SLA accepts unused fns.
+fn arith_min_expr(bits: u32) -> &'static str {
+    match bits {
+        8 => "(0 - 127 - 1)",
+        16 => "(0 - 32767 - 1)",
+        32 => "(0 - 2147483647 - 1)",
+        _ => "(-9223372036854775807 - 1)",
+    }
+}
+
+fn arith_div_helper(bits: u32) -> String {
+    format!(
+        "fn rsa_div_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ panic(1804); }};\n    if b == -1 {{ if a == {min} {{ panic(1806); }}; }};\n    return a / b;\n}}",
+        bits = bits,
+        min = arith_min_expr(bits),
+    )
+}
+
+fn arith_rem_helper(bits: u32) -> String {
+    format!(
+        "fn rsa_rem_raw_i{bits}(a: i64, b: i64) -> i64 {{\n    if b == 0 {{ panic(1805); }};\n    if b == -1 {{ if a == {min} {{ panic(1807); }}; }};\n    return a % b;\n}}",
+        bits = bits,
+        min = arith_min_expr(bits),
+    )
+}
+
+const ARITH_DIV_U_HELPER: &str = r#"fn rsa_div_raw_u(a: u64, b: u64) -> u64 {
+    if b == 0 { panic(1804); };
+    return a / b;
+}"#;
+
+const ARITH_REM_U_HELPER: &str = r#"fn rsa_rem_raw_u(a: u64, b: u64) -> u64 {
+    if b == 0 { panic(1805); };
+    return a % b;
+}"#;
+
 pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // Annotation backstop (muse 35453): the parser already erased every
     // attribute, so any residue here means a code path skipped the erase
@@ -561,6 +612,27 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             out.push_str(FMT_DEBUG_STRING_HELPER);
             out.push('\n');
         }
+    }
+    if cx.uses_arith_div {
+        // Cluster 7 (muse 44732, extended muse 44811): one signed
+        // div helper per width (the MIN/-1 check names the width's
+        // MIN — see `arith_div_helper`) plus the unsigned helper.
+        // All variants are emitted when any `/` is present; SLA
+        // accepts unused fns.
+        for bits in [8, 16, 32, 64] {
+            out.push_str(&arith_div_helper(bits));
+            out.push('\n');
+        }
+        out.push_str(ARITH_DIV_U_HELPER);
+        out.push('\n');
+    }
+    if cx.uses_arith_rem {
+        for bits in [8, 16, 32, 64] {
+            out.push_str(&arith_rem_helper(bits));
+            out.push('\n');
+        }
+        out.push_str(ARITH_REM_U_HELPER);
+        out.push('\n');
     }
     out.push_str(&body);
     Ok(out)
@@ -1854,6 +1926,14 @@ pub(crate) struct Cx {
     /// Cluster 6: `{:?}` on a string lowers to `rsa_debug_string`
     /// (see `FMT_DEBUG_STRING_HELPER`).
     uses_fmt_debug_string: bool,
+    /// Cluster 7 (muse 44732, extended muse 44811): an integer
+    /// `/` lowers to the per-width `rsa_div_raw_i{bits}` /
+    /// `rsa_div_raw_u` panic helpers (see `arith_div_helper`).
+    uses_arith_div: bool,
+    /// Cluster 7: an integer `%` lowers to the per-width
+    /// `rsa_rem_raw_i{bits}` / `rsa_rem_raw_u` panic helpers (see
+    /// `arith_rem_helper`).
+    uses_arith_rem: bool,
     /// (module path, item name) -> info. Fns, structs and enums share
     /// one table: SLA has a single flat namespace, so a fn and a
     /// struct with the same mangled name would collide there.
@@ -1934,6 +2014,8 @@ impl Cx {
             uses_fmt_int: false,
             uses_fmt_pad_string: false,
             uses_fmt_debug_string: false,
+            uses_arith_div: false,
+            uses_arith_rem: false,
             items: HashMap::new(),
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
@@ -3556,7 +3638,20 @@ impl Cx {
                     self.scan_expr(a);
                 }
             }
-            Expr::Binary(_, l, r) | Expr::Range(l, r) => {
+            Expr::Binary(op, l, r) => {
+                // Cluster 7 (muse 44732): any `/` / `%` needs the
+                // div/rem zero-check helpers (the desugar picks the
+                // signed/unsigned variant by inferred type; the scan
+                // only has to be a superset of what lowering uses).
+                if op == "/" {
+                    self.uses_arith_div = true;
+                } else if op == "%" {
+                    self.uses_arith_rem = true;
+                }
+                self.scan_expr(l);
+                self.scan_expr(r);
+            }
+            Expr::Range(l, r) => {
                 self.scan_expr(l);
                 self.scan_expr(r);
             }
@@ -4158,14 +4253,27 @@ fn expr_is_int(e: &Expr, cur: &[String], cx: &Cx) -> bool {
     match e {
         Expr::Int(_) => true,
         Expr::Binary(op, l, r) => {
-            matches!(op.as_str(), "+" | "-" | "*" | "/" | "%")
-                && expr_is_int(l, cur, cx)
+            // Cluster 7 (muse 44811): desugar_arith wraps narrow
+            // `+`/`-`/`*` results as `((v << k) >> k)` and unsigned
+            // results as `(v & mask)`, so a wrapped integer must
+            // still prove through the shift/mask ops. Both sides
+            // must prove int, so `&`/`|`/`^` on bools still do not
+            // prove (bool literals are not int).
+            matches!(
+                op.as_str(),
+                "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"
+            ) && expr_is_int(l, cur, cx)
                 && expr_is_int(r, cur, cx)
         }
         Expr::Unary(op, inner) => op == "-" && expr_is_int(inner, cur, cx),
         Expr::Cast(_, ty) => ty_is_int(ty),
         Expr::Call { func, .. } => {
             if let Expr::Path(p) = func.as_ref() {
+                // Cluster 7: the div/rem helpers take and return
+                // integers by construction.
+                if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") {
+                    return true;
+                }
                 if let Ok(Resolved::Local(mangled)) = cx.resolve_name(cur, p) {
                     if let Some(Some(ret)) = cx.fn_ret(&mangled) {
                         return ty_is_int(&ret);
@@ -12089,6 +12197,331 @@ fn rewrite_hole(
     )))
 }
 
+/// Cluster 7 (muse 44732): integer arithmetic desugar — width wraps
+/// on `+`/`-`/`*` (and unary `-`), width-correct `as` casts, and
+/// div/mod-by-zero panic helpers.
+///
+/// Root cause (proven, see /media/vdb/ruili/cluster7/PROGRESS.md):
+/// SLA integers are uniformly 64-bit: `+` on i32 values does not wrap
+/// (`MAX + 1` prints `2147483648`), `as u32` does not mask (`-1 as
+/// u32` prints `18446744073709551615`), and `/`/`%` by zero return
+/// per-run-varying garbage instead of panicking. The desugar rewrites
+/// the Rust AST so the emitted SLA computes Rust release (`-O`)
+/// semantics with the probed SLA building blocks (`<<`/`>>` arithmetic
+/// shifts, `&` masks, `panic(N)` statements).
+///
+/// Types come from `collect_local_tys` + `infer_expr_ty`, computed on
+/// the post-fmt AST; the pass introduces no new lets, so the map stays
+/// valid throughout. Operand types are captured BEFORE recursing into
+/// children: a wrapped child no longer infers (its top op is `>>` /
+/// `&`), so a post-order-only capture would lose the type of nested
+/// binops (`(a + b) + c`).
+///
+/// Rules (see PROGRESS.md for the registered limitations):
+/// - `+`/`-`/`*`/unary `-` on a provably narrow int type (both sides
+///   the same int type) get a width wrap: signed
+///   `((v << (64-bits)) >> (64-bits))`, unsigned `(v & mask)`.
+///   64-bit types need no wrap. Unprovable types pass through
+///   unwrapped (a loud reject there would regress existing programs).
+/// - `x as T` is rewritten by TARGET width (u8/u16/u32 mask,
+///   i8/i16/i32 shift-wrap); 64-bit targets and non-int targets pass
+///   through. The `as T` annotation is kept (SLA prints by static
+///   type). A provably non-int, non-bool, non-char source is left
+///   alone (e.g. `String as i32` stays a loud SLA type error, as
+///   today, instead of failing weirder inside a shift).
+/// - Provably-int `a / b` / `a % b` become `rsa_div_raw_i{bits}` /
+///   `rsa_rem_raw_i{bits}` calls (i64 params, one helper per width
+///   so the MIN/-1 check can name the width's MIN) — or the `_u`
+///   variants (u64 params) for provable u64/usize, since SLA `/` is
+///   unsigned on u64. The helpers panic on a zero divisor (div:
+///   1804, rem: 1805) and on MIN/-1 overflow (div: 1806, rem: 1807
+///   — muse 44811, extending the frozen mir2sa line's 18xx
+///   arithmetic panic block). A signed-narrow `/` result gets the
+///   call-site width wrap. Unprovable types pass through as plain
+///   `/` / `%`.
+fn desugar_arith(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) {
+    let tys = collect_local_tys(f, cur, cx);
+    desugar_arith_stmts(&mut f.body, fname, &tys, cur, cx);
+}
+
+fn desugar_arith_stmts(
+    stmts: &mut [Stmt],
+    fname: &str,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    for st in stmts {
+        match st {
+            Stmt::Let {
+                init: Some(e), ..
+            } => desugar_arith_expr(e, fname, tys, cur, cx),
+            Stmt::Return(Some(e)) => desugar_arith_expr(e, fname, tys, cur, cx),
+            Stmt::Expr(e) => desugar_arith_expr(e, fname, tys, cur, cx),
+            Stmt::Assign { target, value } => {
+                desugar_arith_expr(value, fname, tys, cur, cx);
+                match target {
+                    AssignTarget::Field { recv, .. } => {
+                        desugar_arith_expr(recv, fname, tys, cur, cx)
+                    }
+                    AssignTarget::Index { recv, idx } => {
+                        desugar_arith_expr(recv, fname, tys, cur, cx);
+                        desugar_arith_expr(idx, fname, tys, cur, cx);
+                    }
+                    AssignTarget::Deref(x) => {
+                        desugar_arith_expr(x, fname, tys, cur, cx)
+                    }
+                    AssignTarget::Path(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn desugar_arith_expr(
+    e: &mut Expr,
+    fname: &str,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) {
+    match e {
+        Expr::Binary(op, l, r) => {
+            let ty = binop_int_ty(l, r, tys, cur, cx);
+            desugar_arith_expr(l, fname, tys, cur, cx);
+            desugar_arith_expr(r, fname, tys, cur, cx);
+            let op = op.clone();
+            let old = std::mem::replace(e, Expr::Bool(false));
+            if let Expr::Binary(_, l, r) = old {
+                *e = rewrite_arith_binary(op, *l, *r, ty);
+            }
+        }
+        Expr::Unary(op, x) => {
+            let inner_ty = infer_expr_ty(x, tys, cur, cx);
+            desugar_arith_expr(x, fname, tys, cur, cx);
+            let op = op.clone();
+            let old = std::mem::replace(e, Expr::Bool(false));
+            if let Expr::Unary(_, x) = old {
+                *e = rewrite_arith_unary(op, *x, inner_ty);
+            }
+        }
+        Expr::Cast(x, _) => {
+            let src_ok = cast_src_ok(x, tys, cur, cx);
+            desugar_arith_expr(x, fname, tys, cur, cx);
+            let old = std::mem::replace(e, Expr::Bool(false));
+            if let Expr::Cast(x, ty) = old {
+                *e = rewrite_arith_cast(*x, ty, src_ok);
+            }
+        }
+        Expr::Call { func, args, .. } => {
+            desugar_arith_expr(func, fname, tys, cur, cx);
+            for a in args.iter_mut() {
+                desugar_arith_expr(a, fname, tys, cur, cx);
+            }
+        }
+        Expr::MethodCall { recv, args, .. } => {
+            desugar_arith_expr(recv, fname, tys, cur, cx);
+            for a in args.iter_mut() {
+                desugar_arith_expr(a, fname, tys, cur, cx);
+            }
+        }
+        Expr::Index { recv, idx } | Expr::Range(recv, idx) => {
+            desugar_arith_expr(recv, fname, tys, cur, cx);
+            desugar_arith_expr(idx, fname, tys, cur, cx);
+        }
+        Expr::Deref(x)
+        | Expr::Ref { inner: x, .. }
+        | Expr::Field { recv: x, .. }
+        | Expr::Try(x) => {
+            desugar_arith_expr(x, fname, tys, cur, cx);
+        }
+        Expr::Block(stmts) => desugar_arith_stmts(stmts, fname, tys, cur, cx),
+        Expr::If { cond, then, els } => {
+            desugar_arith_expr(cond, fname, tys, cur, cx);
+            desugar_arith_stmts(then, fname, tys, cur, cx);
+            if let Some(els) = els {
+                desugar_arith_expr(els, fname, tys, cur, cx);
+            }
+        }
+        Expr::While { cond, body } => {
+            desugar_arith_expr(cond, fname, tys, cur, cx);
+            desugar_arith_stmts(body, fname, tys, cur, cx);
+        }
+        Expr::For { iter, body, .. } => {
+            desugar_arith_expr(iter, fname, tys, cur, cx);
+            desugar_arith_stmts(body, fname, tys, cur, cx);
+        }
+        Expr::Loop(stmts) => desugar_arith_stmts(stmts, fname, tys, cur, cx),
+        Expr::Match { scrutinee, arms } => {
+            desugar_arith_expr(scrutinee, fname, tys, cur, cx);
+            for arm in arms {
+                desugar_arith_stmts(&mut arm.stmts, fname, tys, cur, cx);
+                if let Some(t) = arm.tail.as_mut() {
+                    desugar_arith_expr(t, fname, tys, cur, cx);
+                }
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields.iter_mut() {
+                desugar_arith_expr(v, fname, tys, cur, cx);
+            }
+        }
+        Expr::BuiltinPrint { args, .. } => {
+            for a in args.iter_mut() {
+                desugar_arith_expr(a, fname, tys, cur, cx);
+            }
+        }
+        Expr::Tuple(es) | Expr::Array(es) => {
+            for x in es.iter_mut() {
+                desugar_arith_expr(x, fname, tys, cur, cx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The (signed, bits) of a binary op's operands, when both sides
+/// prove to the SAME integer type, else None. Mixed or unprovable
+/// types pass through unwrapped (see `desugar_arith`).
+fn binop_int_ty(
+    l: &Expr,
+    r: &Expr,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> Option<(bool, u32)> {
+    let lt = infer_expr_ty(l, tys, cur, cx)?;
+    let rt = infer_expr_ty(r, tys, cur, cx)?;
+    if lt != rt {
+        return None;
+    }
+    int_ty_info(&lt)
+}
+
+/// Whether an `as` cast's source may be width-rewritten: provably an
+/// int, bool or char (whose stored values survive masking/wrapping),
+/// or unprovable (floats cannot reach lowering — the subset rejects
+/// them — so an unprovable source is treated as an int-shaped value).
+/// A provably different source (String, Str, structs, ...) is left
+/// alone so it fails exactly as today.
+fn cast_src_ok(
+    x: &Expr,
+    tys: &HashMap<String, String>,
+    cur: &[String],
+    cx: &Cx,
+) -> bool {
+    match infer_expr_ty(x, tys, cur, cx) {
+        None => true,
+        Some(t) => {
+            let t = norm_ty(&t);
+            int_ty_info(&t).is_some() || t == "bool" || t == "char"
+        }
+    }
+}
+
+/// Wrap an integer expression's value to `bits` width, as SLA
+/// arithmetic on the uniformly-64-bit storage (probed:
+/// q_arith.sla): signed values sign-extend via a shift pair,
+/// unsigned values mask to the low bits. 64-bit widths are the
+/// identity.
+fn wrap_expr(v: Expr, signed: bool, bits: u32) -> Expr {
+    if bits >= 64 {
+        return v;
+    }
+    if signed {
+        let shift = Expr::Int((64 - bits).to_string());
+        Expr::Binary(
+            ">>".to_string(),
+            Box::new(Expr::Binary(
+                "<<".to_string(),
+                Box::new(v),
+                Box::new(shift.clone()),
+            )),
+            Box::new(shift),
+        )
+    } else {
+        let mask = Expr::Int(((1u64 << bits) - 1).to_string());
+        Expr::Binary("&".to_string(), Box::new(v), Box::new(mask))
+    }
+}
+
+/// A call to a div/rem helper, by bare name (lowered by the
+/// `rsa_div_raw` / `rsa_rem_raw` arms in `lower_expr`).
+fn arith_call(name: &str, l: Expr, r: Expr) -> Expr {
+    Expr::Call {
+        func: Box::new(Expr::Path(name.to_string())),
+        ty_args: Vec::new(),
+        args: vec![l, r],
+    }
+}
+
+fn rewrite_arith_binary(
+    op: String,
+    l: Expr,
+    r: Expr,
+    ty: Option<(bool, u32)>,
+) -> Expr {
+    match op.as_str() {
+        "+" | "-" | "*" => match ty {
+            Some((signed, bits)) if bits < 64 => {
+                wrap_expr(Expr::Binary(op, Box::new(l), Box::new(r)), signed, bits)
+            }
+            _ => Expr::Binary(op, Box::new(l), Box::new(r)),
+        },
+        "/" | "%" => {
+            let Some((signed, bits)) = ty else {
+                return Expr::Binary(op, Box::new(l), Box::new(r));
+            };
+            // muse 44811: signed helpers are per width so the MIN/-1
+            // overflow check can name the width's MIN; unsigned-narrow
+            // operands use the signed helper of their width (their
+            // values are >= 0, so signed division is exact and the
+            // MIN check can never fire). Only u64/usize take the
+            // unsigned helper (SLA `/` is unsigned on u64).
+            let helper = match (op.as_str(), !signed && bits == 64) {
+                ("/", true) => "rsa_div_raw_u".to_string(),
+                ("%", true) => "rsa_rem_raw_u".to_string(),
+                ("/", false) => format!("rsa_div_raw_i{bits}"),
+                ("%", false) => format!("rsa_rem_raw_i{bits}"),
+                _ => unreachable!(),
+            };
+            let call = arith_call(&helper, l, r);
+            if op == "/" && signed && bits < 64 {
+                wrap_expr(call, true, bits)
+            } else {
+                call
+            }
+        }
+        _ => Expr::Binary(op, Box::new(l), Box::new(r)),
+    }
+}
+
+fn rewrite_arith_unary(op: String, x: Expr, inner_ty: Option<String>) -> Expr {
+    if op == "-" {
+        if let Some(t) = inner_ty {
+            if let Some((signed, bits)) = int_ty_info(&t) {
+                if signed && bits < 64 {
+                    return wrap_expr(Expr::Unary(op, Box::new(x)), true, bits);
+                }
+            }
+        }
+    }
+    Expr::Unary(op, Box::new(x))
+}
+
+fn rewrite_arith_cast(x: Expr, target: String, src_ok: bool) -> Expr {
+    if src_ok {
+        if let Some((signed, bits)) = int_ty_info(&target) {
+            if bits < 64 {
+                let inner = wrap_expr(x, signed, bits);
+                return Expr::Cast(Box::new(inner), target);
+            }
+        }
+    }
+    Expr::Cast(Box::new(x), target)
+}
+
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
     if !f.generics.is_empty() {
@@ -12107,8 +12540,21 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     // Cluster 1 (muse 43632, clxvii): borrow/move check (E0382 /
     // E0505 / E0506 / E0502) on the hoisted body, before the borrow
     // desugar — it is the only pass that knows the split / collect /
-    // derived / for holder kinds.
+    // derived / for holder kinds. typeck runs inside it, so it must
+    // see the ORIGINAL arithmetic: its constant-zero-divisor,
+    // negative-to-unsigned and literal-overflow rejects fire on the
+    // pre-desugar shapes (the transitional cluster 7 order ran the
+    // arith desugar first and silently disabled all three — 16 lib
+    // failures on 2026-12-10).
     crate::moveck::check_fn(&f_owned, mangled, cur, cx)?;
+    // Cluster 7 (muse 44732): integer arithmetic desugar — width
+    // wraps on +,-,* (and unary -), width-correct `as` casts, and
+    // div/mod panic helpers. Runs after desugar_fmt (whose type
+    // inference must see the original expressions) and after the
+    // borrow/move check (typeck must see the original arithmetic —
+    // see above), and before the borrow desugar (which sees the
+    // final AST).
+    desugar_arith(&mut f_owned, mangled, cur, cx);
     // M4: borrow desugar + P07/P08 checks (B desugar: shared `&` by
     // last-use minimal scope via `!r;` release; `&mut` field / index
     // borrows via the ref_field_cell_ty cell; shared `&v[i]` with a
@@ -13057,17 +13503,23 @@ fn lower_expr(
             // declares, lowered to direct SLA calls (String::new
             // precedent). Arity is fixed per helper; arguments lower
             // plainly (casts, format! copies and matches included).
+            // Cluster 7 (muse 44732, extended muse 44811): same
+            // treatment for the per-width div/rem panic helpers built
+            // by `desugar_arith`.
             Expr::Path(p)
                 if p == "rsa_fmt_int_base"
                     || p == "rsa_fmt_pad_str"
                     || p == "rsa_fmt_pad_string"
                     || p == "rsa_debug_str"
-                    || p == "rsa_debug_string" =>
+                    || p == "rsa_debug_string"
+                    || p.starts_with("rsa_div_raw")
+                    || p.starts_with("rsa_rem_raw") =>
             {
                 let want = match p.as_str() {
                     "rsa_fmt_int_base" => 7,
                     "rsa_fmt_pad_str" | "rsa_fmt_pad_string" => 4,
                     "rsa_debug_str" | "rsa_debug_string" => 1,
+                    _ if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") => 2,
                     _ => unreachable!(),
                 };
                 if args.len() != want {
@@ -14363,6 +14815,120 @@ mod tests {
         assert!(e.contains("needs a provable argument type"), "{e}");
     }
 
+    // Cluster 7 (muse 44732): i32 arithmetic wraps to 32 bits.
+    #[test]
+    fn cluster7_i32_add_wraps() {
+        let sla = emit(
+            "fn main() -> i32 { let mut x: i32 = 2147483647; let k = 1; x = x + k; println!(\"{}\", x); return 0; }",
+        );
+        assert!(sla.contains("(((x + k) << 32) >> 32)"), "{sla}");
+    }
+
+    // Cluster 7: `as u32` masks, `as u64` is unchanged.
+    #[test]
+    fn cluster7_cast_masks() {
+        let sla = emit(
+            "fn main() -> i32 { let a: i32 = -1; println!(\"{} {}\", a as u32, a as u64); return 0; }",
+        );
+        assert!(sla.contains("((a & 4294967295) as u32)"), "{sla}");
+        assert!(sla.contains("(a as u64)"), "{sla}");
+    }
+
+    // Cluster 7: i32 `/` becomes the zero-check helper (+ wrap).
+    #[test]
+    fn cluster7_div_zero_helper() {
+        let sla = emit(
+            "fn d(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_div_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
+        assert!(sla.contains("panic(1804)"), "{sla}");
+        assert!(sla.contains("((rsa_div_raw_i32(a, b) << 32) >> 32)"), "{sla}");
+        assert!(!sla.contains("return (a / b);"), "{sla}");
+    }
+
+    // Cluster 7: i32 `%` becomes the zero-check helper (no wrap).
+    #[test]
+    fn cluster7_rem_zero_helper() {
+        let sla = emit(
+            "fn d(a: i32, b: i32) -> i32 { return a % b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_rem_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
+        assert!(sla.contains("panic(1805)"), "{sla}");
+        assert!(sla.contains("return rsa_rem_raw_i32(a, b);"), "{sla}");
+        assert!(!sla.contains("return (a % b);"), "{sla}");
+    }
+
+    // Cluster 7: u64 `/` takes the unsigned helper (SLA `/` is
+    // unsigned on u64); the signed helper must not be used.
+    #[test]
+    fn cluster7_u64_div_unsigned() {
+        let sla = emit(
+            "fn main() -> i32 { let a: u64 = 10; let b: u64 = 3; println!(\"{}\", a / b); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_div_raw_u(a: u64, b: u64) -> u64"), "{sla}");
+        assert!(sla.contains("rsa_div_raw_u(a, b)"), "{sla}");
+        assert!(!sla.contains("rsa_div_raw(a, b)"), "{sla}");
+    }
+
+    // Cluster 7 (muse 44811): i32 MIN/-1 panics 1806 in the
+    // per-width div helper (probed: p_mindiv32.sla).
+    #[test]
+    fn cluster7_min_div_overflow_i32() {
+        let sla = emit(
+            "fn d(a: i32, b: i32) -> i32 { return a / b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_div_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
+        assert!(sla.contains("if a == (0 - 2147483647 - 1) { panic(1806); }"), "{sla}");
+    }
+
+    // Cluster 7 (muse 44811): i64 MIN%-1 panics 1807 in the
+    // per-width rem helper (probed: p_minrem.sla).
+    #[test]
+    fn cluster7_min_rem_overflow_i64() {
+        let sla = emit(
+            "fn d(a: i64, b: i64) -> i64 { return a % b; } fn main() -> i32 { println!(\"{}\", d(10, 0)); return 0; }",
+        );
+        assert!(sla.contains("fn rsa_rem_raw_i64(a: i64, b: i64) -> i64"), "{sla}");
+        assert!(sla.contains("if a == (-9223372036854775807 - 1) { panic(1807); }"), "{sla}");
+    }
+
+    // Cluster 7: u32 `/` uses the signed i32 helper (values are
+    // >= 0, so signed division is exact and the MIN check can never
+    // fire); the unsigned helper must not be used.
+    #[test]
+    fn cluster7_u32_div_signed_helper() {
+        let sla = emit(
+            "fn main() -> i32 { let a: u32 = 10; let b: u32 = 3; println!(\"{}\", a / b); return 0; }",
+        );
+        assert!(sla.contains("rsa_div_raw_i32(a, b)"), "{sla}");
+        assert!(!sla.contains("rsa_div_raw_u(a, b)"), "{sla}");
+    }
+
+    // Cluster 7: i64 arithmetic needs no wrap and no helpers.
+    #[test]
+    fn cluster7_i64_no_wrap() {
+        let sla = emit(
+            "fn main() -> i32 { let x: i64 = 5; let y: i64 = 3; println!(\"{} {}\", x + y, x / y); return 0; }",
+        );
+        assert!(sla.contains("(x + y)"), "{sla}");
+        assert!(sla.contains("rsa_div_raw_i64(x, y)"), "{sla}");
+        assert!(!sla.contains("<<"), "{sla}");
+    }
+
+    // Cluster 7: an unprovable operand type (struct field) passes
+    // through as a plain `/` — no wrap, no helper call, no
+    // regression. (The helper fns are still emitted crate-wide
+    // whenever any `/` is present — scan superset, SLA accepts
+    // unused fns — so only the call site is asserted here.)
+    #[test]
+    fn cluster7_unprovable_passthrough() {
+        let sla = emit(
+            "struct P { x: i32 } fn main() -> i32 { let p = P { x: 10 }; println!(\"{}\", p.x / 2); return 0; }",
+        );
+        assert!(sla.contains("(p.x / 2)"), "{sla}");
+        assert!(!sla.contains("rsa_div_raw_i32(p.x, 2)"), "{sla}");
+    }
+
     #[test]
     fn and_or_desugar_to_lazy_if() {
         let sla = emit(
@@ -14399,7 +14965,11 @@ mod tests {
         );
         assert!(sla.contains("fn fact(n: i32) -> i32"), "{sla}");
         assert!(sla.contains("if (n <= 1) {"), "{sla}");
-        assert!(sla.contains("return (n * fact((n - 1)));"), "{sla}");
+        // Cluster 7: the i32 `*` (and the inner `n - 1`) wrap to 32 bits.
+        assert!(
+            sla.contains("return (((n * fact((((n - 1) << 32) >> 32))) << 32) >> 32);"),
+            "{sla}"
+        );
         assert!(sla.contains("println(\"{}\", format(\"fact(10)={}\", f));"), "{sla}");
     }
 
@@ -16260,7 +16830,8 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let s = (40 + 2).to_string(); println!(\"{}\", s); return 0; }",
         );
-        assert!(sla.contains("let s = format(\"{}\", (40 + 2));"), "{sla}");
+        // Cluster 7: the i32 literal add wraps to 32 bits (value unchanged).
+        assert!(sla.contains("let s = format(\"{}\", (((40 + 2) << 32) >> 32));"), "{sla}");
     }
 
     #[test]
