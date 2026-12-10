@@ -1,0 +1,8 @@
+fn f() -> i32 {
+    println!("inner");
+    return 1;
+}
+fn main() -> i32 {
+    println!("outer={}", f());
+    return 0;
+}

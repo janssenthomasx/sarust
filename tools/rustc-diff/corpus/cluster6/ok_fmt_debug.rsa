@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let o: Option<i32> = Some(3);
+    println!("{:?}", o);
+    return 0;
+}

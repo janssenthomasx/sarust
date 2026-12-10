@@ -1,0 +1,6 @@
+fn a() -> i32 { println!("A"); return 1; }
+fn b() -> i32 { println!("B"); return 2; }
+fn main() -> i32 {
+    println!("{} {}", a(), b());
+    return 0;
+}

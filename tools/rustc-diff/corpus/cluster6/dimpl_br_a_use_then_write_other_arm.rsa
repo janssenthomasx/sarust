@@ -1,0 +1,19 @@
+// D-IMPL (P1, muse 41201): D probes br_a — use in the then-arm, write in
+// the else-arm, no use after the join. NLL: accept; the write cannot
+// reach the use. Expect: lowers, builds, runs rc=0, out=[t=0|x=1|0|f=x=0|x=1|0|].
+fn f(c: bool) -> i32 {
+    let mut x = 0;
+    let r = &x;
+    if c {
+        println!("{}", *r);
+    } else {
+        x = 1;
+    }
+    println!("x={}", x);
+    return 0;
+}
+fn main() -> i32 {
+    println!("t={}", f(true));
+    println!("f={}", f(false));
+    return 0;
+}

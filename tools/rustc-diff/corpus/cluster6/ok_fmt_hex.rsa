@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    println!("{:x} {:X} {:b}", 255, 255, 5);
+    return 0;
+}
