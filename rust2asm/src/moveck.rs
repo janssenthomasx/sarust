@@ -3611,8 +3611,14 @@ mod tests {
 
     #[test]
     fn ctl_mut_borrow_end_then_move() {
+        // Cluster 9 guard (muse 44952): the `*m = String::from(..)`
+        // form is now a loud lowering rejection (temporary guard until
+        // the (clxvi) SLA-side fix lands), so this borrow-end-then-move
+        // check uses a deref READ as the borrow's last use instead
+        // (reads still lower, probe q9); the move of `s` after the
+        // borrow ends is what is pinned here.
         expect_ok(
-            "fn main() -> i32 { let mut s = String::from(\"x\"); let m = &mut s; *m = String::from(\"xy\"); let t = s; println!(\"{}\", t); return 0; }",
+            "fn main() -> i32 { let mut s = String::from(\"x\"); let m = &mut s; println!(\"{}\", *m); let t = s; println!(\"{}\", t); return 0; }",
         );
     }
 
