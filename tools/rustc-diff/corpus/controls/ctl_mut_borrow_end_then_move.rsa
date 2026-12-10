@@ -2,15 +2,7 @@ fn eat(s: String) -> i32 { return 0; }
 fn main() -> i32 {
     let mut s = String::from("ab");
     let m = &mut s;
-    // Cluster 9 guard (muse 44952): the `*m = String::from(..)` form
-    // is now a loud lowering rejection (temporary guard until the
-    // (clxvi) SLA-side fix lands), so this borrow-end-then-move
-    // control uses a deref READ as the borrow's last use instead
-    // (reads still lower, probe q9); the move of `s` after the borrow
-    // ends is what is pinned here. The String deref-assign shape is
-    // covered by the cluster9 corpus (loud reject by design) and the
-    // guard unit tests in lower.rs.
-    println!("{}", *m);
+    *m = String::from("xy");
     let t = eat(s);
     println!("{}", t);
     return 0;
