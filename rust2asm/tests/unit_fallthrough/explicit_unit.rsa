@@ -1,0 +1,6 @@
+fn main() -> () {
+    println!("explicit unit");
+    if false {
+        println!("unreachable");
+    } else {}
+}

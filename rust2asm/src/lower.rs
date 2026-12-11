@@ -49,7 +49,7 @@
 
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
-    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, is_format_builtin,
+    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -12826,6 +12826,14 @@ fn rewrite_hole(
 
 fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<String> {
     let ctx = format!("fn '{mangled}'");
+    // Match only source unit signatures, not every type that happens
+    // to lower to i32 (or cannot be mapped at all).
+    let source_unit = f.ret.as_deref().map_or(true, |ty| norm_ty(ty) == "()");
+    if source_unit && mangled == "main" && !f.params.is_empty() {
+        return Err(RsaError::lower(
+            "ordinary Rust `main` must not declare parameters (rustc E0580)",
+        ));
+    }
     if !f.generics.is_empty() {
         return Err(RsaError::lower(format!(
             "in fn '{mangled}': generic fn without a turbofish instantiation or an inferable plain call is not in the D11 Step 4 subset (instantiate it with f::<T>(...) in the same module, or call it with arguments whose types determine its type parameters)"
@@ -12879,12 +12887,11 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         s.push_str(&map_ty(&p.ty, &ctx, cur, cx)?);
     }
     s.push(')');
-    // No declared return type means unit; the preview slice maps it to
-    // `-> i32` with an implicit `return 0` (main exits 0; other fns'
-    // callers ignore the value). The SLA compiler verifies the result.
+    // Omitted or directly spelled `()` returns use the existing i32
+    // unit convention (main exits 0; other callers ignore the value).
     let ret_ty = match &f.ret {
-        Some(r) => map_ty(r, &ctx, cur, cx)?,
-        None => "i32".to_string(),
+        Some(r) if !source_unit => map_ty(r, &ctx, cur, cx)?,
+        _ => "i32".to_string(),
     };
     s.push_str(" -> ");
     s.push_str(&ret_ty);
@@ -12903,9 +12910,14 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     }
     let ends_returning = match f.body.last() {
         Some(Stmt::Return(_)) => true,
-        // Trailing if/else is treated as terminating (both branches are
-        // expected to return); the SLA compiler rejects it otherwise.
-        Some(Stmt::Expr(Expr::If { els: Some(_), .. })) => true,
+        Some(Stmt::Expr(e @ Expr::If { els: Some(_), .. })) => {
+            // An exhaustive `if` still falls through if a branch only
+            // performs statements. Unit functions then need the target
+            // epilogue; fully exiting branches and the existing checked
+            // non-unit tail lowering need no added return. Look at the
+            // emitted tail, not earlier returns that do not type it.
+            !source_unit || expr_exits_fn(e)
+        }
         _ => false,
     };
     if !ends_returning {

@@ -1,0 +1,14 @@
+fn print_branch(early: bool) {
+    if early {
+        println!("early");
+        return;
+    } else if !early {
+        println!("fall through");
+    } else {}
+}
+
+fn main() {
+    print_branch(true);
+    print_branch(false);
+    println!("done");
+}

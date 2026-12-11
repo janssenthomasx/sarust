@@ -184,3 +184,20 @@ bounds. This does not add inclusive ranges, general block values, or
 arbitrary iterators. In particular, a Rust-valid empty-body iteration of
 a `Vec<i32>` reaches the existing ownership checker but can still be
 rejected there; it is not counted as supported.
+
+## Unit function fallthrough
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_unit_fallthrough.py --out /path/to/new-results
+
+Functions with no declared return type or a directly written `-> ()` use
+the existing RSA unit convention: the generated function returns zero on
+fallthrough, including when the final statement is an `if`/`else` with
+statements or empty arms. Explicit early returns still exit at their original
+sites, and scalar-valued tails keep their original lowering. A unit `main`
+cannot declare parameters. The gate compares raw native status and outputs
+and separately checks invalid source and known limits. Unit aliases, general
+tuple/block expressions, and `Result`- or nominal-typed entry points do not
+gain a zero-exit fallback from this change. Statements written after a
+top-level `return;` may still produce an unsupported unreachable target
+block; this fix does not prune them.

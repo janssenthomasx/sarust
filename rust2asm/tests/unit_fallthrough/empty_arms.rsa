@@ -1,0 +1,9 @@
+fn choose() -> bool {
+    println!("condition");
+    return true;
+}
+
+fn main() {
+    println!("start");
+    if choose() {} else {}
+}

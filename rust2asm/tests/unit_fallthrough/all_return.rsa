@@ -1,0 +1,14 @@
+fn print_branch(branch: bool) {
+    if branch {
+        println!("true");
+        return;
+    } else {
+        println!("false");
+        return;
+    }
+}
+
+fn main() {
+    print_branch(true);
+    print_branch(false);
+}

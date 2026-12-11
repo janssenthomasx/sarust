@@ -1,0 +1,7 @@
+fn pick_value(branch: bool) -> i32 {
+    if branch { 7 } else { 2 }
+}
+
+fn main() {
+    println!("{} {}", pick_value(true), pick_value(false));
+}

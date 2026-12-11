@@ -1,0 +1,11 @@
+fn score(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+fn main() {
+    let total: i64 = score(4, 3);
+    if total > 5 {
+        println!("{}", total);
+    } else {
+        println!("{}", 0);
+    }
+}
