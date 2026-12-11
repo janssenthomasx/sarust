@@ -1,14 +1,13 @@
 //! Annotation (attribute) classification and erasure (muse 35453, ruling A
-//! from 34651): bookkeeping-class annotations are erased, load-bearing
-//! ones are loudly rejected and recorded for the SLA gap queue; when in
-//! doubt, reject.
+//! from 34651): bookkeeping-class annotations are erased. Load-bearing
+//! ones need an explicit frontend representation; otherwise reject.
 //!
 //! Two layers, mirroring M4's P07/P08 frontend checks:
 //!   1. The parser collects attributes into the AST (items only).
 //!      `parse_source` runs `erase_annotations` before returning, so a
 //!      parse only succeeds once every attribute is classified:
-//!      erasable ones are dropped, anything else errors loudly naming
-//!      the attribute and its position.
+//!      bookkeeping is dropped, supported semantics are retained, and
+//!      unsupported forms name the attribute and its position.
 //!   2. The lowering entry (`lower::emit_sla_crate`) runs
 //!      `assert_no_attrs_items` over every loaded module: the backstop.
 //!      It must never fire for parser-produced files (they are already
@@ -18,23 +17,22 @@
 //! Scope/visibility backstop: no attribute in the erasable whitelist can
 //! change scope or visibility (lint levels, docs, `must_use`,
 //! `deprecated`, `rustfmt::skip`). `derive` is NOT erasable: it
-//! generates code (trait impls) that rust2asm v1 does not emit, so
-//! every `#[derive(...)]` is loudly rejected (cluster 11, muse
-//! 46638). Visibility comes
+//! generates code (trait impls). A single builtin `Default` on a
+//! supported named struct becomes semantic metadata for the frontend;
+//! all other derives are rejected. Visibility comes
 //! only from `pub` tokens (`parse_vis`); the erase pass never touches
 //! `vis`, and the unit tests assert a `pub` item keeps its visibility
 //! after erasure. Everything scope-affecting (`cfg`, `cfg_attr`,
 //! `macro_use`, `path`, `no_implicit_prelude`, ...) is rejected.
 //!
-//! Classification is by attribute class only, not by position: whether
-//! `#[derive]` sits on a struct or (invalidly) on a `fn` does not change
-//! the disposition. Attributes on struct fields, enum variants, fn
-//! parameters and statements cannot affect scope or visibility, so they
-//! are classified at the parse site (same `classify` function) instead
+//! General classification is by attribute class. Only the item walk
+//! may record the narrow `Default` struct form. Attributes on struct
+//! fields, enum variants, fn parameters and statements are classified
+//! at the parse site (same `classify` function) instead
 //! of riding in the AST. Position checking is a known simplification,
 //! recorded in the segment REPORT.md.
 
-use crate::ast::{File, Item};
+use crate::ast::{Expr, File, Item};
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::Tok;
 
@@ -163,30 +161,67 @@ pub fn classify(attr: &Attr) -> RsaResult<()> {
 }
 
 fn classify_derive(attr: &Attr) -> RsaResult<()> {
-    // Cluster 11 (muse 46638): EVERY derive is rejected, builtin
-    // ones included. A derive generates code (a trait impl) that
-    // rust2asm v1 does not emit, so erasing it would silently drop
-    // semantics (the `#[derive(Debug)]` probe: the struct lowers
-    // as a plain struct and the derived impl is gone).
-    // `#[derive(Serialize)]` / `#[derive()]` were already
-    // rejected; this closes the builtin gap.
+    // Outside the supported struct case, do not erase a derive:
+    // silently dropping its generated trait implementation is wrong.
     Err(reject(
         attr,
         "derive generates code (trait impls) that rust2asm v1 does not emit; erasing it would silently drop semantics",
     ))
 }
 
+fn is_default_derive(attr: &Attr) -> bool {
+    attr.path == "derive"
+        && !attr.inner
+        && !attr.args_eq
+        && attr.args.as_deref().is_some_and(|args| {
+            let args = args.trim();
+            args.strip_suffix(',').unwrap_or(args).trim() == "Default"
+        })
+}
+
+/// Defaults for the directly spelled scalar field types of this slice.
+/// The namespace check in lowering must still prove these are primitives.
+pub(crate) fn scalar_default_expr(ty: &str) -> Option<Expr> {
+    match ty {
+        "bool" => Some(Expr::Bool(false)),
+        "i32" | "i64" | "u32" => Some(Expr::Int("0".into())),
+        _ => None,
+    }
+}
+
 /// Erase pass (layer 1): walk every item (recursing into inline mods),
-/// classify each collected attribute, drop the erasable ones, fail loudly
-/// on the rest. `vis` is never touched: erasure cannot change scope or
-/// visibility.
+/// classify each attribute as bookkeeping, supported semantics, or an
+/// error. `vis` is never touched: this cannot change scope or visibility.
 pub fn erase_annotations(file: &mut File) -> RsaResult<()> {
     erase_items(&mut file.items)
 }
 
 fn erase_items(items: &mut [Item]) -> RsaResult<()> {
     for item in items.iter_mut() {
+        if let Item::Struct {
+            fields, tuple, derive_default, attrs, ..
+        } = item
         {
+            for attr in attrs.iter() {
+                if !is_default_derive(attr) {
+                    classify(attr)?;
+                    continue;
+                }
+                if *derive_default {
+                    return Err(reject(attr, "conflicting `Default` derives (rustc E0119)"));
+                }
+                if *tuple || fields.is_empty() {
+                    return Err(reject(attr, "`Default` needs a nonempty named struct in this subset"));
+                }
+                if let Some((field, ty)) = fields.iter().find(|(_, ty)| scalar_default_expr(ty).is_none()) {
+                    return Err(reject(attr, &format!(
+                        "`Default` field '{field}' has type '{ty}'; this subset needs directly spelled `bool`, `i32`, `i64`, or `u32`"
+                    )));
+                }
+                *derive_default = true;
+            }
+            attrs.clear();
+        } else {
             let attrs = item_attrs_mut(item);
             for a in attrs.iter() {
                 classify(a)?;

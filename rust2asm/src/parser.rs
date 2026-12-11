@@ -32,9 +32,8 @@ pub fn parse_source(src: &str) -> RsaResult<File> {
     let toks = lex(src)?;
     let mut p = Parser::new(toks);
     let mut file = p.parse_file()?;
-    // Annotation erasure (muse 35453): classify every collected
-    // attribute now; bookkeeping ones are dropped, load-bearing ones
-    // fail the parse loudly.
+    // Annotation processing (muse 35453): drop bookkeeping metadata,
+    // retain supported semantics, and reject unsupported attributes.
     crate::attr::erase_annotations(&mut file)?;
     Ok(file)
 }
@@ -476,6 +475,7 @@ impl Parser {
                         name,
                         fields,
                         tuple,
+                        derive_default: false,
                         vis,
                         attrs,
                     }))

@@ -1,0 +1,7 @@
+mod settings {
+    pub(crate) fn default() -> i32 { return 41; }
+}
+
+fn main() {
+    println!("{}", settings::default());
+}

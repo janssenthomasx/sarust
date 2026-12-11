@@ -1,0 +1,35 @@
+#[derive(Default)]
+struct Settings {
+    number: i32,
+    enabled: bool,
+    total: i64,
+    cap: u32,
+}
+
+mod nested {
+    #[derive(Default,)]
+    struct Settings {
+        wide: i64,
+        enabled: bool,
+    }
+
+    pub(crate) fn sample() -> i64 {
+        let mut state = Settings::default();
+        if !state.enabled {
+            state.wide = state.wide + 4294967296;
+        }
+        return state.wide;
+    }
+}
+
+mod configured {
+    pub(crate) fn default() -> i32 { return 41; }
+}
+
+fn main() {
+    let mut first = Settings::default();
+    first.number = 9;
+    let second = Settings::default();
+    println!("{} {} {} {} {}", first.number, second.number, second.enabled, second.total, second.cap);
+    println!("{} {}", nested::sample(), configured::default());
+}

@@ -14,8 +14,9 @@
 //!
 //! Annotation erasure (muse 35453): items carry their collected `#[...]`
 //! attributes in `attrs`; the erase pass (`attr::erase_annotations`)
-//! classifies and drops them before lowering, and the lowering entry
-//! asserts none remain.
+//! classifies and consumes them before lowering, and the lowering entry
+//! asserts none remain. Supported load-bearing semantics have explicit
+//! AST metadata rather than being erased as bookkeeping.
 
 use crate::attr::Attr;
 
@@ -89,6 +90,9 @@ pub enum Item {
         /// parenthesized type list; `fields` are then the synthetic
         /// `__tuple_0`, `__tuple_1`, ... names.
         tuple: bool,
+        /// A supported `#[derive(Default)]` request, not a bookkeeping
+        /// attribute. Validate its source types before desugaring calls.
+        derive_default: bool,
         vis: Vis,
         /// Collected `#[...]` attributes (muse 35453); erased before lowering.
         attrs: Vec<Attr>,

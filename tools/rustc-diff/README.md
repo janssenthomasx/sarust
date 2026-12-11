@@ -102,3 +102,19 @@ an implicit return; a value-bearing `if` outside the tail is still outside
 the subset. This does not add general block values, qualified aliases in
 other type positions, deeper paths or imported aliases, or implicit
 aggregate/reference returns.
+
+## Bounded builtin `Default` derive
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_derive_default.py --out /path/to/new-results
+
+`#[derive(Default)]` is supported on a nonempty named struct with directly
+spelled, unshadowed `bool`, `i32`, `i64`, or `u32` fields. A direct zero-argument
+`Type::default()` in a non-generic function in the same module constructs a
+fresh checked struct literal with `false` or zero per field. This is not
+general trait lowering: imported types, trait-qualified calls, generic calls,
+other derives, mixed derive lists, and unproven trait bindings remain out of
+scope. A resolved ordinary function still wins; no derived call is substituted
+when an inherent `impl` is present (inherent lowering remains unsupported).
+The gate distinguishes byte-exact native execution, invalid source, and
+deliberate subset refusals.

@@ -1573,6 +1573,24 @@ impl<'a> MonoState<'a> {
                             Ok(None)
                         }
                         Err(_) => {
+                            // Only an exact local struct's derived
+                            // constructor can use this fallback. Ordinary
+                            // module functions above keep their resolution.
+                            if let Some((name, fields)) = self.cx.local_derived_default(cur, &p) {
+                                if !self.in_progress.is_empty() {
+                                    return Err(RsaError::lower(format!(
+                                        "derived `Default` call '{p}' in a generic function is outside this subset"
+                                    )));
+                                }
+                                if !args.is_empty() {
+                                    return Err(RsaError::lower(format!(
+                                        "derived `Default` call '{p}' takes 0 arguments, found {} (rustc E0061)",
+                                        args.len()
+                                    )));
+                                }
+                                *e = Expr::StructLit { name: name.clone(), fields: fields.to_vec() };
+                                return Ok(Some(name));
+                            }
                             // Unresolved callee: rewrite the arguments
                             // plainly and leave the call for lowering
                             // to reject.
@@ -2030,6 +2048,8 @@ pub(crate) struct Cx {
     /// aliases only in v1; `map_ty` expands them (depth-guarded)
     /// before name resolution.
     type_aliases: HashMap<(Vec<String>, String), String>,
+    /// Checked scalar defaults, keyed by the exact structure declaration.
+    derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
     /// module makes the alias visible as `module::name` elsewhere.
     reexports: HashMap<(Vec<String>, String), AliasTarget>,
@@ -2090,6 +2110,7 @@ impl Cx {
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
             type_aliases: HashMap::new(),
+            derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
             packages: krate
@@ -2257,6 +2278,7 @@ impl Cx {
                 )));
             }
         }
+        cx.register_derived_defaults(krate)?;
         Ok(cx)
     }
 
@@ -2423,21 +2445,7 @@ impl Cx {
         }
         let mut terminal = String::new();
         for name in alias_type_chain(start, &definition.path, self) {
-            // `rsa_std` imports are omitted by the source namespace
-            // walk; a colliding spelling cannot prove a primitive.
-            let ignored_import = definition.items.iter().any(|item| {
-                let Item::Use { path, alias, .. } = item else {
-                    return false;
-                };
-                path.split("::").next() == Some("rsa_std")
-                    && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name.as_str())
-            });
-            let other_binding = match self.resolve_segments(&definition.path, &[&name]) {
-                Ok(SegTarget::Item(m, n)) => self.items[&(m, n)].kind != Kind::Fn,
-                Ok(SegTarget::External(_)) | Err(SegFail::Retry) => false,
-                Ok(SegTarget::Module(_) | SegTarget::PkgModule(..)) | Err(SegFail::Hard(_)) => true,
-            };
-            if ignored_import || other_binding {
+            if self.has_other_source_type_binding(definition, &name) {
                 return Err(reject(&format!(
                     "'{name}' has a non-primitive or ambiguous type binding in this module"
                 )));
@@ -2453,6 +2461,90 @@ impl Cx {
         Err(reject(
             "expected `bool`, `i32`, `i64`, `u32`, or a same-module alias to one of them",
         ))
+    }
+
+    fn has_other_source_type_binding(&self, module: &LoadedModule, name: &str) -> bool {
+        // `rsa_std` imports are omitted by the source namespace walk;
+        // a colliding spelling cannot prove a prelude or primitive type.
+        let ignored_import = module.items.iter().any(|item| {
+            let Item::Use { path, alias, .. } = item else {
+                return false;
+            };
+            path.split("::").next() == Some("rsa_std")
+                && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name)
+        });
+        ignored_import || match self.resolve_segments(&module.path, &[name]) {
+            Ok(SegTarget::Item(m, n)) => self.items[&(m, n)].kind != Kind::Fn,
+            Ok(SegTarget::External(_)) | Err(SegFail::Retry) => false,
+            Ok(SegTarget::Module(_) | SegTarget::PkgModule(..)) | Err(SegFail::Hard(_)) => true,
+        }
+    }
+
+    fn register_derived_defaults(&mut self, krate: &Crate) -> RsaResult<()> {
+        // The frontend has no inherent-method table. An impl (possibly
+        // through a type alias) may override `Type::default()` in Rust;
+        // retain the original resolution and existing impl rejection.
+        if krate.modules.iter().any(|m| m.items.iter().any(|it| matches!(it, Item::Impl { .. }))) {
+            return Ok(());
+        }
+        for m in &krate.modules {
+            for item in &m.items {
+                let Item::Struct { name, fields, tuple, derive_default: true, .. } = item else {
+                    continue;
+                };
+                let error = |why: &str| {
+                    RsaError::lower(format!("cannot derive `Default` for struct '{name}': {why}"))
+                };
+                if *tuple || fields.is_empty() {
+                    return Err(error("expected a nonempty named struct"));
+                }
+                // Imports without Rust trait information cannot establish
+                // the ordinary prelude trait method unambiguously.
+                let opaque_import = m.items.iter().any(|it| match it {
+                    Item::Use { path, .. } => path.split("::").next().is_some_and(|root| {
+                        root == "rsa_std" || self.packages.contains_key(root)
+                    }),
+                    _ => false,
+                });
+                if opaque_import
+                    || self.type_alias(&m.path, "Default").is_some()
+                    || self.has_other_source_type_binding(m, "Default")
+                {
+                    return Err(error("the prelude `Default` binding is not proven in this module"));
+                }
+                let mut seen_fields = HashSet::new();
+                let mut values = Vec::with_capacity(fields.len());
+                for (field, ty) in fields {
+                    if !seen_fields.insert(field) {
+                        return Err(error(&format!("field '{field}' is declared twice (rustc E0124)")));
+                    }
+                    let Some(value) = crate::attr::scalar_default_expr(ty) else {
+                        return Err(error(&format!("field '{field}' has unsupported type '{ty}'")));
+                    };
+                    if self.has_other_source_type_binding(m, ty) {
+                        return Err(error(&format!(
+                            "field '{field}' type '{ty}' is not an unshadowed primitive"
+                        )));
+                    }
+                    values.push((field.clone(), value));
+                }
+                self.derived_defaults.insert((m.path.clone(), name.clone()), values);
+            }
+        }
+        Ok(())
+    }
+
+    fn local_derived_default(&self, cur: &[String], callee: &str) -> Option<(String, &[(String, Expr)])> {
+        let name = callee.strip_suffix("::default")?;
+        if name.contains("::") || self.derived_defaults.is_empty() {
+            return None;
+        }
+        let source = self.source_struct(cur, name)?;
+        if source.module != cur || source.name != name {
+            return None;
+        }
+        let values = self.derived_defaults.get(&(source.module, source.name))?;
+        Some((name.to_string(), values.as_slice()))
     }
 
     /// Register one resolved alias in its module. A `pub` / `pub(crate)`
