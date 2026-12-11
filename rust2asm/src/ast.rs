@@ -364,12 +364,18 @@ pub(crate) fn has_i32_match_patterns(arms: &[MatchArm]) -> bool {
     arms.iter().any(|arm| matches!(arm.pattern, Pattern::I32Literal(_)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IfLetKind {
+    UnitEnum,
+    ScalarOption,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pattern: Pattern,
     /// Source provenance of the first arm of a bounded if-let
     /// statement. The normal Match visitors still see both arms.
-    pub(crate) unit_if_let: bool,
+    pub(crate) if_let: Option<IfLetKind>,
     /// Statements of a `{ ... }` arm body (empty for a single-expr arm).
     pub stmts: Vec<Stmt>,
     /// Optional tail expression of a `{ ... }` arm body, or the whole

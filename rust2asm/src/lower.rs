@@ -48,7 +48,7 @@
 //!   special statement form.
 
 use crate::ast::{
-    AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
+    AssignTarget, EnumVariant, Expr, File, FnItem, IfLetKind, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
     is_format_builtin, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
     scalar_pair_read, scalar_statement_scope_stmts, SCALAR_STATEMENT_SCOPE,
@@ -2067,6 +2067,9 @@ pub(crate) struct Cx {
     type_aliases: HashMap<(Vec<String>, String), String>,
     /// Primitive spellings that are not ambiguous in the source type namespace.
     source_scalars: HashMap<Vec<String>, HashSet<&'static str>>,
+    /// Modules where the three written Option prelude names do not
+    /// resolve to an in-crate item, alias, or external binding.
+    source_option_prelude: HashSet<Vec<String>>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2130,6 +2133,7 @@ impl Cx {
             aliases: HashMap::new(),
             type_aliases: HashMap::new(),
             source_scalars: HashMap::new(),
+            source_option_prelude: HashSet::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -2322,6 +2326,14 @@ impl Cx {
                 })
                 .collect();
             cx.source_scalars.insert(m.path.clone(), names);
+            if ["Option", "Some", "None"].iter().all(|&name| {
+                cx.type_alias(&m.path, name).is_none()
+                    && !ignored_rsa_std_binding(m, name)
+                    && !cx.packages.contains_key(name)
+                    && matches!(cx.resolve_segments(&m.path, &[name]), Err(SegFail::Retry))
+            }) {
+                cx.source_option_prelude.insert(m.path.clone());
+            }
         }
         cx.register_derived_defaults(krate)?;
         Ok(cx)
@@ -3124,6 +3136,10 @@ impl Cx {
 
     pub(crate) fn is_source_scalar(&self, module: &[String], name: &str) -> bool {
         self.source_scalars.get(module).is_some_and(|types| types.contains(name))
+    }
+
+    pub(crate) fn is_source_scalar_option(&self, module: &[String]) -> bool {
+        self.source_option_prelude.contains(module) && self.is_source_scalar(module, "i32")
     }
 
     pub(crate) fn resolve_scalar_callee(
@@ -12553,7 +12569,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                 scrutinee: Box::new(arg),
                 arms: vec![
                     MatchArm {
-                        unit_if_let: false,
+                        if_let: None,
                         pattern: Pattern::Variant {
                             path: "Some".to_string(),
                             bindings: vec!["__fmt_v".to_string()],
@@ -12562,7 +12578,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                         tail: Some(some_tail),
                     },
                     MatchArm {
-                        unit_if_let: false,
+                        if_let: None,
                         pattern: Pattern::Variant {
                             path: "None".to_string(),
                             bindings: vec![],
@@ -12594,7 +12610,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                 scrutinee: Box::new(arg),
                 arms: vec![
                     MatchArm {
-                        unit_if_let: false,
+                        if_let: None,
                         pattern: Pattern::Variant {
                             path: "Ok".to_string(),
                             bindings: vec!["__fmt_v".to_string()],
@@ -12603,7 +12619,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                         tail: Some(ok_tail),
                     },
                     MatchArm {
-                        unit_if_let: false,
+                        if_let: None,
                         pattern: Pattern::Variant {
                             path: "Err".to_string(),
                             bindings: vec!["__fmt_e".to_string()],
@@ -12788,11 +12804,32 @@ fn desugar_fmt_expr(
         Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, names, &mut scope.clone(), cur, cx)?,
         Expr::Match { scrutinee, arms } => {
             desugar_fmt_expr(scrutinee, fname, names, scope, cur, cx)?;
+            let scalar_option = arms.first().is_some_and(|a| a.if_let == Some(IfLetKind::ScalarOption));
             for arm in arms {
                 let mut arm_scope = scope.clone();
                 if let Pattern::Variant { bindings, .. } = &arm.pattern {
                     for binding in bindings {
                         arm_scope.bind(binding, None);
+                    }
+                }
+                if scalar_option {
+                    for stmt in &arm.stmts {
+                        if let Stmt::Expr(Expr::BuiltinPrint { args, .. }) = stmt {
+                            let Some(Expr::Str(fmt)) = args.first() else {
+                                return Err(RsaError::lower("invalid scalar Option if let format"));
+                            };
+                            if parse_fmt(fmt, fname)?.iter().any(|seg| match seg {
+                                FmtSeg::Hole { arg, spec, .. } => !matches!(arg, FmtArgRef::Implicit) || !spec.is_plain(),
+                                FmtSeg::Lit(_) => false,
+                            }) {
+                                // No implicit capture of an original
+                                // spelling that was renamed in this arm,
+                                // or introduced argument-order temporaries.
+                                return Err(RsaError::lower(
+                                    "scalar Option if let supports only plain implicit positional println! formats",
+                                ));
+                            }
+                        }
                     }
                 }
                 desugar_fmt_stmts(&mut arm.stmts, fname, names, &mut arm_scope, cur, cx)?;
@@ -15206,7 +15243,7 @@ fn expand_wildcard_arms(
     if has_i32_match_patterns(arms) {
         return Err(RsaError::lower("integer literal match is only supported as a statement"));
     }
-    if arms.first().is_some_and(|arm| arm.unit_if_let) {
+    if arms.first().is_some_and(|arm| arm.if_let == Some(IfLetKind::UnitEnum)) {
         let [matched, otherwise] = arms else {
             return Err(RsaError::lower("invalid checked if-let arms"));
         };
@@ -15227,7 +15264,7 @@ fn expand_wildcard_arms(
             // Expand with variants of the actual enum, not the
             // built-in Option/Result rule for bare names.
             expanded.push(MatchArm {
-                unit_if_let: false,
+                if_let: None,
                 pattern: Pattern::Variant {
                     path: format!("{ty}::{name}"),
                     bindings: Vec::new(),
@@ -15341,7 +15378,7 @@ fn expand_wildcard_arms(
             })
             .collect();
         out.push(MatchArm {
-            unit_if_let: false,
+            if_let: None,
             pattern: Pattern::Variant { path, bindings },
             stmts: wild.stmts.clone(),
             tail: wild.tail.clone(),

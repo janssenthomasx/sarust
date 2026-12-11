@@ -19,7 +19,7 @@
 
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
-    EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
+    EnumVariant, Expr, File, FnItem, GenericParam, IfLetKind, Item, MatchArm, Param, Pattern, Stmt,
     SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_PAIR_READ, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH,
     TYPED_SCALAR_BLOCK,
     TYPED_SCALAR_IF, Vis,
@@ -48,6 +48,7 @@ pub struct Parser {
     pos: usize,
     scalar_block_names: Option<HashSet<String>>,
     next_scalar_block_local: usize,
+    allow_scalar_option_if_let: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -122,7 +123,13 @@ const COMPOUND_OPS: &[(&str, &str)] = &[
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Self { toks, pos: 0, scalar_block_names: None, next_scalar_block_local: 0 }
+        Self {
+            toks,
+            pos: 0,
+            scalar_block_names: None,
+            next_scalar_block_local: 0,
+            allow_scalar_option_if_let: false,
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -830,7 +837,12 @@ impl Parser {
         } else {
             TailMode::None
         };
-        let block = self.parse_statement_block(tail)?;
+        // A generic source parameter can shadow the written primitive
+        // or Option even if a later instantiation has a scalar type.
+        let previous = std::mem::replace(&mut self.allow_scalar_option_if_let, generics.is_empty());
+        let block = self.parse_statement_block(tail);
+        self.allow_scalar_option_if_let = previous;
+        let block = block?;
         let closed_dead_tail = generics.is_empty()
             && block.first_bare_return.is_some_and(|(stmt, after_return)| {
                 let suffix = &block.stmts[stmt + 1..];
@@ -1271,7 +1283,7 @@ impl Parser {
         if self.at_ident("if")
             && matches!(self.toks.get(self.pos + 1), Some(Token { tok: Tok::Ident(w), .. }) if w == "let")
         {
-            let e = self.parse_unit_if_let_stmt()?;
+            let e = self.parse_if_let_stmt()?;
             self.eat_punct(";");
             return Ok(Stmt::Expr(e));
         }
@@ -2222,7 +2234,7 @@ impl Parser {
         }
     }
 
-    fn parse_unit_if_let_stmt(&mut self) -> RsaResult<Expr> {
+    fn parse_if_let_stmt(&mut self) -> RsaResult<Expr> {
         self.next(); // if
         self.next(); // let
         let start = self.peek().clone();
@@ -2232,15 +2244,35 @@ impl Parser {
             path.push_str("::");
             path.push_str(&part);
         }
-        if !path.contains("::") || !self.eat_punct("=") {
+        let mut payload = None;
+        let kind = if path == "Some" && self.eat_punct("(") {
+            let binder = self.peek().clone();
+            let (name, _, _) = self.expect_ident()?;
+            if name != "_" && !ordinary_scalar_binding(&name) {
+                return Err(self.err(&binder, "Some pattern needs one ordinary immutable local or `_`"));
+            }
+            self.eat_punct(",");
+            self.expect_punct(")")?;
+            payload = Some(name);
+            IfLetKind::ScalarOption
+        } else if path == "None" && self.at_punct("=") {
+            IfLetKind::ScalarOption
+        } else if path.contains("::") && self.at_punct("=") {
+            IfLetKind::UnitEnum
+        } else {
             return Err(self.err(&start, "if let statement needs a qualified unit variant without bindings"));
+        };
+        if kind == IfLetKind::ScalarOption && !self.allow_scalar_option_if_let {
+            return Err(self.err(&start, "scalar Option if let needs a non-generic function"));
         }
+        self.expect_punct("=")?;
         let scrutinee = self.parse_before_block()?;
         if !matches!(&scrutinee, Expr::Path(n) if n != "_" && !n.contains("::")) {
             return Err(self.err(self.peek(), "if let statement needs a bare enum local"));
         }
-        let matched = self.parse_unit_if_let_arm()?;
-        let otherwise = if self.eat_ident("else") {
+        let body_start = self.pos;
+        let mut matched = self.parse_unit_if_let_arm()?;
+        let mut otherwise = if self.eat_ident("else") {
             if !self.at_punct("{") {
                 return Err(self.err(self.peek(), "if let statement needs a brace-delimited else block"));
             }
@@ -2248,23 +2280,75 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let mut bindings = Vec::new();
+        let mut fallback = Pattern::Wildcard;
+        if kind == IfLetKind::ScalarOption {
+            // The general wildcard expansion uses a fixed temporary
+            // and knows only the variant spelling. Here the complement
+            // is an explicit Option variant, with a hygienic unused
+            // payload when needed. No source variable comes from it.
+            let mut matched_scope = HashMap::new();
+            fallback = if let Some(payload) = payload {
+                let fresh = self.fresh_scalar_block_local(&payload);
+                if payload != "_" {
+                    matched_scope.insert(payload, fresh.clone());
+                }
+                bindings.push(fresh);
+                Pattern::Variant { path: "None".into(), bindings: Vec::new() }
+            } else {
+                Pattern::Variant {
+                    path: "Some".into(),
+                    bindings: vec![self.fresh_scalar_block_local("_")],
+                }
+            };
+            if self.toks[body_start..self.pos].windows(3).any(|tokens| {
+                matches!(&tokens[0].tok, Tok::Punct(p) if p == "::")
+                    && matches!(&tokens[1].tok, Tok::Ident(p) if p == "println")
+                    && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
+            }) {
+                return Err(self.err(&start, "scalar Option if let needs unqualified println!"));
+            }
+            self.prepare_scalar_option_arm(&mut matched, matched_scope, &start)?;
+            self.prepare_scalar_option_arm(&mut otherwise, HashMap::new(), &start)?;
+        }
         Ok(Expr::Match {
             scrutinee: Box::new(scrutinee),
             arms: vec![
                 MatchArm {
-                    pattern: Pattern::Variant { path, bindings: Vec::new() },
-                    unit_if_let: true,
+                    pattern: Pattern::Variant { path, bindings },
+                    if_let: Some(kind),
                     stmts: matched,
                     tail: None,
                 },
                 MatchArm {
-                    pattern: Pattern::Wildcard,
-                    unit_if_let: false,
+                    pattern: fallback,
+                    if_let: None,
                     stmts: otherwise,
                     tail: None,
                 },
             ],
         })
+    }
+
+    fn prepare_scalar_option_arm(
+        &mut self, body: &mut [Stmt], mut scope: HashMap<String, String>, start: &Token,
+    ) -> RsaResult<()> {
+        for stmt in body {
+            match stmt {
+                Stmt::Let { .. } => self.prepare_scalar_block_binding(stmt, &mut scope, start)?,
+                Stmt::Expr(Expr::BuiltinPrint { name, args })
+                    if name == "println" && matches!(args.first(), Some(Expr::Str(_))) =>
+                {
+                    for arg in &mut args[1..] {
+                        if !matches!(arg, Expr::Str(_)) && !scalar_block_atom(arg, &scope, false) {
+                            return Err(self.err(start, "scalar Option if let print needs scalar atoms"));
+                        }
+                    }
+                }
+                _ => return Err(self.err(start, "scalar Option if let arms need checked scalar lets or println! statements")),
+            }
+        }
+        Ok(())
     }
 
     fn parse_unit_if_let_arm(&mut self) -> RsaResult<Vec<Stmt>> {
@@ -2373,7 +2457,7 @@ impl Parser {
             };
             arms.push(MatchArm {
                 pattern,
-                unit_if_let: false,
+                if_let: None,
                 stmts,
                 tail,
             });

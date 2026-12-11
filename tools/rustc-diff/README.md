@@ -532,3 +532,29 @@ Boolean operand is distinct from parenthesizing the bare block itself.
 Unproved or owned operands, inferred/mutable locals, ordinary block
 side statements, grouping just the RHS block, and discarded operator
 statements do not gain support here.
+
+## Statement if-let for prelude Option<i32>
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_option_if_let.py --out /path/to/new-results
+
+In a non-generic function, a statement such as
+`if let Some(number) = value { println!("{}", number); }` can inspect an
+immutable local declared as `Option<i32>`, directly initialized with the
+unshadowed prelude `None` or `Some` and a checked i32 literal, local, or
+known zero-argument scalar call. A statement `if let None = value` or
+`if let Some(_) = value` and a brace-delimited `else` are also supported.
+The scrutinee is read once using the existing Option match representation.
+Both branches are checked, and only the selected branch runs. A payload
+or scalar arm local shadows outer bindings only in its own lexical scope.
+The invisible binding in the `None` pattern's complement cannot capture
+an outer variable with the same spelling.
+
+The arm subset is empty statements, already checked immutable explicitly
+typed scalar lets, and unqualified `println!` statements with literal
+formats and simple implicit positional arguments. This does not extend
+general patterns, inferred or mutable Option locals, Option parameters,
+aliases or qualified variants, owned payloads or borrowing, computed or
+value-position if-let, named/advanced formatting in these arms, or a general
+assignment/return/control-flow body. Rust-valid subset refusals are reported
+separately from invalid source and from real full-chain parity.

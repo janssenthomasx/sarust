@@ -87,7 +87,7 @@ use crate::ast::{
     scalar_pair_read, scalar_statement_scope_stmts,
     stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
-    AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
+    AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
@@ -519,6 +519,9 @@ struct LocalType {
     initialized: bool,
     inclusive_index: bool,
     unit_enum: Option<(Vec<String>, String)>,
+    /// An immutable local with an exact written prelude Option<i32>
+    /// annotation and a checked direct Some/None initializer.
+    scalar_option_i32: bool,
 }
 
 pub(crate) struct TyCk<'a> {
@@ -575,7 +578,9 @@ impl<'a> TyCk<'a> {
 
     fn declare_binding(&mut self, name: String, ty: Ty, mutable: bool, initialized: bool) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, LocalType { ty, mutable, initialized, inclusive_index: false, unit_enum: None });
+            top.insert(name, LocalType {
+                ty, mutable, initialized, inclusive_index: false, unit_enum: None, scalar_option_i32: false,
+            });
         }
     }
 
@@ -605,6 +610,31 @@ impl<'a> TyCk<'a> {
             }
         }
         Some(source.identity)
+    }
+
+    fn scalar_option_i32_initializer(&self, annotation: Option<&str>, init: &Expr) -> bool {
+        if !annotation.is_some_and(|ty| ty.split_whitespace().eq(["Option", "<", "i32", ">"]))
+            || !self.cx.is_source_scalar_option(self.cur)
+        {
+            return false;
+        }
+        // Recognize source constructors, not just inferred Option<T>
+        // strings. A value binding with the same spelling must not be
+        // treated as a prelude constructor by this check.
+        match init {
+            Expr::Path(p) if p == "None" => self.binding(p).is_none(),
+            Expr::Call { func, args, ty_args } if ty_args.is_empty()
+                && matches!(func.as_ref(), Expr::Path(p) if p == "Some" && self.binding(p).is_none()) =>
+            {
+                let [payload] = args.as_slice() else {
+                    return false;
+                };
+                self.scalar_block_operand(payload).is_ok_and(|actual| {
+                    self.check_scalar_operand(payload, &actual, &Ty::Int("i32")).is_ok()
+                })
+            }
+            _ => false,
+        }
     }
 
     fn binding(&self, name: &str) -> Option<&LocalType> {
@@ -1897,6 +1927,8 @@ impl<'a> TyCk<'a> {
                         let unit_enum = if *mutable { None } else {
                             self.unit_enum_initializer(e, ty.as_deref())
                         };
+                        let scalar_option_i32 = !*mutable
+                            && self.scalar_option_i32_initializer(ty.as_deref(), e);
                         match ty {
                             Some(t) => {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
@@ -1925,6 +1957,9 @@ impl<'a> TyCk<'a> {
                             }
                         }
                         self.set_unit_enum(name, unit_enum);
+                        if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
+                            local.scalar_option_i32 = scalar_option_i32;
+                        }
                         // Cluster 4: record whether this binding
                         // holds the constant zero (for `/` / `%`).
                         // The initializer refers to the OUTER binding
@@ -2382,6 +2417,82 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
+    fn check_scalar_option_if_let(&self, scrutinee: &Expr, arms: &[MatchArm]) -> RsaResult<()> {
+        if !self.cx.is_source_scalar_option(self.cur)
+            || ["Some", "None"].iter().any(|p| self.binding(p).is_some())
+        {
+            return Err(self.err(concat!(
+                "if let needs either a qualified unit variant or the unshadowed prelude Option<i32> ",
+                "and Some/None constructors"
+            ).into()));
+        }
+        let Expr::Path(name) = scrutinee else {
+            return Err(self.err("scalar Option if let needs a bare local".into()));
+        };
+        if !self.binding(name).is_some_and(|local| local.scalar_option_i32)
+            || !self.cx.is_scalar_pair_binding(self.cur, name)
+        {
+            return Err(self.err(concat!(
+                "scalar Option if let needs an explicitly typed immutable local ",
+                "initialized by prelude Some(i32) or None"
+            ).into()));
+        }
+        let [matched, fallback] = arms else {
+            return Err(self.err("invalid scalar Option if let arms".into()));
+        };
+        let variant = |arm: &MatchArm| match (&arm.pattern, &arm.tail) {
+            (Pattern::Variant { path, bindings }, None) if path == "Some" && bindings.len() == 1 => Some(true),
+            (Pattern::Variant { path, bindings }, None) if path == "None" && bindings.is_empty() => Some(false),
+            _ => None,
+        };
+        if !matches!((variant(matched), variant(fallback)), (Some(true), Some(false)) | (Some(false), Some(true))) {
+            return Err(self.err("invalid scalar Option if let variants".into()));
+        }
+        for arm in arms {
+            if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                for fresh in bindings {
+                    let source = scalar_block_binding_source(fresh)
+                        .ok_or_else(|| self.err("invalid hygienic Option binding".into()))?;
+                    if source != "_" && !self.cx.is_scalar_pair_binding(self.cur, source) {
+                        return Err(self.err(format!("Option binding `{source}` conflicts with a source item")));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_scalar_option_arm(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { .. } => self.check_scalar_block_binding(stmt)?,
+                Stmt::Expr(print @ Expr::BuiltinPrint { name, args }) if name == "println" => {
+                    // The formatter proved plain ordered positional
+                    // holes before rewriting. Inspect the retained
+                    // source operands with the real arm's lexical scope.
+                    let [Expr::Str(_), Expr::BuiltinPrint { name, args: fields }] = args.as_slice()
+                        else { return Err(self.err("invalid checked Option println!".into())); };
+                    let [Expr::Str(_), operands @ ..] = fields.as_slice()
+                        else { return Err(self.err("invalid checked Option println! format".into())); };
+                    if name != "format" {
+                        return Err(self.err("invalid checked Option println! format".into()));
+                    }
+                    for operand in operands {
+                        if !matches!(operand, Expr::Str(_)) {
+                            let actual = self.scalar_block_operand(operand)?;
+                            if matches!(actual, Ty::IntLit { .. }) {
+                                self.check_scalar_operand(operand, &actual, &Ty::Int("i32"))?;
+                            }
+                        }
+                    }
+                    self.walk_expr(print)?;
+                }
+                _ => return Err(self.err("invalid checked scalar Option if let statement".into())),
+            }
+        }
+        Ok(())
+    }
+
     fn walk_match(
         &mut self,
         scrutinee: &Expr,
@@ -2389,8 +2500,11 @@ impl<'a> TyCk<'a> {
         value_match: bool,
     ) -> RsaResult<()> {
         self.walk_expr(scrutinee)?;
-        if arms.first().is_some_and(|arm| arm.unit_if_let) {
-            self.check_unit_if_let(scrutinee, arms)?;
+        let if_let = arms.first().and_then(|arm| arm.if_let);
+        match if_let {
+            Some(IfLetKind::UnitEnum) => self.check_unit_if_let(scrutinee, arms)?,
+            Some(IfLetKind::ScalarOption) => self.check_scalar_option_if_let(scrutinee, arms)?,
+            None => {}
         }
         let st = self.infer(scrutinee);
         let integer_match = has_i32_match_patterns(arms);
@@ -2426,7 +2540,11 @@ impl<'a> TyCk<'a> {
                     }
                 }
             }
-            self.walk_stmt_list(&arm.stmts, integer_match && !value_match)?;
+            if if_let == Some(IfLetKind::ScalarOption) {
+                self.check_scalar_option_arm(&arm.stmts)?;
+            } else {
+                self.walk_stmt_list(&arm.stmts, integer_match && !value_match)?;
+            }
             if let Some(t) = &arm.tail {
                 self.walk_expr(t)?;
             }
