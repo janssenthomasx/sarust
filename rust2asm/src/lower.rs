@@ -14806,7 +14806,7 @@ mod tests {
         let sla = emit(
             "fn main() -> i32 { let mut x: i32 = 2147483647; let k = 1; x = x + k; println!(\"{}\", x); return 0; }",
         );
-        assert!(sla.contains("(((x + k) << 32) >> 32)"), "{sla}");
+        assert!(sla.contains("((((x + k) as i64) << 32) >> 32)"), "{sla}");
     }
 
     // Cluster 7: `as u32` masks, `as u64` is unchanged.
@@ -14827,7 +14827,7 @@ mod tests {
         );
         assert!(sla.contains("fn rsa_div_raw_i32(a: i64, b: i64) -> i64"), "{sla}");
         assert!(sla.contains("panic(1804)"), "{sla}");
-        assert!(sla.contains("((rsa_div_raw_i32(a, b) << 32) >> 32)"), "{sla}");
+        assert!(sla.contains("(((rsa_div_raw_i32(a, b) as i64) << 32) >> 32)"), "{sla}");
         assert!(!sla.contains("return (a / b);"), "{sla}");
     }
 
@@ -15064,7 +15064,7 @@ mod tests {
         assert!(sla.contains("if (n <= 1) {"), "{sla}");
         // Cluster 7: the i32 `*` (and the inner `n - 1`) wrap to 32 bits.
         assert!(
-            sla.contains("return (((n * fact((((n - 1) << 32) >> 32))) << 32) >> 32);"),
+            sla.contains("return ((((n * fact(((((n - 1) as i64) << 32) >> 32))) as i64) << 32) >> 32);"),
             "{sla}"
         );
         assert!(sla.contains("println(\"{}\", format(\"fact(10)={}\", f));"), "{sla}");
@@ -15113,7 +15113,7 @@ mod tests {
             "struct Point { x: i32, y: i32 }\nfn bump(p: Point) -> Point { return Point { x: p.x + 1, y: p.y }; }\nfn main() -> i32 { let p = Point { x: 7, y: 2 }; println!(\"a={} b={}\", p.x, p.y); return 0; }",
         );
         assert!(sla.contains("struct Point {"), "{sla}");
-        assert!(sla.contains("Point { x: (((p.x + 1) << 32) >> 32), y: p.y }"), "{sla}");
+        assert!(sla.contains("Point { x: ((((p.x + 1) as i64) << 32) >> 32), y: p.y }"), "{sla}");
         assert!(sla.contains("Point { x: 7, y: 2 }"), "{sla}");
         assert!(sla.contains("println(\"{}\", format(\"a={} b={}\", p.x, p.y));"), "{sla}");
     }
@@ -15138,7 +15138,7 @@ mod tests {
         assert!(sla.contains("@import \"sa_std/core/result.sa\""), "{sla}");
         assert!(sla.contains("fn halve(x: i32) -> Result<i32, i32>"), "{sla}");
         assert!(sla.contains("Ok(v) => { v },"), "{sla}");
-        assert!(sla.contains("Err(e) => { (((0 - e) << 32) >> 32) },"), "{sla}");
+        assert!(sla.contains("Err(e) => { ((((0 - e) as i64) << 32) >> 32) },"), "{sla}");
     }
 
     #[test]
@@ -16929,7 +16929,7 @@ mod tests {
             "fn main() -> i32 { let s = (40 + 2).to_string(); println!(\"{}\", s); return 0; }",
         );
         // Cluster 7: the i32 literal add wraps to 32 bits (value unchanged).
-        assert!(sla.contains("let s = format(\"{}\", (((40 + 2) << 32) >> 32));"), "{sla}");
+        assert!(sla.contains("let s = format(\"{}\", ((((40 + 2) as i64) << 32) >> 32));"), "{sla}");
     }
 
     #[test]

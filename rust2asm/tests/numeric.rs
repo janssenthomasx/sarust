@@ -45,8 +45,14 @@ fn emit(src: &str) -> Result<String, String> {
 #[test]
 fn reassignment_does_not_drop_division_or_remainder_guards() {
     for (src, helper) in [
-        (include_str!("numeric/rebound_zero_divisor.rsa"), "rsa_div_raw_i32"),
-        (include_str!("numeric/rebound_zero_remainder.rsa"), "rsa_rem_raw_i32"),
+        (
+            include_str!("numeric/rebound_zero_divisor.rsa"),
+            "rsa_div_raw_i32",
+        ),
+        (
+            include_str!("numeric/rebound_zero_remainder.rsa"),
+            "rsa_rem_raw_i32",
+        ),
     ] {
         let sla = emit(src).unwrap();
         assert!(
@@ -67,5 +73,8 @@ fn runtime_shift_count_uses_value_width_not_count_width() {
 #[test]
 fn statically_invalid_literal_shift_is_rejected() {
     let reason = emit(include_str!("numeric/literal_shift_overflow.rsa")).unwrap_err();
-    assert!(reason.contains("literal shift count 32 out of range"), "{reason}");
+    assert!(
+        reason.contains("literal shift count 32 out of range"),
+        "{reason}"
+    );
 }

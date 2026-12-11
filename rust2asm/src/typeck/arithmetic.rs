@@ -6,16 +6,20 @@
 //! position can constrain an unsuffixed integer. Missing proof never
 //! enables an unguarded division/remainder.
 
-use super::{Ty, TyCk, parse_int_lit, parse_ty_str};
+use super::{parse_int_lit, parse_ty_str, Ty, TyCk};
 use crate::ast::{AssignTarget, Expr, FnItem, Pattern, Stmt};
 use crate::error::{RsaError, RsaResult};
-use crate::lower::{Cx, int_ty_info};
+use crate::lower::{int_ty_info, Cx};
 
 type Int = &'static str;
 
 pub(crate) fn desugar(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> RsaResult<()> {
     let mut types = TyCk::new(f, cur, cx);
-    Arithmetic { types: &mut types, fname }.list(&mut f.body, None)
+    Arithmetic {
+        types: &mut types,
+        fname,
+    }
+    .list(&mut f.body, None)
 }
 
 struct Arithmetic<'a, 'ctx> {
@@ -29,11 +33,12 @@ impl Arithmetic<'_, '_> {
         for (i, stmt) in stmts.iter_mut().enumerate() {
             match stmt {
                 Stmt::Let { name, ty, init, .. } => {
-                    let annotation = ty.as_ref().map(|t| {
-                        parse_ty_str(t, self.types.cur, self.types.cx)
-                    });
+                    let annotation = ty
+                        .as_ref()
+                        .map(|t| parse_ty_str(t, self.types.cur, self.types.cx));
                     let binding = annotation.clone().unwrap_or_else(|| {
-                        init.as_ref().map_or(Ty::Unknown, |expr| self.types.infer(expr))
+                        init.as_ref()
+                            .map_or(Ty::Unknown, |expr| self.types.infer(expr))
                     });
                     if let Some(expr) = init {
                         self.expr(expr, annotation.as_ref().and_then(concrete))?;
@@ -76,12 +81,19 @@ impl Arithmetic<'_, '_> {
     }
 
     fn call_params(&self, callee: &Expr) -> Vec<Option<Int>> {
-        let Expr::Path(path) = callee else { return Vec::new() };
+        let Expr::Path(path) = callee else {
+            return Vec::new();
+        };
         let cur = self.types.cur;
         let cx = self.types.cx;
-        let Some((params, _)) = cx.fn_sig(cur, path) else { return Vec::new() };
+        let Some((params, _)) = cx.fn_sig(cur, path) else {
+            return Vec::new();
+        };
         let module = cx.item_module(cur, path).unwrap_or_else(|| cur.to_vec());
-        params.iter().map(|ty| concrete(&parse_ty_str(ty, &module, cx))).collect()
+        params
+            .iter()
+            .map(|ty| concrete(&parse_ty_str(ty, &module, cx)))
+            .collect()
     }
 
     fn expr(&mut self, expr: &mut Expr, expected: Option<Int>) -> RsaResult<()> {
@@ -119,7 +131,9 @@ impl Arithmetic<'_, '_> {
                 self.expr(l, ty)?;
                 self.expr(r, if shift { concrete(&rt) } else { ty })?;
                 if matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "<<" | ">>") {
-                    let Expr::Binary(op, l, r) = take(expr) else { unreachable!() };
+                    let Expr::Binary(op, l, r) = take(expr) else {
+                        unreachable!()
+                    };
                     *expr = binary(op, *l, *r, ty);
                 }
             }
@@ -128,7 +142,9 @@ impl Arithmetic<'_, '_> {
                 self.expr(inner, ty)?;
                 if let Some((signed, bits)) = ty.and_then(int_ty_info) {
                     if op == "!" || op == "-" {
-                        let Expr::Unary(op, x) = take(expr) else { unreachable!() };
+                        let Expr::Unary(op, x) = take(expr) else {
+                            unreachable!()
+                        };
                         *expr = if op == "!" {
                             // Two's complement: ~x = -1 - x. For unsigned
                             // widths below 64, use their all-ones value.
@@ -151,7 +167,10 @@ impl Arithmetic<'_, '_> {
                 let source = self.types.infer(inner);
                 let target_type = parse_ty_str(target, self.types.cur, self.types.cx);
                 self.expr(inner, None)?;
-                if matches!(source, Ty::Int(_) | Ty::IntLit { .. } | Ty::Char | Ty::Bool | Ty::Unknown) {
+                if matches!(
+                    source,
+                    Ty::Int(_) | Ty::IntLit { .. } | Ty::Char | Ty::Bool | Ty::Unknown
+                ) {
                     if let Some((signed, bits)) = concrete(&target_type).and_then(int_ty_info) {
                         if bits < 64 {
                             let original = take(inner);
@@ -182,8 +201,10 @@ impl Arithmetic<'_, '_> {
                 self.expr(l, ty)?;
                 self.expr(r, ty)?;
             }
-            Expr::Deref(x) | Expr::Ref { inner: x, .. } | Expr::Field { recv: x, .. } |
-            Expr::Try(x) => self.expr(x, None)?,
+            Expr::Deref(x)
+            | Expr::Ref { inner: x, .. }
+            | Expr::Field { recv: x, .. }
+            | Expr::Try(x) => self.expr(x, None)?,
             Expr::Block(stmts) => self.block(stmts, expected)?,
             Expr::If { cond, then, els } => {
                 self.expr(cond, None)?;
@@ -213,9 +234,15 @@ impl Arithmetic<'_, '_> {
                     self.types.push_scope();
                     if let Pattern::Variant { path, bindings } = &arm.pattern {
                         let variant = path.rsplit("::").next().unwrap_or(path);
-                        let payload = self.types.variant_payload(&source, variant).unwrap_or_default();
+                        let payload = self
+                            .types
+                            .variant_payload(&source, variant)
+                            .unwrap_or_default();
                         for (i, name) in bindings.iter().enumerate() {
-                            self.types.declare(name.clone(), payload.get(i).cloned().unwrap_or(Ty::Unknown));
+                            self.types.declare(
+                                name.clone(),
+                                payload.get(i).cloned().unwrap_or(Ty::Unknown),
+                            );
                         }
                     }
                     self.list(&mut arm.stmts, None)?;
@@ -226,11 +253,18 @@ impl Arithmetic<'_, '_> {
                 }
             }
             Expr::StructLit { name, fields } => {
-                let decl = self.types.cx.struct_fields(self.types.cur, name).unwrap_or_default();
+                let decl = self
+                    .types
+                    .cx
+                    .struct_fields(self.types.cur, name)
+                    .unwrap_or_default();
                 for (field, value) in fields {
-                    let ty = decl.iter().find(|(name, _)| name == field).and_then(|(_, t)| {
-                        concrete(&parse_ty_str(t, self.types.cur, self.types.cx))
-                    });
+                    let ty = decl
+                        .iter()
+                        .find(|(name, _)| name == field)
+                        .and_then(|(_, t)| {
+                            concrete(&parse_ty_str(t, self.types.cur, self.types.cx))
+                        });
                     self.expr(value, ty)?;
                 }
             }
@@ -298,8 +332,12 @@ fn wrap(v: Expr, signed: bool, bits: u32) -> Expr {
     if bits >= 64 {
         v
     } else if signed {
+        // Both SLA implementations must shift a 64-bit value. Zig SLA
+        // can retain i32 from the source operation; shifting that by 32
+        // before widening produces zero instead of the desired sign bits.
+        let widened = Expr::Cast(Box::new(v), "i64".to_string());
         let shift = int(u64::from(64 - bits));
-        bin(">>", bin("<<", v, shift.clone()), shift)
+        bin(">>", bin("<<", widened, shift.clone()), shift)
     } else {
         bin("&", v, int((1u64 << bits) - 1))
     }
@@ -326,7 +364,11 @@ fn binary(op: String, l: Expr, r: Expr, ty: Option<Int>) -> Expr {
             // Narrow unsigned values are nonnegative in i64, so the signed
             // helper computes exact division. Only the full u64 domain
             // requires the unsigned helper.
-            let base = if op == "/" { "rsa_div_raw" } else { "rsa_rem_raw" };
+            let base = if op == "/" {
+                "rsa_div_raw"
+            } else {
+                "rsa_rem_raw"
+            };
             let helper = if !signed && bits == 64 {
                 format!("{base}_u")
             } else {
