@@ -1034,7 +1034,7 @@ impl Parser {
         let mut has_unit_call_tail = false;
         let mut first_bare_return = None;
         let mut follows_direct_return = false;
-        let mut follows_scalar_exit = false;
+        let mut follows_checked_exit = false;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -1059,12 +1059,17 @@ impl Parser {
                 matches!(tail, TailMode::Unit | TailMode::UnitWithStatementScope)
                     .then_some(&mut has_unit_call_tail),
                 tail == TailMode::ScalarWithBlock,
-                tail == TailMode::ScalarWithBlock && !follows_scalar_exit,
+                tail == TailMode::ScalarWithBlock && !follows_checked_exit,
                 tail == TailMode::UnitWithStatementScope && !follows_direct_return,
             )?;
+            if has_unit_call_tail && follows_checked_exit
+                && matches!(&stmt, Stmt::Return(Some(Expr::Call { args, .. })) if !args.is_empty())
+            {
+                return Err(self.err(&t, "scalar unit call tail after a definite exit is outside this slice"));
+            }
             follows_direct_return |= matches!(stmt, Stmt::Return(_));
-            if tail == TailMode::ScalarWithBlock {
-                follows_scalar_exit |= follows_direct_return
+            if matches!(tail, TailMode::ScalarWithBlock | TailMode::UnitWithStatementScope) {
+                follows_checked_exit |= follows_direct_return
                     || matches!(&stmt, Stmt::Expr(e) if expr_exits_fn(e));
             }
             if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
@@ -1373,9 +1378,18 @@ impl Parser {
                     }
                     Expr::Call { func, ty_args, args }
                         if matches!(func.as_ref(), Expr::Path(_))
-                            && args.is_empty()
-                            && ty_args.is_empty() =>
+                            && ty_args.is_empty()
+                            && (args.is_empty() || (self.non_generic_function && args.len() <= 2)) =>
                     {
+                        // Mark only a direct, written call. Check the
+                        // original argument shape before any generic
+                        // rewriting can erase explicit type arguments.
+                        let no_locals_to_rename = HashMap::new();
+                        for arg in args {
+                            if self.rewrite_scalar_block_value(&mut arg.clone(), &no_locals_to_rename, &t).is_err() {
+                                return Err(self.err(&t, "scalar unit call tail arguments need checked scalar operands"));
+                            }
+                        }
                         *unit_call_tail = true;
                         return Ok(Stmt::Return(Some(e)));
                     }

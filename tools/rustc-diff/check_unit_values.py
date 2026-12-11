@@ -37,8 +37,6 @@ REJECT = (
      b"E0433", b"a returned `println!` must be unqualified"),
 )
 SUBSET = (
-    ("call_with_arguments", 'fn show(n: i32) { println!("{}", n); } fn main() { show(7) }',
-     b"unsupported tail expression"),
     ("qualified_builtin", 'fn main() { std::println!("valid Rust") }',
      b"a returned `println!` must be unqualified"),
     ("general_value_block", 'fn main() { { println!("valid Rust"); () } }',
@@ -59,6 +57,9 @@ def main():
     tools = (tool("RUSTC", "rustc"), tool("R2A", "rust2asm"),
              tool("SLA_BIN", "sla"), tool("SA_EXE", "sa"))
     cases = [(name, (fixtures / (name + ".rsa")).read_bytes(), None, None) for name in NATIVE]
+    # Preserve the exact formerly refused source as a native case.
+    promoted = fixtures.parent / "unit_tail_arguments" / "original_tail_arg.rsa"
+    cases.append(("call_with_arguments", promoted.read_bytes(), None, None))
     cases.extend((name, source.encode(), rust, rsa) for name, source, rust, rsa in REJECT)
     cases.extend((name, source.encode(), None, rsa) for name, source, rsa in SUBSET)
     passed = 0

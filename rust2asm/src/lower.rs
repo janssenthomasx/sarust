@@ -483,6 +483,10 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         None => monomorphize(krate, &cx0)?,
     };
     let mut cx = Cx::build(&mono)?;
+    // Certify authored function identities from the original source;
+    // a generated specialization must not masquerade as a written
+    // non-generic scalar-parameter function after monomorphization.
+    cx.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
         for item in &m.items {
@@ -2070,6 +2074,9 @@ pub(crate) struct Cx {
     /// Modules where the three written Option prelude names do not
     /// resolve to an in-crate item, alias, or external binding.
     source_option_prelude: HashSet<Vec<String>>,
+    /// Exact authored non-generic unit functions with checked scalar
+    /// parameter spellings, carried across concrete function rewriting.
+    source_scalar_unit_tail_fns: HashSet<String>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2134,6 +2141,7 @@ impl Cx {
             type_aliases: HashMap::new(),
             source_scalars: HashMap::new(),
             source_option_prelude: HashSet::new(),
+            source_scalar_unit_tail_fns: HashSet::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -3102,6 +3110,37 @@ impl Cx {
         mangled != "main"
             && self.fn_params(&mangled).is_some_and(|params| params.is_empty())
             && self.uses_unit_return_abi(&mangled)
+    }
+
+    fn prove_scalar_unit_tail_fns(&self, krate: &Crate) -> HashSet<String> {
+        let mut proved = HashSet::new();
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::Fn(f) = item else { continue };
+                if f.name != "main"
+                    && f.generics.is_empty()
+                    && source_unit_return(f.ret.as_deref())
+                    && f.params.len() <= 2
+                    && f.params.iter().all(|p| self.is_source_scalar(&module.path, &p.ty))
+                {
+                    proved.insert(mangle(&module.path, &f.name));
+                }
+            }
+        }
+        proved
+    }
+
+    pub(crate) fn scalar_unit_tail_parameters(&self, cur: &[String], path: &str) -> Option<Vec<String>> {
+        if !ordinary_unit_tail_call_path(path) {
+            return None;
+        }
+        let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, path) else {
+            return None;
+        };
+        if !self.source_scalar_unit_tail_fns.contains(&mangled) || !self.uses_unit_return_abi(&mangled) {
+            return None;
+        }
+        self.fn_params(&mangled)
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -4285,6 +4324,14 @@ impl Cx {
 /// with spaces (`Option < i32 >`), lowering works on the compact form.
 pub(crate) fn norm_ty(ty: &str) -> String {
     ty.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A path whose normal return-call lowering cannot select special
+/// constructors, runtime stubs or compiler helper overloads.
+pub(crate) fn ordinary_unit_tail_call_path(path: &str) -> bool {
+    !matches!(path, "Some" | "None" | "Ok" | "Err")
+        && !["Vec::", "String::", "std::", "rsa_", "__rsa_", "str_"]
+            .iter().any(|prefix| path.starts_with(prefix))
 }
 
 fn is_plain_type_name(s: &str) -> bool {

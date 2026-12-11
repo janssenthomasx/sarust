@@ -1,0 +1,4 @@
+fn arg() -> i32 { println!("arg"); return 7; }
+fn show(n: i32) { println!("called {}", n); }
+fn relay() { show(arg()) }
+fn main() { relay(); }

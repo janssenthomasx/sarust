@@ -1,0 +1,2 @@
+fn show(n: i32) { println!("{}", n); }
+fn main() { show(7); }

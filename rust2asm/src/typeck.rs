@@ -90,7 +90,7 @@ use crate::ast::{
     AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt, SCALAR_LITERAL_ARRAY_READ,
 };
 use crate::error::{RsaError, RsaResult};
-use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
+use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx};
 use std::collections::{HashMap, HashSet};
 
 /// Types the checker distinguishes. `Unknown` = unresolvable: never
@@ -1259,15 +1259,54 @@ impl<'a> TyCk<'a> {
         };
         // The last statement is in the function's own lexical scope.
         // A same-spelled value binding there wins over a function item.
-        if !path.contains("::") && self.scopes.iter().any(|scope| scope.contains_key(path)) {
+        if let Some(local) = (!path.contains("::")).then(|| self.binding(path)).flatten() {
+            if args.is_empty() || matches!(local.ty, Ty::Int(_) | Ty::IntLit { .. } | Ty::Bool | Ty::Char | Ty::Unit) {
+                return Err(self.err(format!(
+                    "expected a function, found local binding `{path}` (rustc E0618)"
+                )));
+            }
+            return Err(self.err(format!("unit call tail `{path}` must name a source function item, not a local callable")));
+        }
+        if args.is_empty() {
+            if !ty_args.is_empty() || !self.cx.is_unit_tail_callee(self.cur, path) {
+                return Err(self.err(format!(
+                    "unit call tail `{path}` needs a known zero-argument unit function in this crate"
+                )));
+            }
+            return Ok(());
+        }
+        let Some(params) = self.cx.scalar_unit_tail_parameters(self.cur, path) else {
             return Err(self.err(format!(
-                "expected a function, found local binding `{path}` (rustc E0618)"
+                "unit call tail `{path}` needs a known non-generic unit function with primitive scalar parameters in this crate"
+            )));
+        };
+        if params.len() != args.len() {
+            let plural = if params.len() == 1 { "" } else { "s" };
+            return Err(self.err(format!(
+                "unit call tail `{path}` expects {} argument{plural}, found {} (rustc E0061)",
+                params.len(), args.len()
             )));
         }
-        if !args.is_empty() || !ty_args.is_empty() || !self.cx.is_unit_tail_callee(self.cur, path) {
-            return Err(self.err(format!(
-                "unit call tail `{path}` needs a known zero-argument unit function in this crate"
-            )));
+        if !ty_args.is_empty() || args.len() > 2 || !matches!(self.ret_ty, Ty::Unit) {
+            return Err(self.err("invalid checked scalar unit call tail".into()));
+        }
+        for (arg, param) in args.iter().zip(params) {
+            // The declaration has proved an exact primitive in its own
+            // module. Do not assume a caller alias with the same text
+            // says anything about the source signature.
+            let expected = match param.as_str() {
+                "bool" => Ty::Bool,
+                "i32" => Ty::Int("i32"),
+                "i64" => Ty::Int("i64"),
+                "u32" => Ty::Int("u32"),
+                _ => return Err(self.err("checked unit tail lost its source scalar parameter".into())),
+            };
+            if let Expr::Call { func, .. } = arg {
+                if !matches!(func.as_ref(), Expr::Path(p) if ordinary_unit_tail_call_path(p)) {
+                    return Err(self.err("scalar unit call tail arguments need ordinary scalar function items".into()));
+                }
+            }
+            self.check_scalar_block_value(arg, &expected)?;
         }
         Ok(())
     }

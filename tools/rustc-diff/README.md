@@ -242,8 +242,8 @@ local value, an external signature with no return information, or a function
 that returns a scalar. The special target entry point is not eligible. The
 source result still goes through normal checks.
 This does not add arbitrary block or branch values, unit aliases, qualified
-macro results, tuple lowering, or new function-call forms with arguments
-in unit function tails.
+macro results or tuple lowering. The narrower scalar-argument tail call
+form has a separate gate below.
 
 ## Static module files
 
@@ -583,3 +583,27 @@ array locals, array types and ABI, other widths or element types, larger
 arrays, dynamic indices, reference/place uses, general call arguments and
 values nested under other operators are unchanged. Existing advanced
 format requirements are not expanded.
+
+## Direct unit tail calls with checked scalar arguments
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_unit_tail_arguments.py --out /path/to/new-results
+
+A non-generic unit function can end directly in a call such as
+`show(7)` or `show(left(), right())`, with no trailing semicolon.
+The callee must be a visible, authored non-generic unit function in this
+crate. One or two parameters use directly declared unshadowed `bool`,
+`i32`, `i64` or `u32`. Their arguments use the checked scalar operand
+rules (literals, initialized scalar locals, known zero-argument scalar
+calls, or a supported pure addition/comparison). An already supported
+qualified function path can still resolve past a same-spelled local
+in another lexical namespace; a bare local or constant cannot turn
+into a function item.
+
+The existing explicit unit return and call convention is used.
+Arguments evaluate once, left to right. This does not add indirect or
+generic calls, function values, arbitrary expressions or branch tails,
+constant values, other argument counts or nominal and owning parameters.
+The special entry point does not become callable as a tail; a normally
+terminating helper may call itself. A semicolon still discards the
+source call result as an ordinary statement.
