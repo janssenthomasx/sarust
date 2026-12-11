@@ -2282,15 +2282,41 @@ impl<'a> TyCk<'a> {
         }
     }
 
-    fn walk_skipped_short_rhs(&mut self, rhs: &Expr) -> RsaResult<()> {
+    fn with_skipped_short_rhs(
+        &mut self, check: impl FnOnce(&mut Self) -> RsaResult<()>,
+    ) -> RsaResult<()> {
         let before = self.zero.clone();
         let nested = std::mem::replace(&mut self.in_skipped_short_rhs, true);
-        let result = self.walk_expr(rhs);
+        let result = check(self);
         self.in_skipped_short_rhs = nested;
         // Analysis of an unexecuted operand cannot change facts at the
         // join, but its ordinary source type errors must still propagate.
         self.zero = before;
         result
+    }
+
+    fn check_lazy_block_lhs(&self, e: &Expr) -> RsaResult<()> {
+        self.check_against(e, &Ty::Bool)?;
+        match e {
+            Expr::Bool(_) | Expr::Path(_) | Expr::Call { .. } => {
+                let ty = self.scalar_block_operand(e)?;
+                self.check_scalar_operand(e, &ty, &Ty::Bool)
+            }
+            Expr::Unary(op, x) if op == "!" => self.check_lazy_block_lhs(x),
+            Expr::Binary(op, l, r) if matches!(op.as_str(), "&&" | "||") => {
+                // A nested checked RHS was already validated by the
+                // ordinary left-expression walk. Do not repeat it.
+                if scalar_block_parts(r).is_some() {
+                    return Ok(());
+                }
+                self.check_lazy_block_lhs(l)?;
+                self.check_lazy_block_lhs(r)
+            }
+            Expr::Binary(op, ..) if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                self.check_scalar_block_value(e, &Ty::Bool)
+            }
+            _ => Err(self.err("Boolean RHS block needs a checked scalar left operand".into())),
+        }
     }
 
     /// E0616: a field read on a struct defined in another module.
@@ -2507,11 +2533,19 @@ impl<'a> TyCk<'a> {
             }
             Expr::Binary(op, l, r) => {
                 self.walk_expr(l)?;
-                if matches!(
+                let skipped = matches!(
                     (op.as_str(), l.as_ref()),
                     ("&&", Expr::Bool(false)) | ("||", Expr::Bool(true))
-                ) {
-                    self.walk_skipped_short_rhs(r)?;
+                );
+                if matches!(op.as_str(), "&&" | "||") {
+                    if let Some((setup, tail)) = scalar_block_parts(r) {
+                        self.check_lazy_block_lhs(l)?;
+                        let check = |ck: &mut Self| ck.check_scalar_block("bool", &Ty::Bool, setup, tail);
+                        return if skipped { self.with_skipped_short_rhs(check) } else { check(self) };
+                    }
+                }
+                if skipped {
+                    self.with_skipped_short_rhs(|ck| ck.walk_expr(r))?;
                 } else {
                     self.walk_expr(r)?;
                 }

@@ -1525,7 +1525,13 @@ impl Parser {
                 break;
             }
             self.next();
-            let rhs = self.parse_binary(prec + 1, mode)?;
+            let rhs = if matches!(op.as_str(), "&&" | "||")
+                && self.starts_lazy_rhs_block(prec, mode)
+            {
+                self.parse_typed_scalar_block("lazy Boolean RHS block needs a value without a semicolon")?
+            } else {
+                self.parse_binary(prec + 1, mode)?
+            };
             lhs = if op == ".." {
                 Expr::Range(Box::new(lhs), Box::new(rhs))
             } else {
@@ -1993,36 +1999,72 @@ impl Parser {
         }
     }
 
-    /// Only a direct brace expression at the end of the function
-    /// can use this grammar. A written return can also have its
-    /// own semicolon after the block (not inside it).
-    fn starts_final_braced_expr(&self, return_semicolon: bool) -> bool {
+    fn after_direct_brace(&self) -> Option<usize> {
         if !self.at_punct("{") {
-            return false;
+            return None;
         }
-        let mut depth = 0;
-        let mut tokens = self.toks[self.pos..].iter();
-        while let Some(token) = tokens.next() {
+        let mut depth = 0usize;
+        for (offset, token) in self.toks[self.pos..].iter().enumerate() {
             match &token.tok {
                 Tok::Punct(p) if p == "{" => depth += 1,
                 Tok::Punct(p) if p == "}" => {
                     depth -= 1;
                     if depth == 0 {
-                        // Count only punctuation tokens, not braces
-                        // inside the literal contents of a block.
-                        let mut next = tokens.next();
-                        if return_semicolon
-                            && matches!(next, Some(Token { tok: Tok::Punct(p), .. }) if p == ";")
-                        {
-                            next = tokens.next();
-                        }
-                        return matches!(next, Some(Token { tok: Tok::Punct(p), .. }) if p == "}");
+                        // Literal contents are not punctuation tokens.
+                        return Some(self.pos + offset + 1);
                     }
                 }
                 _ => {}
             }
         }
-        false
+        None
+    }
+
+    /// A direct brace expression at the end of the function. A written
+    /// return can also have a semicolon after, but not inside, its block.
+    fn starts_final_braced_expr(&self, return_semicolon: bool) -> bool {
+        let Some(mut after) = self.after_direct_brace() else {
+            return false;
+        };
+        if return_semicolon
+            && matches!(self.toks.get(after), Some(Token { tok: Tok::Punct(p), .. }) if p == ";")
+        {
+            after += 1;
+        }
+        matches!(self.toks.get(after), Some(Token { tok: Tok::Punct(p), .. }) if p == "}")
+    }
+
+    fn starts_lazy_rhs_block(&self, prec: u8, mode: ExprMode) -> bool {
+        if !matches!(mode, ExprMode::Value | ExprMode::BeforeBlock) {
+            return false;
+        }
+        // Enter the checked block grammar only for the explicit scalar
+        // slice. Other Rust blocks stay on their existing parse path.
+        if !matches!(self.toks.get(self.pos..self.pos + 6), Some([
+            Token { tok: Tok::Punct(open), .. },
+            Token { tok: Tok::Ident(word), .. },
+            Token { tok: Tok::Ident(_), .. },
+            Token { tok: Tok::Punct(colon), .. },
+            Token { tok: Tok::Ident(ty), .. },
+            Token { tok: Tok::Punct(eq), .. },
+        ]) if open == "{" && word == "let" && colon == ":" && eq == "=" && scalar_initializer_type(ty))
+        {
+            return false;
+        }
+        let Some(after) = self.after_direct_brace() else {
+            return false;
+        };
+        match self.toks.get(after).map(|t| &t.tok) {
+            Some(Tok::Punct(p)) if matches!(p.as_str(), ";" | ")" | "," | "]" | "}") => true,
+            Some(Tok::Punct(p)) if p == "{" => mode == ExprMode::BeforeBlock,
+            // Equal/lower Boolean precedence belongs to the caller. Do
+            // not regroup a tighter operator or a postfix outside the
+            // block (notably `a || { ... } && b`).
+            Some(Tok::Punct(p)) if matches!(p.as_str(), "&&" | "||") => {
+                BIN_PREC.iter().any(|(op, pr)| *op == p && *pr <= prec)
+            }
+            _ => false,
+        }
     }
 
     fn parse_typed_scalar_block(&mut self, missing_tail: &str) -> RsaResult<Expr> {

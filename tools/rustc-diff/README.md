@@ -508,3 +508,27 @@ scope does not extend to return expressions containing further
 operators, nested return statements, returns after a proven exit,
 returns followed by other statements, alias or generic declarations,
 or new inferred/owned/mutable locals and other block statements.
+
+## Lazy Boolean right-hand scalar blocks
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_lazy_boolean_block.py --out /path/to/new-results
+
+A direct `ready && { let n:i32 = probe(); n > 2 }` or corresponding
+`||` works in supported value positions and `if`/`while` headers. The
+right operand begins with an immutable initialized local of explicitly
+written scalar type and uses the existing lexical scalar block subset.
+Its result must be Boolean. The left side uses checked Boolean atoms,
+known no-argument scalar functions and supported scalar comparisons or
+Boolean compositions.
+
+The left side runs once. The right block runs once only when needed;
+`false &&` and `true ||` skip its effects, not its source checks. The
+block remains behind the existing lazy conditional. Ordinary Boolean
+precedence is preserved: a tighter operator or postfix immediately
+after the brace is not part of this slice. Parenthesizing an entire
+Boolean operand is distinct from parenthesizing the bare block itself.
+
+Unproved or owned operands, inferred/mutable locals, ordinary block
+side statements, grouping just the RHS block, and discarded operator
+statements do not gain support here.

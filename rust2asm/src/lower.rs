@@ -14847,8 +14847,13 @@ fn lower_expr(
             if op == "&&" || op == "||" {
                 let ls =
                     lower_expr(l, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
-                let rs =
-                    lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+                let rs = if scalar_block_parts(r).is_some() {
+                    // Render the checked value block only inside the
+                    // taken right-hand arm, never as a prelude.
+                    lower_expected(r, "bool", StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                } else {
+                    lower_expr(r, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+                };
                 return Ok(if op == "&&" {
                     format!("(if {ls} {{ {rs} }} else {{ false }})")
                 } else {
