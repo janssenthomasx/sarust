@@ -1,0 +1,36 @@
+fn note(x: i32) -> i32 {
+    println!("branch {}", x);
+    return x;
+}
+
+fn pick(flag: bool, other: bool, x: i32) -> i32 {
+    if flag {
+        let value = note(x * 2);
+        value
+    } else if other {
+        note(x - 2)
+    } else {
+        return note(x + 3);
+    }
+}
+
+fn bare_condition_and_value(flag: bool, x: i32) -> i32 {
+    if flag { x } else { x + 1 }
+}
+
+fn nested(flag: bool, other: bool, x: i32) -> i32 {
+    if flag {
+        if other { x } else { 3 }
+    } else {
+        5
+    }
+}
+
+fn main() {
+    let a = pick(true, true, 5);
+    let b = pick(false, true, 5);
+    let c = pick(false, false, 5);
+    println!(" = {} {} {}", a, b, c);
+    println!("{} {}", bare_condition_and_value(true, 5), bare_condition_and_value(false, 5));
+    println!("{} {} {}", nested(true, true, 7), nested(true, false, 7), nested(false, false, 7));
+}

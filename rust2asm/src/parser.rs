@@ -18,8 +18,8 @@
 //! index assignment named as an M4-landing rejection.
 
 use crate::ast::{
-    AssignTarget, EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param,
-    Pattern, Stmt, Vis,
+    expr_exits_fn, tail_bare_if, AssignTarget, EnumVariant, Expr, File, FnItem, GenericParam,
+    Item, MatchArm, Param, Pattern, Stmt, Vis,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
@@ -42,6 +42,13 @@ pub fn parse_source(src: &str) -> RsaResult<File> {
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprMode {
+    Value,
+    Statement,
+    IfCondition,
 }
 
 const BIN_PREC: &[(&str, u8)] = &[
@@ -756,7 +763,12 @@ impl Parser {
         if self.eat_punct("->") {
             ret = Some(self.parse_type()?);
         }
-        let body = self.parse_block()?;
+        // Directly spelled scalar returns (including direct tail `if`
+        // branches) use the checked explicit-return path. This does not
+        // make general blocks value-producing or change aggregate and
+        // reference-returning functions.
+        let scalar_tail = matches!(ret.as_deref(), Some("bool" | "i32" | "i64" | "u32"));
+        let (body, _) = self.parse_statement_block(scalar_tail)?;
         Ok(FnItem {
             name,
             vis,
@@ -920,8 +932,16 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> RsaResult<Vec<Stmt>> {
+        self.parse_statement_block(false).map(|(stmts, _)| stmts)
+    }
+
+    // The flag in the result distinguishes a synthesized tail return from
+    // explicit returns, so an `if` with value branches cannot accidentally
+    // become a function exit in statement/discard position.
+    fn parse_statement_block(&mut self, scalar_tail: bool) -> RsaResult<(Vec<Stmt>, bool)> {
         self.expect_punct("{")?;
         let mut stmts = Vec::new();
+        let mut found_tail = false;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -934,12 +954,12 @@ impl Parser {
                 self.next();
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            stmts.push(self.parse_stmt(scalar_tail.then_some(&mut found_tail))?);
         }
-        Ok(stmts)
+        Ok((stmts, found_tail))
     }
 
-    fn parse_stmt(&mut self) -> RsaResult<Stmt> {
+    fn parse_stmt(&mut self, mut scalar_tail: Option<&mut bool>) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
         // x = 1;`) cannot affect scope or visibility; classify them here
         // (muse 35453).
@@ -1018,7 +1038,31 @@ impl Parser {
                 _ => {}
             }
         }
-        let (e, _) = self.parse_stmt_expr()?;
+        let e = match scalar_tail.as_deref_mut() {
+            Some(found_tail) if self.at_ident("if") => {
+                let (e, branch_tail) = self.parse_if(true)?;
+                if branch_tail {
+                    if !self.at_punct("}") {
+                        return Err(self.err(
+                            self.peek(),
+                            "an `if` with value branches is supported only as a scalar function tail (without `;`)",
+                        ));
+                    }
+                    if !expr_exits_fn(&e) {
+                        let msg = if tail_bare_if(&e) {
+                            "`if` may be missing an `else` clause (rustc E0317)"
+                        } else {
+                            "a scalar function tail `if` needs a supported result or an explicit `return` on each reachable branch"
+                        };
+                        return Err(self.err(&t, msg));
+                    }
+                    *found_tail = true;
+                    return Ok(Stmt::Expr(e));
+                }
+                self.continue_after_if(e, ExprMode::Statement)?
+            }
+            _ => self.parse_stmt_expr()?.0,
+        };
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
@@ -1058,18 +1102,20 @@ impl Parser {
             };
             return Ok(Stmt::Assign { target, value });
         }
-        match &e {
-            Expr::Block(_)
-            | Expr::If { .. }
-            | Expr::Loop(_)
-            | Expr::While { .. }
-            | Expr::For { .. }
-            | Expr::Match { .. } => Ok(Stmt::Expr(e)),
-            _ => Err(self.err(
-                &self.peek().clone(),
-                "expected ';' after expression statement".to_string(),
-            )),
+        if expr_is_block_like(&e) {
+            return Ok(Stmt::Expr(e));
         }
+        if self.at_punct("}") {
+            if let Some(found_tail) = scalar_tail {
+                *found_tail = true;
+                return Ok(Stmt::Return(Some(e)));
+            }
+            return Err(self.err(
+                self.peek(),
+                "unsupported tail expression outside a function body returning `bool`, `i32`, `i64` or `u32`; use explicit `return` for a function result or `;` to discard the value",
+            ));
+        }
+        Err(self.err(self.peek(), "expected ';' after expression statement"))
     }
 
     /// Build an `AssignTarget` from the expression on the left of `=`
@@ -1102,7 +1148,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> RsaResult<Expr> {
-        self.parse_binary(0, false)
+        self.parse_binary(0, ExprMode::Value)
     }
 
     /// D-IMPL (P3, muse 41201): statement-level expression parse.
@@ -1118,13 +1164,17 @@ impl Parser {
     /// Value positions (`let` init, `return`, conditions, call
     /// args) keep `parse_expr`: there `if ... * r` IS multiplication.
     fn parse_stmt_expr(&mut self) -> RsaResult<(Expr, bool)> {
-        let e = self.parse_binary(0, true)?;
+        let e = self.parse_binary(0, ExprMode::Statement)?;
         let blocked = expr_is_block_like(&e);
         Ok((e, blocked))
     }
 
-    fn parse_binary(&mut self, min_prec: u8, stmt_level: bool) -> RsaResult<Expr> {
-        let mut lhs = self.parse_unary()?;
+    fn parse_binary(&mut self, min_prec: u8, mode: ExprMode) -> RsaResult<Expr> {
+        let lhs = self.parse_unary(mode)?;
+        self.parse_binary_suffix(lhs, min_prec, mode)
+    }
+
+    fn parse_binary_suffix(&mut self, mut lhs: Expr, min_prec: u8, mode: ExprMode) -> RsaResult<Expr> {
         loop {
             // D-IMPL (P3): at statement level a block-like lhs ends
             // the expression here; the operator after it belongs to
@@ -1133,7 +1183,7 @@ impl Parser {
             // matches in parse_stmt / parse_block_tail): a unary or
             // `?` wrapper makes the expression non-block-like, and
             // its binary operators still continue (as in Rust).
-            if stmt_level && expr_is_block_like(&lhs) {
+            if mode == ExprMode::Statement && expr_is_block_like(&lhs) {
                 break;
             }
             // Inclusive range is not in the M3 slice (SLA has no
@@ -1157,7 +1207,7 @@ impl Parser {
                 break;
             }
             self.next();
-            let rhs = self.parse_binary(prec + 1, stmt_level)?;
+            let rhs = self.parse_binary(prec + 1, mode)?;
             lhs = if op == ".." {
                 Expr::Range(Box::new(lhs), Box::new(rhs))
             } else {
@@ -1167,29 +1217,29 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self) -> RsaResult<Expr> {
+    fn parse_unary(&mut self, mode: ExprMode) -> RsaResult<Expr> {
         let t = self.peek().clone();
         if let Tok::Punct(p) = &t.tok {
             match p.as_str() {
                 "!" => {
                     self.next();
-                    let e = self.parse_unary()?;
+                    let e = self.parse_unary(mode)?;
                     return Ok(Expr::Unary("!".to_string(), Box::new(e)));
                 }
                 "-" => {
                     self.next();
-                    let e = self.parse_unary()?;
+                    let e = self.parse_unary(mode)?;
                     return Ok(Expr::Unary("-".to_string(), Box::new(e)));
                 }
                 "*" => {
                     self.next();
-                    let e = self.parse_unary()?;
+                    let e = self.parse_unary(mode)?;
                     return Ok(Expr::Deref(Box::new(e)));
                 }
                 "&" => {
                     self.next();
                     let is_mut = self.eat_ident("mut");
-                    let e = self.parse_unary()?;
+                    let e = self.parse_unary(mode)?;
                     return Ok(Expr::Ref {
                         mutable: is_mut,
                         inner: Box::new(e),
@@ -1198,24 +1248,24 @@ impl Parser {
                 _ => {}
             }
         }
-        self.parse_postfix()
+        let e = self.parse_primary()?;
+        self.parse_postfix_suffix(e, mode)
     }
 
-    fn parse_postfix(&mut self) -> RsaResult<Expr> {
-        let mut e = self.parse_primary()?;
+    fn parse_postfix_suffix(&mut self, mut e: Expr, mode: ExprMode) -> RsaResult<Expr> {
         loop {
             // Struct literal `Point { x: 1, y: 2 }` directly after a
             // type path. Disambiguated by lookahead: `{` + Ident +
-            // (`:` | `,` | `}`), or an empty `{}`. The one shape this
-            // misreads is a block whose first statement is a bare single
-            // identifier with no `;` (`if p { x }`) — a tail-expression
-            // block, invalid in this subset outside `match` arms, so it
-            // errors either way.
-            if let Expr::Path(name) = &e {
-                if self.at_punct("{") && self.looks_like_struct_lit() {
-                    let name = name.clone();
-                    e = self.parse_struct_lit(name)?;
-                    continue;
+            // (`:` | `,` | `}`), or an empty `{}`. A Rust `if` condition
+            // does not allow an unparenthesized struct literal: in
+            // `if flag { value }` the braces belong to the branch.
+            if mode != ExprMode::IfCondition {
+                if let Expr::Path(name) = &e {
+                    if self.at_punct("{") && self.looks_like_struct_lit() {
+                        let name = name.clone();
+                        e = self.parse_struct_lit(name)?;
+                        continue;
+                    }
                 }
             }
             // `?` — postfix, binds tighter than binary operators and
@@ -1482,7 +1532,7 @@ impl Parser {
                         self.next();
                         Ok(Expr::Bool(false))
                     }
-                    "if" => self.parse_if(),
+                    "if" => self.parse_if(false).map(|(e, _)| e),
                     "match" => self.parse_match(),
                     "loop" => {
                         self.next();
@@ -1587,24 +1637,43 @@ impl Parser {
         }
     }
 
-    fn parse_if(&mut self) -> RsaResult<Expr> {
+    fn continue_after_if(&mut self, e: Expr, mode: ExprMode) -> RsaResult<Expr> {
+        let e = self.parse_postfix_suffix(e, mode)?;
+        self.parse_binary_suffix(e, 0, mode)
+    }
+
+    fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {
         self.next(); // 'if'
-        let cond = self.parse_expr()?;
-        let then = self.parse_block()?;
-        let mut els = None;
-        if self.eat_ident("else") {
+        let cond = self.parse_binary(0, ExprMode::IfCondition)?;
+        let (then, then_tail) = self.parse_statement_block(scalar_tail)?;
+        let (els, else_tail) = if self.eat_ident("else") {
             if self.at_ident("if") {
-                els = Some(Box::new(self.parse_expr()?));
+                if scalar_tail {
+                    let (e, tail) = self.parse_if(true)?;
+                    let e = if tail {
+                        e
+                    } else {
+                        self.continue_after_if(e, ExprMode::Value)?
+                    };
+                    (Some(Box::new(e)), tail)
+                } else {
+                    (Some(Box::new(self.parse_expr()?)), false)
+                }
             } else {
-                let b = self.parse_block()?;
-                els = Some(Box::new(Expr::Block(b)));
+                let (body, tail) = self.parse_statement_block(scalar_tail)?;
+                (Some(Box::new(Expr::Block(body))), tail)
             }
-        }
-        Ok(Expr::If {
-            cond: Box::new(cond),
-            then,
-            els,
-        })
+        } else {
+            (None, false)
+        };
+        Ok((
+            Expr::If {
+                cond: Box::new(cond),
+                then,
+                els,
+            },
+            then_tail || else_tail,
+        ))
     }
 
     fn parse_match(&mut self) -> RsaResult<Expr> {
@@ -1732,7 +1801,7 @@ impl Parser {
             }
             // `let` / `return` can never be a tail value.
             if self.at_ident("let") || self.at_ident("return") {
-                stmts.push(self.parse_stmt()?);
+                stmts.push(self.parse_stmt(None)?);
                 continue;
             }
             // Attributes on a tail expression cannot affect scope or

@@ -77,3 +77,18 @@ exit status at each stage and compares against a fresh rustc oracle.
 For the typed arithmetic regression, the same four tool overrides work with
 check_numeric.py. That suite distinguishes ordinary raw runtime parity from
 its separately declared arithmetic failure classes.
+
+## Scalar function tails
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_tail.py --out /path/to/new-results
+
+The gate uses the same Rust source in both compilers and compares native
+exit status, stdout, and stderr. It also checks source error categories and
+reports deliberate subset limits separately. The supported forms are a final
+expression or a direct final `if`/`else` (including `else if`) of a function
+declared with `bool`, `i32`, `i64`, or `u32`. These use the checked explicit
+return path. A semicolon does not become an implicit return; a value-bearing
+`if` outside the tail is still outside the subset. This does not add general
+block values, return-type alias inference, or implicit aggregate/reference
+returns.

@@ -320,3 +320,84 @@ pub enum Expr {
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
 }
+
+/// Structural return/divergence check shared by scalar-tail normalization
+/// and source return checking. One definitely exiting statement suffices.
+pub(crate) fn stmt_list_exits_fn(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_exits_fn)
+}
+
+fn stmt_exits_fn(s: &Stmt) -> bool {
+    match s {
+        Stmt::Return(_) => true,
+        Stmt::Expr(e) => expr_exits_fn(e),
+        _ => false,
+    }
+}
+
+/// Does this expression definitely exit the function or diverge?
+pub(crate) fn expr_exits_fn(e: &Expr) -> bool {
+    match e {
+        Expr::Loop(body) => !stmt_list_has_break(body),
+        Expr::If { then, els, .. } => match els {
+            Some(e) => stmt_list_exits_fn(then) && expr_exits_fn(e),
+            None => false,
+        },
+        Expr::Block(stmts) => stmt_list_exits_fn(stmts),
+        Expr::Match { arms, .. } => {
+            !arms.is_empty()
+                && arms.iter().all(|a| {
+                    stmt_list_exits_fn(&a.stmts)
+                        || a.tail.as_ref().is_some_and(expr_exits_fn)
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Does this statement list contain a `break` that would
+/// exit the innermost loop (i.e. a `loop { ... }` containing one can
+/// fall through)? A `break` inside a nested loop exits that loop,
+/// not the outer one, so nested loops are not descended into.
+fn stmt_list_has_break(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_break)
+}
+
+fn stmt_has_break(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break => true,
+        Stmt::Expr(e) => expr_has_break(e),
+        _ => false,
+    }
+}
+
+fn expr_has_break(e: &Expr) -> bool {
+    match e {
+        Expr::Block(stmts) => stmt_list_has_break(stmts),
+        Expr::If { then, els, .. } => {
+            stmt_list_has_break(then)
+                || els.as_ref().is_some_and(|e| expr_has_break(e))
+        }
+        Expr::Match { arms, .. } => arms.iter().any(|a| {
+            stmt_list_has_break(&a.stmts)
+                || a.tail.as_ref().is_some_and(|t| expr_has_break(t))
+        }),
+        Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => false,
+        _ => false,
+    }
+}
+
+/// Cluster 4: is this expression (drilling through `else if`
+/// chains and blocks) an `if` without `else`? That is the E0317
+/// tail shape; any other tail shape falls off as E0308.
+pub(crate) fn tail_bare_if(e: &Expr) -> bool {
+    match e {
+        Expr::If { els: None, .. } => true,
+        Expr::If { els: Some(e), .. } => tail_bare_if(e),
+        Expr::Block(stmts) => match stmts.last() {
+            Some(Stmt::Expr(t)) => tail_bare_if(t),
+            _ => false,
+        },
+        _ => false,
+    }
+}

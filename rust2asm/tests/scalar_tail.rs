@@ -1,0 +1,49 @@
+use rust2asm::emit_sla;
+
+#[test]
+fn implicit_scalar_value_uses_the_same_checked_return_as_explicit_source() {
+    let implicit = "fn f(x: i32) -> i32 { x + 1 }";
+    let explicit = "fn f(x: i32) -> i32 { return x + 1; }";
+    assert_eq!(emit_sla(implicit).unwrap(), emit_sla(explicit).unwrap());
+    assert!(emit_sla(include_str!("scalar_tail/scalars.rsa")).is_ok());
+}
+
+#[test]
+fn direct_if_tail_preserves_the_branch_structure() {
+    let implicit = "fn f(b: bool, x: i32) -> i32 { if b { x } else { x + 1 } }";
+    let explicit = "fn f(b: bool, x: i32) -> i32 { if b { return x; } else { return x + 1; } }";
+    assert_eq!(emit_sla(implicit).unwrap(), emit_sla(explicit).unwrap());
+    assert!(emit_sla(include_str!("scalar_tail/branches.rsa")).is_ok());
+}
+
+#[test]
+fn missing_or_mismatched_results_are_rejected() {
+    for (source, reason) in [
+        ("fn f() -> i32 { 3; }", "E0308"),
+        ("fn f() -> i32 { true }", "E0308"),
+        ("fn f(b: bool) -> i32 { if b { 3 } }", "E0317"),
+        (
+            "fn f(b: bool) -> i32 { if b { 3 } else { 4; } }",
+            "each reachable branch",
+        ),
+        (
+            "fn f(b: bool) -> i32 { if b { 3 } else { false } }",
+            "E0308",
+        ),
+        (
+            "fn f() -> u32 { 4294967296 }",
+            "literal out of range for `u32`",
+        ),
+    ] {
+        let result = emit_sla(source).unwrap_err().to_string();
+        assert!(result.contains(reason), "{source}: {result}");
+    }
+}
+
+#[test]
+fn discarded_branches_do_not_become_implicit_returns() {
+    let source = "fn f(b: bool) -> i32 { if b { 3 } else { 4 }; 5 }";
+    let err = emit_sla(source).unwrap_err().to_string();
+    assert!(err.contains("only as a scalar function tail"), "{err}");
+    assert!(emit_sla(include_str!("scalar_tail/explicit_control.rsa")).is_ok());
+}

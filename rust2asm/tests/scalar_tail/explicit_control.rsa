@@ -1,0 +1,14 @@
+fn explicit(value: i32) -> i32 {
+    if value < 0 {
+        return 0;
+    }
+    let mut n = value;
+    if n > 2 {
+        n -= 2;
+    }
+    return n;
+}
+
+fn main() {
+    println!("{} {} {}", explicit(-1), explicit(2), explicit(4));
+}

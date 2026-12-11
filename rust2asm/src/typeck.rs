@@ -61,9 +61,8 @@
 //!   enum) that leaves a variant uncovered and has no `_` arm;
 //! * E0317 — a fn whose body ends in an `if` without `else` while its
 //!   return type is not `()`; any other fall off the end is E0308.
-//!   The parser rejects bare tail expressions, so a value can only
-//!   leave a fn through `return` (or a diverging tail: `loop {}`,
-//!   an if/match whose branches all return);
+//!   Supported scalar tails normalize to checked `return`; diverging
+//!   tails such as `loop {}` or all-returning if/match also cover the end;
 //! * unconditional-panic — `/` / `%` whose divisor is a constant
 //!   zero: a literal `0`, a folded literal (`1 - 1`), or a local
 //!   `let`-bound to a constant zero (including through a copy
@@ -81,7 +80,10 @@
 
 pub(crate) mod arithmetic;
 
-use crate::ast::{AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt, tuple_field_name};
+use crate::ast::{
+    stmt_list_exits_fn, tail_bare_if, tuple_field_name, AssignTarget, Expr, FnItem, MatchArm,
+    Pattern, Stmt,
+};
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
 use std::collections::HashMap;
@@ -1094,15 +1096,14 @@ impl<'a> TyCk<'a> {
 
     /// Cluster 4: a fn whose return type is not `()` must not fall
     /// off the end of its body (rustc E0308), and a trailing `if`
-    /// without `else` is the specific E0317 case. The subset parser
-    /// rejects bare tail expressions, so a value can only leave a fn
-    /// through `return` (or a diverging tail: `loop {}`, an if/match
-    /// whose branches all return).
+    /// without `else` is the specific E0317 case. The parser already
+    /// normalized supported scalar function tails to `return` (explicit
+    /// `return` and diverging `loop` / `if` / `match` also count).
     fn check_fn_tail(&self, f: &FnItem) -> RsaResult<()> {
         if matches!(self.ret_ty, Ty::Unit | Ty::Unknown) {
             return Ok(());
         }
-        if stmt_list_returns(&f.body) {
+        if stmt_list_exits_fn(&f.body) {
             return Ok(());
         }
         match f.body.last() {
@@ -1865,89 +1866,6 @@ fn join_zero(
             m
         })
         .collect()
-}
-
-/// Cluster 4: does this statement list definitely exit the fn (a
-/// `return`, or a diverging tail)? One such statement is enough:
-/// anything after it never runs.
-fn stmt_list_returns(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_returns)
-}
-
-fn stmt_returns(s: &Stmt) -> bool {
-    match s {
-        Stmt::Return(_) => true,
-        Stmt::Expr(e) => expr_returns(e),
-        _ => false,
-    }
-}
-
-/// Cluster 4: does this expression definitely exit the fn (return
-/// or diverge)?
-fn expr_returns(e: &Expr) -> bool {
-    match e {
-        Expr::Loop(body) => !stmt_list_has_break(body),
-        Expr::If { then, els, .. } => match els {
-            Some(e) => stmt_list_returns(then) && expr_returns(e),
-            None => false,
-        },
-        Expr::Block(stmts) => stmt_list_returns(stmts),
-        Expr::Match { arms, .. } => {
-            !arms.is_empty()
-                && arms.iter().all(|a| {
-                    stmt_list_returns(&a.stmts)
-                        || a.tail.as_ref().is_some_and(expr_returns)
-                })
-        }
-        _ => false,
-    }
-}
-
-/// Cluster 4: is this expression (drilling through `else if`
-/// chains and blocks) an `if` without `else`? That is the E0317
-/// tail shape; any other tail shape falls off as E0308.
-fn tail_bare_if(e: &Expr) -> bool {
-    match e {
-        Expr::If { els: None, .. } => true,
-        Expr::If { els: Some(e), .. } => tail_bare_if(e),
-        Expr::Block(stmts) => match stmts.last() {
-            Some(Stmt::Expr(t)) => tail_bare_if(t),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-/// Cluster 4: does this statement list contain a `break` that would
-/// exit the innermost loop (i.e. a `loop { ... }` containing one can
-/// fall through)? A `break` inside a nested loop exits that loop,
-/// not the outer one, so nested loops are not descended into.
-fn stmt_list_has_break(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_has_break)
-}
-
-fn stmt_has_break(s: &Stmt) -> bool {
-    match s {
-        Stmt::Break => true,
-        Stmt::Expr(e) => expr_has_break(e),
-        _ => false,
-    }
-}
-
-fn expr_has_break(e: &Expr) -> bool {
-    match e {
-        Expr::Block(stmts) => stmt_list_has_break(stmts),
-        Expr::If { then, els, .. } => {
-            stmt_list_has_break(then)
-                || els.as_ref().is_some_and(|e| expr_has_break(e))
-        }
-        Expr::Match { arms, .. } => arms.iter().any(|a| {
-            stmt_list_has_break(&a.stmts)
-                || a.tail.as_ref().is_some_and(|t| expr_has_break(t))
-        }),
-        Expr::Loop(_) | Expr::While { .. } | Expr::For { .. } => false,
-        _ => false,
-    }
 }
 
 // ---------- unit tests ----------

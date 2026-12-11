@@ -1,0 +1,38 @@
+fn constant() -> i32 {
+    3
+}
+
+fn from_local(a: i32, b: i32) -> i32 {
+    let sum = a + b;
+    sum
+}
+
+fn wrapping_next(x: i32) -> i32 {
+    x + 1
+}
+
+fn wide() -> i64 {
+    4294967296
+}
+
+fn unsigned() -> u32 {
+    4294967295
+}
+
+fn nonnegative(x: i32) -> bool {
+    x >= 0
+}
+
+fn statement_then_tail(flag: bool) -> i32 {
+    let mut count = 1;
+    if flag {
+        count += 1;
+    }
+    count * 3
+}
+
+fn main() {
+    println!("{} {} {}", constant(), from_local(3, 4), wrapping_next(2147483647));
+    println!("{} {} {}", wide(), unsigned(), nonnegative(3));
+    println!("{} {}", statement_then_tail(true), statement_then_tail(false));
+}
