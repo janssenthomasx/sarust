@@ -1,0 +1,15 @@
+enum Choice { None, Some, Wrapped }
+
+fn report(value: Choice) {
+    if let Choice::None = value {
+        println!("declared none");
+    } else {
+        println!("declared other");
+    }
+}
+
+fn main() {
+    report(Choice::None);
+    report(Choice::Some);
+    report(Choice::Wrapped);
+}

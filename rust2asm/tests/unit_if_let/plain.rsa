@@ -1,0 +1,9 @@
+enum Mode { Ready, Waiting }
+fn main() {
+    let mode = Mode::Ready;
+    if let Mode::Ready = mode {
+        println!("ready");
+    } else {
+        println!("waiting");
+    }
+}

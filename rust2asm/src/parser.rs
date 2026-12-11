@@ -527,7 +527,8 @@ impl Parser {
                             }
                             let (vname, _, _) = self.expect_ident()?;
                             let mut payload = Vec::new();
-                            if self.at_punct("(") {
+                            let tuple = self.at_punct("(");
+                            if tuple {
                                 self.next();
                                 while !self.at_punct(")") {
                                     payload.push(self.parse_type()?);
@@ -547,6 +548,7 @@ impl Parser {
                             variants.push(EnumVariant {
                                 name: vname,
                                 payload,
+                                tuple,
                             });
                             if self.eat_punct(",") {
                                 continue;
@@ -1141,6 +1143,13 @@ impl Parser {
                 }
                 _ => {}
             }
+        }
+        if self.at_ident("if")
+            && matches!(self.toks.get(self.pos + 1), Some(Token { tok: Tok::Ident(w), .. }) if w == "let")
+        {
+            let e = self.parse_unit_if_let_stmt()?;
+            self.eat_punct(";");
+            return Ok(Stmt::Expr(e));
         }
         let start = self.pos;
         let e = match scalar_tail.as_deref_mut() {
@@ -1844,6 +1853,61 @@ impl Parser {
         Ok(value)
     }
 
+    fn parse_unit_if_let_stmt(&mut self) -> RsaResult<Expr> {
+        self.next(); // if
+        self.next(); // let
+        let start = self.peek().clone();
+        let (mut path, _, _) = self.expect_ident()?;
+        while self.eat_punct("::") {
+            let (part, _, _) = self.expect_ident()?;
+            path.push_str("::");
+            path.push_str(&part);
+        }
+        if !path.contains("::") || !self.eat_punct("=") {
+            return Err(self.err(&start, "if let statement needs a qualified unit variant without bindings"));
+        }
+        let scrutinee = self.parse_before_block()?;
+        if !matches!(&scrutinee, Expr::Path(n) if n != "_" && !n.contains("::")) {
+            return Err(self.err(self.peek(), "if let statement needs a bare enum local"));
+        }
+        let matched = self.parse_unit_if_let_arm()?;
+        let otherwise = if self.eat_ident("else") {
+            if !self.at_punct("{") {
+                return Err(self.err(self.peek(), "if let statement needs a brace-delimited else block"));
+            }
+            self.parse_unit_if_let_arm()?
+        } else {
+            Vec::new()
+        };
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms: vec![
+                MatchArm {
+                    pattern: Pattern::Variant { path, bindings: Vec::new() },
+                    unit_if_let: true,
+                    stmts: matched,
+                    tail: None,
+                },
+                MatchArm {
+                    pattern: Pattern::Wildcard,
+                    unit_if_let: false,
+                    stmts: otherwise,
+                    tail: None,
+                },
+            ],
+        })
+    }
+
+    fn parse_unit_if_let_arm(&mut self) -> RsaResult<Vec<Stmt>> {
+        // Keep exactly the existing enum Match arm grammar; the new
+        // surface does not introduce other statement or value forms.
+        let (stmts, tail) = self.parse_block_tail(false)?;
+        if tail.is_some() {
+            return Err(self.err(self.peek(), "if let arms need statements, not a tail value"));
+        }
+        Ok(stmts)
+    }
+
     fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {
         self.next(); // 'if'
         let cond = self.parse_before_block()?;
@@ -1929,6 +1993,7 @@ impl Parser {
             };
             arms.push(MatchArm {
                 pattern,
+                unit_if_let: false,
                 stmts,
                 tail,
             });

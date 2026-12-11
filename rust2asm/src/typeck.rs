@@ -515,6 +515,7 @@ struct LocalType {
     // A parameter or binding introduced with a value. The match-arm
     // slice deliberately does not infer definite initialization.
     initialized: bool,
+    unit_enum: Option<(Vec<String>, String)>,
 }
 
 pub(crate) struct TyCk<'a> {
@@ -551,7 +552,14 @@ impl<'a> TyCk<'a> {
                 .unwrap_or(Ty::Unit),
         };
         for p in &f.params {
-            ck.declare_binding(p.name.clone(), parse_ty_str(&p.ty, cur, cx), p.mutable, true);
+            let ty = parse_ty_str(&p.ty, cur, cx);
+            let unit_enum = if !p.mutable && matches!(&ty, Ty::Named { .. }) {
+                cx.source_unit_enum(cur, &norm_ty(&p.ty)).ok().map(|item| item.identity)
+            } else {
+                None
+            };
+            ck.declare_binding(p.name.clone(), ty, p.mutable, true);
+            ck.set_unit_enum(&p.name, unit_enum);
         }
         ck
     }
@@ -562,8 +570,36 @@ impl<'a> TyCk<'a> {
 
     fn declare_binding(&mut self, name: String, ty: Ty, mutable: bool, initialized: bool) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, LocalType { ty, mutable, initialized });
+            top.insert(name, LocalType { ty, mutable, initialized, unit_enum: None });
         }
+    }
+
+    fn set_unit_enum(&mut self, name: &str, unit_enum: Option<(Vec<String>, String)>) {
+        if let Some(local) = self.scopes.last_mut().and_then(|scope| scope.get_mut(name)) {
+            local.unit_enum = unit_enum;
+        }
+    }
+
+    fn unit_enum_initializer(
+        &self,
+        value: &Expr,
+        annotation: Option<&str>,
+    ) -> Option<(Vec<String>, String)> {
+        let Expr::Path(path) = value else {
+            return None;
+        };
+        let (ty, variant) = path.rsplit_once("::")?;
+        let source = self.cx.source_unit_enum(self.cur, ty).ok()?;
+        if !source.variants().any(|v| v == variant) {
+            return None;
+        }
+        if let Some(annotation) = annotation {
+            let declared = self.cx.source_unit_enum(self.cur, &norm_ty(annotation)).ok()?;
+            if declared.identity != source.identity {
+                return None;
+            }
+        }
+        Some(source.identity)
     }
 
     fn binding(&self, name: &str) -> Option<&LocalType> {
@@ -1622,6 +1658,9 @@ impl<'a> TyCk<'a> {
                     // before the new binding is declared.
                     if let Some(e) = init {
                         self.walk_expr(e)?;
+                        let unit_enum = if *mutable { None } else {
+                            self.unit_enum_initializer(e, ty.as_deref())
+                        };
                         match ty {
                             Some(t) => {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
@@ -1639,6 +1678,7 @@ impl<'a> TyCk<'a> {
                                 self.declare_binding(name.clone(), self.infer(e), *mutable, true);
                             }
                         }
+                        self.set_unit_enum(name, unit_enum);
                         // Cluster 4: record whether this binding
                         // holds the constant zero (for `/` / `%`).
                         // The initializer refers to the OUTER binding
@@ -2011,6 +2051,44 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
+    fn check_unit_if_let(&self, scrutinee: &Expr, arms: &[MatchArm]) -> RsaResult<()> {
+        let [matched, otherwise] = arms else {
+            return Err(self.err("invalid if-let arm structure".into()));
+        };
+        let Pattern::Variant { path, bindings } = &matched.pattern else {
+            return Err(self.err("invalid if-let variant pattern".into()));
+        };
+        if !bindings.is_empty() || !matches!(otherwise.pattern, Pattern::Wildcard)
+            || matched.tail.is_some() || otherwise.tail.is_some()
+        {
+            return Err(self.err("if let needs a unit pattern and statement arms".into()));
+        }
+        let Some((ty, variant)) = path.rsplit_once("::") else {
+            return Err(self.err("if let needs a qualified unit variant".into()));
+        };
+        let source = self.cx.source_unit_enum(self.cur, ty)?;
+        if !source.variants().any(|v| v == variant) {
+            return Err(self.err(format!("enum `{ty}` has no unit variant `{variant}` (rustc E0599)")));
+        }
+        let unproved = || self.err(
+            "if let needs an initialized immutable local with a proven unit enum".into()
+        );
+        let Expr::Path(name) = scrutinee else {
+            return Err(unproved());
+        };
+        let actual = self.binding(name).and_then(|local| local.unit_enum.as_ref()).ok_or_else(unproved)?;
+        if *actual != source.identity {
+            let qualified = |(module, name): &(Vec<String>, String)| {
+                if module.is_empty() { name.clone() } else { format!("{}::{name}", module.join("::")) }
+            };
+            return Err(self.err(format!(
+                "if let expected enum `{}`, found pattern of `{}` (rustc E0308)",
+                qualified(actual), qualified(&source.identity),
+            )));
+        }
+        Ok(())
+    }
+
     fn walk_match(
         &mut self,
         scrutinee: &Expr,
@@ -2018,6 +2096,9 @@ impl<'a> TyCk<'a> {
         value_match: bool,
     ) -> RsaResult<()> {
         self.walk_expr(scrutinee)?;
+        if arms.first().is_some_and(|arm| arm.unit_if_let) {
+            self.check_unit_if_let(scrutinee, arms)?;
+        }
         let st = self.infer(scrutinee);
         let integer_match = has_i32_match_patterns(arms);
         // Cluster 4: each arm starts from the same zero

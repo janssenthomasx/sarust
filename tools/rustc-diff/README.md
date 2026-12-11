@@ -341,3 +341,24 @@ result types, computed scrutinees, arm statements, guards, or other
 patterns. The existing source checker still rejects an explicitly
 suffixed signed minimum (e.g. `-2147483648i32`); the unsuffixed literal
 in a matching typed arm is supported.
+
+## Statement if-let on a unit enum
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_unit_if_let.py --out /path/to/new-results
+
+`if let Mode::Ready = mode { statements; } else { statements; }` accepts
+a qualified unit variant of an in-crate enum whose declarations are all
+unit variants. The scrutinee must be a proven immutable parameter or
+an immutable local initialized directly with a visible variant of the
+same enum. An optional type annotation must resolve to that exact enum.
+An omitted `else` makes the other arm empty, and only the selected arm
+runs. Statements use the existing enum-match arm grammar; there are
+no new bindings, moves, borrow behavior, or value-producing arms.
+
+Tuple variants, even empty tuple variants, arbitrary scrutinee
+expressions, aliases that the normal type checker does not equate, and
+`if let` in a value position are not added. The normal Match ownership
+checks still run and can conservatively reject later uses of the same
+enum. Those Rust-valid cases are reported as outside this slice, not as
+invalid Rust or native parity.

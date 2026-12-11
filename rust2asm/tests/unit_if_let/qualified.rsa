@@ -1,0 +1,31 @@
+mod left {
+    pub enum Mode { Ready, Waiting }
+}
+
+mod right {
+    pub enum Mode { Ready, Waiting }
+}
+
+use left::Mode as LeftMode;
+
+fn report(m: left::Mode) {
+    if let LeftMode::Ready = m {
+        println!("left ready");
+    } else {
+        println!("left other");
+    }
+}
+
+fn main() {
+    report(left::Mode::Waiting);
+    report(left::Mode::Ready);
+    let choice: right::Mode = right::Mode::Ready;
+    if let crate::right::Mode::Ready = choice {
+        println!("right ready");
+    }
+    let missed = right::Mode::Waiting;
+    if let right::Mode::Ready = missed {
+        println!("not reached");
+    }
+    println!("done");
+}

@@ -1928,6 +1928,18 @@ struct ItemInfo {
     /// Enum variants: (variant name, payload types) (enums only;
     /// S06 fix: variant-payload coercion needs the payload types).
     variants: Vec<(String, Vec<String>)>,
+    source_unit_enum: bool,
+}
+
+pub(crate) struct SourceUnitEnum<'a> {
+    pub(crate) identity: (Vec<String>, String),
+    variants: &'a [(String, Vec<String>)],
+}
+
+impl SourceUnitEnum<'_> {
+    pub(crate) fn variants(&self) -> impl Iterator<Item = &str> {
+        self.variants.iter().map(|(name, _)| name.as_str())
+    }
 }
 
 /// Definition-site view of a struct, resolved by the same namespace walk
@@ -2179,6 +2191,7 @@ impl Cx {
                             Vec::new(),
                             false,
                             Vec::new(),
+                            false,
                         )?;
                     }
                     Item::Struct {
@@ -2199,6 +2212,7 @@ impl Cx {
                             fields.iter().map(|(_, t)| t.clone()).collect(),
                             *tuple,
                             Vec::new(),
+                            false,
                         )?;
                     }
                     Item::Enum {
@@ -2207,6 +2221,9 @@ impl Cx {
                         vis,
                         ..
                     } => {
+                        let mut seen_variants = HashSet::new();
+                        let source_unit_enum = variants.iter()
+                            .all(|v| !v.tuple && seen_variants.insert(&v.name));
                         cx.register_item(
                             &m.path,
                             name,
@@ -2221,6 +2238,7 @@ impl Cx {
                                 .iter()
                                 .map(|v| (v.name.clone(), v.payload.clone()))
                                 .collect(),
+                            source_unit_enum,
                         )?;
                     }
                     Item::TypeAlias { name, target, .. } => {
@@ -2319,6 +2337,7 @@ impl Cx {
         field_tys: Vec<String>,
         tuple: bool,
         variants: Vec<(String, Vec<String>)>,
+        source_unit_enum: bool,
     ) -> RsaResult<()> {
         if matches!(name, "Some" | "None" | "Ok" | "Err") {
             return Err(RsaError::lower(format!(
@@ -2355,6 +2374,7 @@ impl Cx {
                 field_tys,
                 tuple,
                 variants,
+                source_unit_enum,
             },
         );
         Ok(())
@@ -3310,6 +3330,29 @@ impl Cx {
         };
         let info = self.items.get(&(module.clone(), name.clone()))?;
         matches!(info.kind, Kind::Struct | Kind::Enum).then_some((module, name))
+    }
+
+    /// Exact nominal proof for the source if-let subset. Do not use
+    /// the older type lookup's fallback to an unqualified crate item.
+    pub(crate) fn source_unit_enum(
+        &self,
+        cur: &[String],
+        path: &str,
+    ) -> RsaResult<SourceUnitEnum<'_>> {
+        let parts: Vec<_> = path.split("::").collect();
+        let identity = match self.resolve_segments(cur, &parts) {
+            Ok(SegTarget::Item(module, name)) => (module, name),
+            Err(SegFail::Hard(error)) => return Err(error),
+            _ => return Err(RsaError::lower(format!(
+                "if let cannot resolve enum type `{path}`"
+            ))),
+        };
+        let item = self.items.get(&identity)
+            .filter(|info| info.kind == Kind::Enum && info.source_unit_enum)
+            .ok_or_else(|| RsaError::lower(format!(
+                "if let needs an enum with only declared unit variants; `{path}` is outside this subset"
+            )))?;
+        Ok(SourceUnitEnum { identity, variants: &item.variants })
     }
 
     /// (field name, field type) pairs of a struct type, if the type
@@ -12438,6 +12481,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                 scrutinee: Box::new(arg),
                 arms: vec![
                     MatchArm {
+                        unit_if_let: false,
                         pattern: Pattern::Variant {
                             path: "Some".to_string(),
                             bindings: vec!["__fmt_v".to_string()],
@@ -12446,6 +12490,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                         tail: Some(some_tail),
                     },
                     MatchArm {
+                        unit_if_let: false,
                         pattern: Pattern::Variant {
                             path: "None".to_string(),
                             bindings: vec![],
@@ -12477,6 +12522,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                 scrutinee: Box::new(arg),
                 arms: vec![
                     MatchArm {
+                        unit_if_let: false,
                         pattern: Pattern::Variant {
                             path: "Ok".to_string(),
                             bindings: vec!["__fmt_v".to_string()],
@@ -12485,6 +12531,7 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
                         tail: Some(ok_tail),
                     },
                     MatchArm {
+                        unit_if_let: false,
                         pattern: Pattern::Variant {
                             path: "Err".to_string(),
                             bindings: vec!["__fmt_e".to_string()],
@@ -14948,6 +14995,38 @@ fn expand_wildcard_arms(
     if has_i32_match_patterns(arms) {
         return Err(RsaError::lower("integer literal match is only supported as a statement"));
     }
+    if arms.first().is_some_and(|arm| arm.unit_if_let) {
+        let [matched, otherwise] = arms else {
+            return Err(RsaError::lower("invalid checked if-let arms"));
+        };
+        let Pattern::Variant { path, bindings } = &matched.pattern else {
+            return Err(RsaError::lower("invalid checked if-let pattern"));
+        };
+        let Some((ty, variant)) = path.rsplit_once("::") else {
+            return Err(RsaError::lower("missing checked if-let enum type"));
+        };
+        let source = cx.source_unit_enum(cur, ty)?;
+        if !bindings.is_empty() || !matches!(otherwise.pattern, Pattern::Wildcard)
+            || !source.variants().any(|v| v == variant)
+        {
+            return Err(RsaError::lower("invalid checked if-let pattern or fallback"));
+        }
+        let mut expanded = vec![matched.clone()];
+        for name in source.variants().filter(|name| *name != variant) {
+            // Expand with variants of the actual enum, not the
+            // built-in Option/Result rule for bare names.
+            expanded.push(MatchArm {
+                unit_if_let: false,
+                pattern: Pattern::Variant {
+                    path: format!("{ty}::{name}"),
+                    bindings: Vec::new(),
+                },
+                stmts: otherwise.stmts.clone(),
+                tail: otherwise.tail.clone(),
+            });
+        }
+        return Ok(expanded);
+    }
     let Some(wild_idx) = arms
         .iter()
         .position(|a| matches!(a.pattern, Pattern::Wildcard))
@@ -15051,6 +15130,7 @@ fn expand_wildcard_arms(
             })
             .collect();
         out.push(MatchArm {
+            unit_if_let: false,
             pattern: Pattern::Variant { path, bindings },
             stmts: wild.stmts.clone(),
             tail: wild.tail.clone(),

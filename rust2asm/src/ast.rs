@@ -200,8 +200,10 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariant {
     pub name: String,
-    /// Payload type strings; empty means a unit variant.
+    /// Payload type strings. An empty tuple variant has no fields
+    /// either, but is not a Rust unit variant.
     pub payload: Vec<String>,
+    pub(crate) tuple: bool,
 }
 
 /// A fn parameter (M4: `mut` parameters land with the M4 borrow
@@ -312,6 +314,9 @@ pub(crate) fn has_i32_match_patterns(arms: &[MatchArm]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    /// Source provenance of the first arm of a bounded if-let
+    /// statement. The normal Match visitors still see both arms.
+    pub(crate) unit_if_let: bool,
     /// Statements of a `{ ... }` arm body (empty for a single-expr arm).
     pub stmts: Vec<Stmt>,
     /// Optional tail expression of a `{ ... }` arm body, or the whole

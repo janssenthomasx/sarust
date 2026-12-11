@@ -1,0 +1,16 @@
+enum Mode { Ready, Waiting, Closed }
+
+fn report(mode: Mode) {
+    if let Mode::Ready = mode {
+        println!("matched");
+    } else {
+        println!("not matched");
+    }
+    println!("after");
+}
+
+fn main() {
+    report(Mode::Ready);
+    report(Mode::Waiting);
+    report(Mode::Closed);
+}
