@@ -1022,6 +1022,7 @@ impl Parser {
         let mut has_unit_call_tail = false;
         let mut first_bare_return = None;
         let mut follows_direct_return = false;
+        let mut follows_scalar_exit = false;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -1046,9 +1047,14 @@ impl Parser {
                 matches!(tail, TailMode::Unit | TailMode::UnitWithStatementScope)
                     .then_some(&mut has_unit_call_tail),
                 tail == TailMode::ScalarWithBlock,
+                tail == TailMode::ScalarWithBlock && !follows_scalar_exit,
                 tail == TailMode::UnitWithStatementScope && !follows_direct_return,
             )?;
             follows_direct_return |= matches!(stmt, Stmt::Return(_));
+            if tail == TailMode::ScalarWithBlock {
+                follows_scalar_exit |= follows_direct_return
+                    || matches!(&stmt, Stmt::Expr(e) if expr_exits_fn(e));
+            }
             if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
                 first_bare_return = Some((stmts.len(), self.pos));
             }
@@ -1144,6 +1150,7 @@ impl Parser {
         mut scalar_tail: Option<&mut bool>,
         unit_call_tail: Option<&mut bool>,
         allow_scalar_block_tail: bool,
+        allow_explicit_scalar_return_block: bool,
         allow_scalar_statement_scope: bool,
     ) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
@@ -1203,6 +1210,13 @@ impl Parser {
                     let start = self.pos;
                     let expr = if self.at_punct(";") || self.at_punct("}") {
                         None
+                    } else if allow_explicit_scalar_return_block && self.starts_final_braced_expr(true) {
+                        // Use the same checked lexical value block as
+                        // a scalar tail, but keep a written return
+                        // explicit. No synthetic exit or dead-code pass.
+                        Some(self.parse_typed_scalar_block(
+                            "scalar return block needs a value without a semicolon",
+                        )?)
                     } else {
                         Some(self.parse_expr()?)
                     };
@@ -1262,7 +1276,7 @@ impl Parser {
             return Ok(Stmt::Expr(e));
         }
         if let Some(found_tail) = scalar_tail.as_deref_mut() {
-            if allow_scalar_block_tail && self.starts_final_braced_expr() {
+            if allow_scalar_block_tail && self.starts_final_braced_expr(false) {
                 let value = self.parse_typed_scalar_block(
                     "scalar function tail block needs a value without a semicolon",
                 )?;
@@ -1979,10 +1993,10 @@ impl Parser {
         }
     }
 
-    /// Only a direct brace expression in final function-tail position
-    /// can use this grammar. Peek through tokens (not source text) so
-    /// discarded blocks, postfixes, and string braces do not qualify.
-    fn starts_final_braced_expr(&self) -> bool {
+    /// Only a direct brace expression at the end of the function
+    /// can use this grammar. A written return can also have its
+    /// own semicolon after the block (not inside it).
+    fn starts_final_braced_expr(&self, return_semicolon: bool) -> bool {
         if !self.at_punct("{") {
             return false;
         }
@@ -1994,7 +2008,15 @@ impl Parser {
                 Tok::Punct(p) if p == "}" => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(tokens.next(), Some(Token { tok: Tok::Punct(p), .. }) if p == "}");
+                        // Count only punctuation tokens, not braces
+                        // inside the literal contents of a block.
+                        let mut next = tokens.next();
+                        if return_semicolon
+                            && matches!(next, Some(Token { tok: Tok::Punct(p), .. }) if p == ";")
+                        {
+                            next = tokens.next();
+                        }
+                        return matches!(next, Some(Token { tok: Tok::Punct(p), .. }) if p == "}");
                     }
                 }
                 _ => {}
@@ -2433,7 +2455,7 @@ impl Parser {
             }
             // `let` / `return` can never be a tail value.
             if self.at_ident("let") || self.at_ident("return") {
-                stmts.push(self.parse_stmt(None, None, false, false)?);
+                stmts.push(self.parse_stmt(None, None, false, false, false)?);
                 continue;
             }
             // Attributes on a tail expression cannot affect scope or

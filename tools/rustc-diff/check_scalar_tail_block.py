@@ -84,6 +84,10 @@ fn sum(n: i32) -> Scalar {
 }
 fn main() { println!("{} {}", sum(3), sum(0)); }
 '''),
+    ("explicit_return_block", '''
+fn value() -> i32 { return { let n:i32 = 4; n }; }
+fn main() { println!("{}", value()); }
+'''),
     ("typed_let_control", '''
 fn answer() -> i32 { let result:i32 = { let n:i32 = 4; n + 1 }; result }
 fn main() { println!("{}", answer()); }
@@ -113,8 +117,6 @@ SUBSET = (
     ("alias_return", "type Scalar = i32; fn value()->Scalar { { let n:i32 = 4; n } }",
      b"unsupported tail expression"),
     ("generic_function", "fn value<T>()->i32 { { let n:i32 = 4; n } }",
-     b"unsupported tail expression"),
-    ("explicit_return_block", "fn value()->i32 { return { let n:i32 = 4; n }; }",
      b"unsupported tail expression"),
     ("indirect_block_tail", "fn value(c:bool)->i32 { if c { { let n:i32 = 4; n } } else { 2 } }",
      b"unsupported tail expression"),

@@ -447,10 +447,10 @@ The final value must match the declared return type; a semicolon inside
 the block discards the value and is not equivalent. An outer return
 that exits first does not run the block.
 
-Aliases, generic helpers, `main`, extra brace expressions inside `if` arms, explicit
-`return { ... }`, and discarded nonterminal blocks are unchanged. This
-does not introduce new general block values, inferred or owned bindings,
-or additional statement forms.
+Aliases, generic helpers, `main`, extra brace expressions inside `if` arms,
+and discarded nonterminal blocks are unchanged. This does not introduce
+general block values, inferred or owned bindings, or additional statements.
+The direct explicit return form has its own gate below.
 
 ## Bare scalar statement scopes
 
@@ -490,3 +490,21 @@ Computed tuple values, general tuple types, inference, wider patterns
 (including wildcards and mutable bindings), owned values, and source
 item or local shadowing are not added. The gate keeps the existing
 general tuple-value mapping refusal separate from the new binding case.
+
+## Direct explicit scalar block returns
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_explicit_scalar_block_return.py --out /path/to/new-results
+
+A final written `return { let n:i32 = 4; n };` inside a non-generic
+helper with an explicit unshadowed `bool`, `i32`, `i64` or `u32`
+return uses the same checked lexical scalar block as an implicit
+function tail. The semicolon after the closing brace is optional at
+the end of the function. A semicolon after the result *inside* the
+brace discards that result and is not equivalent.
+
+The block is evaluated once only when the return is reached. The
+scope does not extend to return expressions containing further
+operators, nested return statements, returns after a proven exit,
+returns followed by other statements, alias or generic declarations,
+or new inferred/owned/mutable locals and other block statements.
