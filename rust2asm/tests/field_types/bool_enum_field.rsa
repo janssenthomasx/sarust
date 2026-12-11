@@ -1,0 +1,10 @@
+enum Mode { Enabled, Disabled }
+struct Switch { mode: Mode }
+fn main() {
+    let mut value = Switch { mode: Mode::Disabled };
+    value.mode = true;
+    match value.mode {
+        Mode::Enabled => { println!("on"); },
+        Mode::Disabled => { println!("off"); },
+    }
+}

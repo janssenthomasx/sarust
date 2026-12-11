@@ -86,6 +86,9 @@ impl Arithmetic<'_, '_> {
         };
         let cur = self.types.cur;
         let cx = self.types.cx;
+        if let Some((true, fields)) = self.types.source_struct_fields(path, cur) {
+            return fields.iter().map(|(_, ty)| concrete(ty)).collect();
+        }
         let Some((params, _)) = cx.fn_sig(cur, path) else {
             return Vec::new();
         };
@@ -253,18 +256,15 @@ impl Arithmetic<'_, '_> {
                 }
             }
             Expr::StructLit { name, fields } => {
-                let decl = self
+                let (_, decl) = self
                     .types
-                    .cx
-                    .struct_fields(self.types.cur, name)
+                    .source_struct_fields(name, self.types.cur)
                     .unwrap_or_default();
                 for (field, value) in fields {
                     let ty = decl
                         .iter()
                         .find(|(name, _)| name == field)
-                        .and_then(|(_, t)| {
-                            concrete(&parse_ty_str(t, self.types.cur, self.types.cx))
-                        });
+                        .and_then(|(_, expected)| concrete(expected));
                     self.expr(value, ty)?;
                 }
             }

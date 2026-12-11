@@ -1,0 +1,43 @@
+struct Counter { n: i32, high: i64, mask: u32, enabled: bool }
+struct Slot(i32, i32);
+
+pub(crate) mod model {
+    type Count = i64;
+    pub(crate) struct Totals { count: Count }
+    pub(crate) struct Pair(Count);
+
+    pub mod sample {
+        type Count = bool;
+        pub fn good() -> i64 {
+            let on: Count = true;
+            let t = crate::model::Totals { count: 2147483648 };
+            let p = crate::model::Pair(2147483649);
+            if on {
+                return t.count + p.0;
+            }
+            return 0;
+        }
+    }
+
+    pub struct Tag { n: i32 }
+    pub fn tag() -> Tag {
+        return Tag { n: 18 };
+    }
+    pub fn read(t: Tag) -> i32 {
+        return t.n;
+    }
+}
+
+struct Envelope { item: model::Tag }
+
+fn main() {
+    let n = -2147483648;
+    let mut c = Counter { enabled: true, n, high: 2147483648, mask: 4294967295 };
+    println!("initial={} {} {} {}", c.n, c.high, c.mask, c.enabled);
+    c.n = -17;
+    let s = Slot(6, 7);
+    println!("updated={} slots={} {}", c.n, s.0, s.1);
+    let e = Envelope { item: model::tag() };
+    let _kept = e.item;
+    println!("alias={} nominal={}", model::sample::good(), model::read(model::tag()));
+}

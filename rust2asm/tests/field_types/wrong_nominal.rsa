@@ -1,0 +1,13 @@
+mod a {
+    pub struct Item { n: i32 }
+}
+mod b {
+    pub struct Item { n: i32 }
+    pub fn make() -> Item {
+        return Item { n: 1 };
+    }
+}
+struct Envelope { item: a::Item }
+fn main() {
+    let envelope = Envelope { item: b::make() };
+}

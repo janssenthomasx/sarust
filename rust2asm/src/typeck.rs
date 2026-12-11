@@ -4,7 +4,7 @@
 //! (Hark retest A5 x7 + A7 x2, 9 probes):
 //! * E0308 mismatched types — binary operands of different integer
 //!   types, a call argument / `let` initializer / `return` value /
-//!   assignment whose type differs from the declared one, `String`
+//!   assignment or struct field whose type differs from the declared one, `String`
 //!   passed where `&str` is expected (no auto-borrow of an owned
 //!   value; `&String` coerces to `&str`, and `&mut T` coerces to
 //!   `&T`);
@@ -36,8 +36,6 @@
 //!   operand is not checked; `&str + &str` is likewise not checked;
 //! * indexing a `String` is not checked (the N01 negative lowers it
 //!   verbatim to measure the SLA side);
-//! * struct-literal field types are not checked (only their values
-//!   are walked);
 //! * `if` / `match` / block values whose arms disagree are Unknown,
 //!   so a mismatch through them is missed; a literal inside a
 //!   compound expression is only range-checked when it unifies with
@@ -48,8 +46,7 @@
 //!   `push_str` (`&str`), `remove` / `get` (`usize`),
 //!   `unwrap_or` (payload), `String::from` (`&str`); `split` /
 //!   `contains` / `starts_with` / `ends_with` take `Pattern` and are
-//!   not checked; tuple-struct constructor arguments are not
-//!   checked;
+//!   not checked;
 //! * `as` casts are not checked (numeric casts are always allowed
 //!   in rustc; `String as i32`-style errors are E0606, out of scope);
 //! * the E0106 check only looks at a top-level `&` / `&mut` return
@@ -84,7 +81,7 @@
 
 pub(crate) mod arithmetic;
 
-use crate::ast::{AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt};
+use crate::ast::{AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt, tuple_field_name};
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
 use std::collections::HashMap;
@@ -628,23 +625,107 @@ impl<'a> TyCk<'a> {
                     Ty::Unknown
                 }
             }
-            Ty::Named {
-                name: n,
-                def_mod,
-            } => {
-                let ctx = def_mod.clone().unwrap_or_else(|| self.cur.to_vec());
-                let base = split_generic(n).map(|(b, _)| b).unwrap_or(n.clone());
-                let Some(fields) = self.cx.struct_fields(&ctx, &base) else {
-                    return Ty::Unknown;
-                };
-                fields
-                    .into_iter()
-                    .find(|(fn_, _)| fn_ == name)
-                    .map(|(_, ft)| parse_ty_str(&ft, &ctx, self.cx))
-                    .unwrap_or(Ty::Unknown)
+            Ty::Named { name: owner, def_mod } => {
+                let context = def_mod.as_deref().unwrap_or(self.cur);
+                self.struct_member_type(owner, name, context, false)
             }
             _ => Ty::Unknown,
         }
+    }
+
+    fn struct_member_type(
+        &self,
+        owner: &str,
+        member: &str,
+        context: &[String],
+        canonical: bool,
+    ) -> Ty {
+        let Some(decl) = self.cx.source_struct(context, owner) else {
+            return Ty::Unknown;
+        };
+        let normalized = member.parse::<usize>().ok().map(tuple_field_name);
+        let wanted = normalized.as_deref().unwrap_or(member);
+        let Some((_, raw)) = decl.fields().find(|(name, _)| *name == wanted) else {
+            return Ty::Unknown;
+        };
+        let ty = parse_ty_str(raw, &decl.module, self.cx);
+        if canonical {
+            self.canonical_field_type(ty, &decl.module)
+        } else {
+            // Preserve ordinary field-read types in the existing checker.
+            // Only the field compatibility rule uses canonical identities.
+            ty
+        }
+    }
+
+    fn source_struct_fields(
+        &self,
+        name: &str,
+        from: &[String],
+    ) -> Option<(bool, Vec<(String, Ty)>)> {
+        let decl = self.cx.source_struct(from, name)?;
+        let fields = decl
+            .fields()
+            .map(|(field, ty)| {
+                let parsed = parse_ty_str(ty, &decl.module, self.cx);
+                (field.to_string(), self.canonical_field_type(parsed, &decl.module))
+            })
+            .collect();
+        Some((decl.tuple, fields))
+    }
+
+    /// Assigning a field compares type identity, not relative spellings:
+    /// a value inferred as `Tag` inside `model` and an outer annotation
+    /// `model::Tag` are the same, whereas `a::Tag` and `b::Tag` are not.
+    /// If the declaration is unresolved, keep the previous nominal type
+    /// rather than letting a proven scalar mismatch become Unknown.
+    fn canonical_field_type(&self, ty: Ty, context: &[String]) -> Ty {
+        match ty {
+            Ty::Named { name, def_mod } => {
+                let module = def_mod.as_deref().unwrap_or(context);
+                let Some((defining_module, declared_name)) =
+                    self.cx.source_type_identity(module, &name)
+                else {
+                    return Ty::Named { name, def_mod };
+                };
+                let mut segments = vec!["crate".to_string()];
+                segments.extend(defining_module);
+                segments.push(declared_name);
+                Ty::Named {
+                    name: segments.join("::"),
+                    def_mod: None,
+                }
+            }
+            Ty::Ref { inner, mutable } => Ty::Ref {
+                inner: Box::new(self.canonical_field_type(*inner, context)),
+                mutable,
+            },
+            Ty::Option(inner) => Ty::Option(Box::new(self.canonical_field_type(*inner, context))),
+            Ty::Array(inner) => Ty::Array(Box::new(self.canonical_field_type(*inner, context))),
+            Ty::Vec(inner) => Ty::Vec(Box::new(self.canonical_field_type(*inner, context))),
+            Ty::Result(ok, err) => Ty::Result(
+                Box::new(self.canonical_field_type(*ok, context)),
+                Box::new(self.canonical_field_type(*err, context)),
+            ),
+            Ty::Tuple(types) => Ty::Tuple(types.into_iter().map(|ty| {
+                self.canonical_field_type(ty, context)
+            }).collect()),
+            other => other,
+        }
+    }
+
+    fn check_field_value(
+        &self,
+        owner: &str,
+        member: &str,
+        value: &Expr,
+        expected: &Ty,
+    ) -> RsaResult<()> {
+        let actual = self.canonical_field_type(self.infer(value), self.cur);
+        let member = member.strip_prefix("__tuple_").unwrap_or(member);
+        check_compat(&actual, expected).map_err(|detail| {
+            self.err(format!("field `{owner}.{member}`: {detail}"))
+        })
     }
 
     /// Element type of `Vec<T>` / `[T; N]` (through a borrow).
@@ -1180,8 +1261,18 @@ impl<'a> TyCk<'a> {
                         let z = self.is_const_zero(value);
                         self.set_zero(n, z);
                     }
-                    let target_ty = self.target_ty(target);
-                    self.check_against(value, &target_ty)?;
+                    if let AssignTarget::Field { recv, name } = target {
+                        let owner = self.infer(recv);
+                        if let Ty::Named { name: owner, def_mod } = strip_ref(&owner) {
+                            let context = def_mod.as_deref().unwrap_or(self.cur);
+                            let expected = self.struct_member_type(owner, name, context, true);
+                            self.check_field_value(owner, name, value, &expected)?;
+                        } else {
+                            self.check_against(value, &self.target_ty(target))?;
+                        }
+                    } else {
+                        self.check_against(value, &self.target_ty(target))?;
+                    }
                 }
                 Stmt::Break | Stmt::Continue | Stmt::Release(_) => {}
             }
@@ -1254,6 +1345,15 @@ impl<'a> TyCk<'a> {
             }
             "String::new" | "Vec::new" => return Ok(()),
             _ => {}
+        }
+        if let Some((true, fields)) = self.source_struct_fields(p, self.cur) {
+            // Leave constructor arity to the existing shape diagnostic.
+            if args.len() == fields.len() {
+                for (arg, (field, expected)) in args.iter().zip(&fields) {
+                    self.check_field_value(p, field, arg, expected)?;
+                }
+            }
+            return Ok(());
         }
         // Enum-variant constructor (`Shape::Circle(r)`): the payload
         // types are the parameter types.
@@ -1699,9 +1799,15 @@ impl<'a> TyCk<'a> {
                 }
                 self.check_exhaustive(&st, arms)
             }
-            Expr::StructLit { fields, .. } => {
-                for (_, v) in fields {
-                    self.walk_expr(v)?;
+            Expr::StructLit { name, fields } => {
+                let declarations = self.source_struct_fields(name, self.cur);
+                for (field, value) in fields {
+                    self.walk_expr(value)?;
+                    if let Some((_, declared)) = &declarations {
+                        if let Some((_, expected)) = declared.iter().find(|(n, _)| n == field) {
+                            self.check_field_value(name, field, value, expected)?;
+                        }
+                    }
                 }
                 Ok(())
             }

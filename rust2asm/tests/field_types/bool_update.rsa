@@ -1,0 +1,6 @@
+struct Counter { n: i32 }
+fn main() {
+    let mut c = Counter { n: 1 };
+    c.n = true;
+    println!("{}", c.n);
+}

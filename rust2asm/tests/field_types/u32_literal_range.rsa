@@ -1,0 +1,5 @@
+struct Counter { n: u32 }
+fn main() {
+    let c = Counter { n: 4294967296 };
+    println!("{}", c.n);
+}

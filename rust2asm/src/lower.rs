@@ -1881,6 +1881,26 @@ struct ItemInfo {
     variants: Vec<(String, Vec<String>)>,
 }
 
+/// Definition-site view of a struct, resolved by the same namespace walk
+/// that lowering uses. Keep the declaring module alongside the field types:
+/// an alias in that module must not be rebound at an initializer's call site.
+pub(crate) struct SourceStruct<'a> {
+    pub(crate) module: Vec<String>,
+    pub(crate) name: String,
+    pub(crate) tuple: bool,
+    info: &'a ItemInfo,
+}
+
+impl SourceStruct<'_> {
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.info
+            .fields
+            .iter()
+            .zip(&self.info.field_tys)
+            .map(|(name, ty)| (name.as_str(), ty.as_str()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Fn,
@@ -2920,6 +2940,38 @@ impl Cx {
             return None;
         }
         Some((info.params.clone(), info.ret.clone()))
+    }
+
+    pub(crate) fn source_struct(&self, cur: &[String], path: &str) -> Option<SourceStruct<'_>> {
+        let parts: Vec<_> = path.split("::").collect();
+        let Ok(SegTarget::Item(module, name)) = self.resolve_segments(cur, &parts) else {
+            return None;
+        };
+        let info = self.items.get(&(module.clone(), name.clone()))?;
+        if info.kind != Kind::Struct {
+            return None;
+        }
+        Some(SourceStruct {
+            module,
+            name,
+            tuple: info.tuple,
+            info,
+        })
+    }
+
+    /// Canonical identity for a resolved struct or enum. A field whose
+    /// type is an enum still has a nominal type, not an untyped slot.
+    pub(crate) fn source_type_identity(
+        &self,
+        cur: &[String],
+        path: &str,
+    ) -> Option<(Vec<String>, String)> {
+        let parts: Vec<_> = path.split("::").collect();
+        let Ok(SegTarget::Item(module, name)) = self.resolve_segments(cur, &parts) else {
+            return None;
+        };
+        let info = self.items.get(&(module.clone(), name.clone()))?;
+        matches!(info.kind, Kind::Struct | Kind::Enum).then_some((module, name))
     }
 
     /// (field name, field type) pairs of a struct type, if the type
@@ -18326,19 +18378,19 @@ mod tests {
 
     #[test]
     fn str_slots_struct_field_view_lit() {
-        // Cluster 3 (muse 43969): `greet(m.s)` passes a String value
-        // where `&str` is expected; rustc rejects it with E0308, so
-        // rsa rejects it too. (The struct literal `Msg { s: "hi" }`
-        // is likewise invalid Rust, but typeck does not check struct
-        // literal fields yet -- registered gap, see
-        // RESULT-CLUSTER3.md; the rejection here comes from greet.)
         let e = emit_err(
-            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: \"hi\", n: 3 }; let r = greet(m.s); println!(\"r={}\", r); return 0; }",
+            "struct Msg { s: String, n: i32 }\nfn main() -> i32 { let m = Msg { s: \"hi\", n: 3 }; return 0; }",
         );
-        assert!(
-            e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"),
-            "{e}"
+        assert!(e.contains("field `Msg.s`") &&
+            e.contains("mismatched types: expected `String`, found `&str` (rustc E0308)"), "{e}");
+    }
+
+    #[test]
+    fn legal_string_field_still_needs_borrow_for_str_parameter() {
+        let e = emit_err(
+            "struct Msg { s: String, n: i32 }\nfn greet(s: &str) -> i32 { println!(\"{}\", s); return 0; }\nfn main() -> i32 { let m = Msg { s: String::from(\"hi\"), n: 3 }; return greet(m.s); }",
         );
+        assert!(e.contains("mismatched types: expected `&str`, found `String` (rustc E0308)"), "{e}");
     }
 
     #[test]

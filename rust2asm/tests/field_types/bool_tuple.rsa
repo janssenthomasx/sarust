@@ -1,0 +1,5 @@
+struct Counter(i32);
+fn main() {
+    let c = Counter(true);
+    println!("{}", c.0);
+}
