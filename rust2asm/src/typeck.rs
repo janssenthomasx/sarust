@@ -87,7 +87,7 @@ use crate::ast::{
     scalar_pair_read, scalar_statement_scope_stmts,
     stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
-    AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt,
+    AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt, SCALAR_LITERAL_ARRAY_READ,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
@@ -1005,6 +1005,8 @@ impl<'a> TyCk<'a> {
             Expr::BuiltinPrint { name, args } => {
                 if crate::ast::is_format_builtin(name) {
                     Ty::String
+                } else if name == SCALAR_LITERAL_ARRAY_READ {
+                    Ty::Int("i32")
                 } else if name == crate::ast::SCOPED_BOOL {
                     match args.as_slice() {
                         [Expr::Block(stmts)] => self.block_value_ty(stmts),
@@ -1919,6 +1921,15 @@ impl<'a> TyCk<'a> {
                     // the same name (shadowing), so it is walked
                     // before the new binding is declared.
                     if let Some(e) = init {
+                        if matches!(e, Expr::BuiltinPrint { name, .. } if name == SCALAR_LITERAL_ARRAY_READ)
+                            && (self.binding(name).is_some() || !self.cx.is_scalar_pair_binding(self.cur, name))
+                        {
+                            // The result's source binding is not one
+                            // of the hygienic internal element locals.
+                            // Do not widen the target's lexical shadow
+                            // rules just to emit this new initializer.
+                            return Err(self.err(format!("direct array read result `{name}` needs a fresh local")));
+                        }
                         let scalar_block = scalar_block_parts(e);
                         let pair_read = scalar_pair_read(e);
                         if scalar_block.is_none() && pair_read.is_none() {
@@ -2777,6 +2788,17 @@ impl<'a> TyCk<'a> {
                     }
                 }
                 Ok(())
+            }
+            Expr::BuiltinPrint { name, args } if name == SCALAR_LITERAL_ARRAY_READ => {
+                let [block] = args.as_slice() else {
+                    return Err(self.err("invalid checked literal array read".into()));
+                };
+                let Some((setup, tail)) = scalar_block_parts(block) else {
+                    return Err(self.err("literal array read lost its checked element block".into()));
+                };
+                self.check_scalar_block("i32", &Ty::Int("i32"), setup, tail).map_err(|error| {
+                    self.err(format!("direct array reads need checked i32 elements: {}", error.message))
+                })
             }
             Expr::BuiltinPrint { args, .. } => {
                 for a in args {

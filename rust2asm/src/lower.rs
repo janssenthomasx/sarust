@@ -51,7 +51,7 @@ use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, IfLetKind, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
     is_format_builtin, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
-    scalar_pair_read, scalar_statement_scope_stmts, SCALAR_STATEMENT_SCOPE,
+    scalar_pair_read, scalar_statement_scope_stmts, SCALAR_LITERAL_ARRAY_READ, SCALAR_STATEMENT_SCOPE,
     source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
@@ -15451,6 +15451,15 @@ fn lower_builtin_print(
     cx: &Cx,
 ) -> RsaResult<String> {
     match name {
+        SCALAR_LITERAL_ARRAY_READ => {
+            let [block] = args else {
+                return Err(RsaError::lower("invalid checked literal array read"));
+            };
+            if scalar_block_parts(block).is_none() {
+                return Err(RsaError::lower("literal array read lost its checked element block"));
+            }
+            lower_expected(block, "i32", StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+        }
         ORDERED_FORMAT | SCOPED_BOOL => {
             let [Expr::Block(stmts)] = args else {
                 return Err(RsaError::lower("invalid internal sequenced expression"));

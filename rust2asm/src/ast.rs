@@ -45,6 +45,9 @@ pub(crate) const SCALAR_STATEMENT_SCOPE: &str = "__rsa_scalar_statement_scope";
 /// Read one checked scalar temporary into a binding from a source
 /// pair pattern. No tuple is created in the target.
 pub(crate) const SCALAR_PAIR_READ: &str = "__rsa_scalar_pair_read";
+/// A direct, literal two-element i32 array read at a fixed in-bounds index.
+/// The one argument is a checked scalar block, not an aggregate value.
+pub(crate) const SCALAR_LITERAL_ARRAY_READ: &str = "__rsa_scalar_literal_array_read";
 
 pub(crate) fn scalar_pair_read(expr: &Expr) -> Option<&Expr> {
     let Expr::BuiltinPrint { name, args } = expr else {

@@ -558,3 +558,28 @@ aliases or qualified variants, owned payloads or borrowing, computed or
 value-position if-let, named/advanced formatting in these arms, or a general
 assignment/return/control-flow body. Rust-valid subset refusals are reported
 separately from invalid source and from real full-chain parity.
+
+## Direct in-bounds reads of two i32 literal array elements
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_literal_array_read.py --out /path/to/new-results
+
+In a non-generic function, a direct argument such as
+`println!("{}", [first(), second()][1])` or an initializer such as
+`let answer:i32 = [first(), second()][0];` reads a two-element i32 array
+literal at the written index 0 or 1 (an exact `usize` suffix is optional).
+Both elements are checked, and both evaluate exactly once in source
+order before the result is selected, including when only the first
+value is selected. The parent argument or branch still controls when
+the whole expression runs. The frontend stages two scoped scalars and
+reads one; the generated program has no array object, layout or index
+operation for this form.
+
+The elements use the checked scalar block operand rules, including
+supported i32 literals, initialized scalar locals and known zero-argument
+scalar functions. An initializer needs an immutable, fresh, explicitly
+typed i32 result binding; result-name shadowing is not added. General
+array locals, array types and ABI, other widths or element types, larger
+arrays, dynamic indices, reference/place uses, general call arguments and
+values nested under other operators are unchanged. Existing advanced
+format requirements are not expanded.

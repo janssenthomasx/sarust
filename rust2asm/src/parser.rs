@@ -20,7 +20,7 @@
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
     EnumVariant, Expr, File, FnItem, GenericParam, IfLetKind, Item, MatchArm, Param, Pattern, Stmt,
-    SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_PAIR_READ, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH,
+    SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_LITERAL_ARRAY_READ, SCALAR_PAIR_READ, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH,
     TYPED_SCALAR_BLOCK,
     TYPED_SCALAR_IF, Vis,
     has_i32_match_patterns,
@@ -48,7 +48,7 @@ pub struct Parser {
     pos: usize,
     scalar_block_names: Option<HashSet<String>>,
     next_scalar_block_local: usize,
-    allow_scalar_option_if_let: bool,
+    non_generic_function: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,7 +128,7 @@ impl Parser {
             pos: 0,
             scalar_block_names: None,
             next_scalar_block_local: 0,
-            allow_scalar_option_if_let: false,
+            non_generic_function: false,
         }
     }
 
@@ -837,11 +837,11 @@ impl Parser {
         } else {
             TailMode::None
         };
-        // A generic source parameter can shadow the written primitive
-        // or Option even if a later instantiation has a scalar type.
-        let previous = std::mem::replace(&mut self.allow_scalar_option_if_let, generics.is_empty());
+        // Some checked scalar slices rely on the written primitive or
+        // Option. A generic parameter can shadow it before instantiation.
+        let previous = std::mem::replace(&mut self.non_generic_function, generics.is_empty());
         let block = self.parse_statement_block(tail);
-        self.allow_scalar_option_if_let = previous;
+        self.non_generic_function = previous;
         let block = block?;
         let closed_dead_tail = generics.is_empty()
             && block.first_bare_return.is_some_and(|(stmt, after_return)| {
@@ -1185,7 +1185,7 @@ impl Parser {
                     let mut init = None;
                     if self.eat_punct("=") {
                         let typed_scalar = ty.as_deref().is_some_and(scalar_initializer_type);
-                        init = Some(if typed_scalar && self.at_ident("if") {
+                        let value = if typed_scalar && self.at_ident("if") {
                             self.parse_typed_scalar_if()?
                         } else if typed_scalar && self.at_punct("{") {
                             self.parse_typed_scalar_block(
@@ -1207,6 +1207,13 @@ impl Parser {
                             }
                         } else {
                             self.parse_expr()?
+                        };
+                        init = Some(if self.non_generic_function && !is_mut && ty.as_deref() == Some("i32")
+                            && ordinary_scalar_binding(&name)
+                        {
+                            self.checked_literal_array_read(value, &t)?
+                        } else {
+                            value
                         });
                     }
                     self.expect_punct(";")?;
@@ -1975,6 +1982,18 @@ impl Parser {
                                     }
                                 }
                                 self.expect_punct(")")?;
+                                // Only direct value operands, never
+                                // reference/assignment places or general
+                                // indexing. A qualified macro is not
+                                // automatically the prelude println!.
+                                if self.non_generic_function && path == "println"
+                                    && matches!(args.first(), Some(Expr::Str(_)))
+                                {
+                                    for arg in &mut args[1..] {
+                                        let value = std::mem::replace(arg, Expr::Bool(false));
+                                        *arg = self.checked_literal_array_read(value, &bang)?;
+                                    }
+                                }
                                 return Ok(Expr::BuiltinPrint { name: last, args });
                             }
                             return Err(self.err(
@@ -1988,6 +2007,45 @@ impl Parser {
             }
             _ => Err(self.err(&t, format!("unexpected {}", t.describe()))),
         }
+    }
+
+    fn checked_literal_array_read(&mut self, value: Expr, start: &Token) -> RsaResult<Expr> {
+        let Expr::Index { recv, idx } = &value else {
+            return Ok(value);
+        };
+        let Expr::Array(elements) = recv.as_ref() else {
+            return Ok(value);
+        };
+        if elements.len() != 2 {
+            return Ok(value);
+        }
+        let index = match idx.as_ref() {
+            Expr::Int(text) if text == "0" || text == "0usize" => 0,
+            Expr::Int(text) if text == "1" || text == "1usize" => 1,
+            _ => return Ok(value),
+        };
+        // Both elements always run, including the one not selected.
+        // The written index is a checked usize literal, with no work of
+        // its own. Stage in one scoped block at the source read, not
+        // ahead of its enclosing branch or next to print rendering.
+        let Expr::Index { recv, .. } = value else { unreachable!() };
+        let Expr::Array(elements) = *recv else { unreachable!() };
+        let names = [
+            self.fresh_scalar_block_local("array_element_0"),
+            self.fresh_scalar_block_local("array_element_1"),
+        ];
+        let selected = Expr::Path(names[index].clone());
+        let setup = names.into_iter().zip(elements).map(|(name, init)| Stmt::Let {
+            name,
+            mutable: false,
+            ty: Some("i32".into()),
+            init: Some(init),
+        }).collect();
+        let block = self.build_typed_scalar_block(setup, selected, start)?;
+        Ok(Expr::BuiltinPrint {
+            name: SCALAR_LITERAL_ARRAY_READ.into(),
+            args: vec![block],
+        })
     }
 
     fn continue_after_block(&mut self, e: Expr, mode: ExprMode) -> RsaResult<Expr> {
@@ -2262,7 +2320,7 @@ impl Parser {
         } else {
             return Err(self.err(&start, "if let statement needs a qualified unit variant without bindings"));
         };
-        if kind == IfLetKind::ScalarOption && !self.allow_scalar_option_if_let {
+        if kind == IfLetKind::ScalarOption && !self.non_generic_function {
             return Err(self.err(&start, "scalar Option if let needs a non-generic function"));
         }
         self.expect_punct("=")?;

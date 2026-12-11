@@ -1,0 +1,7 @@
+fn first() -> i32 { println!("first"); return 4; }
+fn second() -> i32 { println!("second"); return 9; }
+fn main() {
+    let first_value:i32 = first();
+    let second_value:i32 = second();
+    println!("{}", first_value);
+}
