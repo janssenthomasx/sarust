@@ -387,9 +387,9 @@ pub enum Expr {
     Deref(Box<Expr>),
     Unary(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
-    /// `a..b` half-open range (M3 first slice): only lowers as a
-    /// `for`-loop iterable (`for i in 0..n`); any other position is a
-    /// loud rejection. Inclusive `..=` is rejected at parse time.
+    /// Two bounds of a direct `for` range. The usual spelling is
+    /// half-open `a..b`; `For::inclusive` records a written `a..=b`.
+    /// A range is not a value in the supported subset.
     Range(Box<Expr>, Box<Expr>),
     Cast(Box<Expr>, String),
     Block(Vec<Stmt>),
@@ -406,6 +406,8 @@ pub enum Expr {
     For {
         var: String,
         iter: Box<Expr>,
+        /// Only true for a direct two-bound range in the source header.
+        inclusive: bool,
         body: Vec<Stmt>,
     },
     Match {

@@ -1712,7 +1712,7 @@ impl<'a> MonoState<'a> {
                 self.rewrite_calls_in_stmts(body, cur, fn_ret, None, &mut inner_scope)?;
                 Ok(None)
             }
-            Expr::For { var, iter, body } => {
+            Expr::For { var, iter, body, .. } => {
                 let iter_ty = self.rewrite_calls_in_expr(iter, cur, None, fn_ret, scope)?;
                 let mut inner_scope = scope.clone();
                 if let Some(t) = iter_ty {
@@ -4547,7 +4547,7 @@ fn collect_locals_expr(e: &Expr, out: &mut HashSet<String>) {
             collect_locals_expr(cond, out);
             collect_locals_stmts(body, out);
         }
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             out.insert(var.clone());
             collect_locals_expr(iter, out);
             collect_locals_stmts(body, out);
@@ -5785,7 +5785,7 @@ fn collect_local_strs_expr(
             collect_local_strs_expr(cond, out, cur, cx);
             collect_local_strs_stmts(body, out, cur, cx);
         }
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             // D-IMPL-3 (muse 42420): a `for c in s.chars()` loop
             // variable is a Str (a single char via str_from_rune),
             // so the body sees it as a string.
@@ -12736,7 +12736,7 @@ fn desugar_fmt_expr(
             desugar_fmt_expr(cond, fname, names, scope, cur, cx)?;
             desugar_fmt_stmts(body, fname, names, &mut scope.clone(), cur, cx)?;
         }
-        Expr::For { var, iter, body } => {
+        Expr::For { var, iter, body, .. } => {
             desugar_fmt_expr(iter, fname, names, scope, cur, cx)?;
             let mut body_scope = scope.clone();
             // This narrow pass does not prove iterator element types;
@@ -13524,7 +13524,10 @@ fn lower_expr_stmt(
             s.push_str(&format!("{pad}}}\n"));
             Ok(s)
         }
-        Expr::For { var, iter, body } => lower_for(
+        Expr::For { var, iter, inclusive: true, body } => lower_inclusive_for(
+            var, iter, body, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx,
+        ),
+        Expr::For { var, iter, inclusive: false, body } => lower_for(
             var, iter, body, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx,
         ),
         Expr::Block(_) => Err(RsaError::lower(format!(
@@ -13672,6 +13675,102 @@ fn lower_push_str(
             "in fn '{fname}': `.push_str()` receiver '{recv_name}' has no proven string type (bind it from a string literal, `format!`, or an annotated `String` first)"
         ))),
     }
+}
+
+/// A proved i32 inclusive range. Do not compute `end + 1`, since
+/// the endpoint can be i32::MAX. Snapshot both bounds in source
+/// order. Set up the next iteration before the source body so a
+/// `continue` still advances, and an inclusive last item never steps.
+/// The hidden state is purely local; stepping only when cursor <
+/// end proves the addition is in range.
+#[allow(clippy::too_many_arguments)]
+fn lower_inclusive_for(
+    var: &str,
+    iter: &Expr,
+    body: &[Stmt],
+    ind: usize,
+    in_main: bool,
+    ret_ty: &str,
+    fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let Expr::Range(lo, hi) = iter else {
+        return Err(RsaError::lower("invalid checked inclusive for"));
+    };
+    let bound = |expr: &Expr| {
+        if let Some(n) = crate::typeck::scalar_int_literal_value(expr) {
+            let n = i32::try_from(n).map_err(|_| RsaError::lower("invalid checked i32 range literal"))?;
+            return Ok(n.to_string());
+        }
+        if let Expr::Call { func, args, ty_args } = expr {
+            // Keep the exact source function, not a target builtin.
+            if let Expr::Path(path) = func.as_ref() {
+                if args.is_empty() && ty_args.is_empty() {
+                    if let Some((mangled, ty)) = cx.resolve_scalar_callee(cur, path) {
+                        if ty == "i32" {
+                            return Ok(format!("{mangled}()"));
+                        }
+                    }
+                }
+            }
+            return Err(RsaError::lower("invalid checked inclusive for call"));
+        }
+        if let Expr::Path(name) = expr {
+            if locals.contains(name) {
+                return Ok(name.clone());
+            }
+        }
+        Err(RsaError::lower("invalid checked inclusive for endpoint"))
+    };
+    let fresh = |role: &str| {
+        let base = format!("__rsa_inclusive_{role}_{ind}");
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while locals.contains(&name)
+            || cx.items.values().any(|item| item.mangled == name)
+            || cx.external_fn_params.contains_key(&name)
+        {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        name
+    };
+    let (cursor, end, active) = (fresh("cursor"), fresh("end"), fresh("active"));
+    let pad = "    ".repeat(ind);
+    // The ordinary scoped target if keeps all three compiler locals
+    // private to this loop; the nesting depth distinguishes inner
+    // loops, and disjoint loops can reuse the same private names.
+    let mut out = format!(
+        "{pad}if true {{
+{pad}    let {cursor}: i32 = {};
+{pad}    let {end}: i32 = {};
+{pad}    let {active}: bool = {cursor} <= {end};
+{pad}    while {active} {{
+",
+        bound(lo)?, bound(hi)?,
+    );
+    if var != "_" {
+        out.push_str(&format!("{pad}        let {var}: i32 = {cursor};
+"));
+    }
+    out.push_str(&format!(
+        "{pad}        if {cursor} < {end} {{
+{pad}            {cursor} = {cursor} + 1;
+{pad}        }} else {{
+{pad}            {active} = false;
+{pad}        }};
+"
+    ));
+    for st in body {
+        out.push_str(&lower_stmt(st, ind + 2, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
+    }
+    out.push_str(&format!("{pad}    }}
+{pad}}};
+"));
+    Ok(out)
 }
 
 /// `for..in` (M3 first slice).

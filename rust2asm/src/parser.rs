@@ -13,9 +13,9 @@
 //! M2 second step: `?` postfix operator; `mod` file/inline modules,
 //! `use` with `as` / `pub use` / `crate::` / `self::` / `super::`
 //! (muse 32581); visibility `pub` / `pub(crate)` recorded on items.
-//! M3 first slice: `a..b` ranges (lowest precedence, like Rust;
-//! `..=` loudly rejected), `for x in v` / `for i in a..b` parsing,
-//! index assignment named as an M4-landing rejection.
+//! For headers accept `a..b` and direct `a..=b` (lowest
+//! precedence, like Rust); inclusive ranges are not first-class values.
+//! Index assignment is named as an M4-landing rejection.
 
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
@@ -53,6 +53,7 @@ enum ExprMode {
     Value,
     Statement,
     BeforeBlock,
+    ForHeader,
 }
 
 struct StatementBlock {
@@ -1306,6 +1307,22 @@ impl Parser {
         self.parse_binary(0, ExprMode::BeforeBlock)
     }
 
+    fn parse_for_header(&mut self) -> RsaResult<(Expr, bool)> {
+        let start = self.parse_binary(0, ExprMode::ForHeader)?;
+        if !self.at_punct("..=") {
+            return Ok((start, false));
+        }
+        let dots = self.next();
+        if matches!(start, Expr::Range(..)) {
+            return Err(self.err(&dots, "inclusive for range needs exactly two bounds"));
+        }
+        let end = self.parse_binary(1, ExprMode::ForHeader)?;
+        if self.at_punct("..") || self.at_punct("..=") {
+            return Err(self.err(self.peek(), "inclusive for range needs exactly two bounds"));
+        }
+        Ok((Expr::Range(Box::new(start), Box::new(end)), true))
+    }
+
     /// D-IMPL (P3, muse 41201): statement-level expression parse.
     /// Rust parses an expression statement that starts with a
     /// block-like expression (`if` / `while` / `loop` / `for` /
@@ -1341,14 +1358,15 @@ impl Parser {
             if mode == ExprMode::Statement && expr_is_block_like(&lhs) {
                 break;
             }
-            // Inclusive range is not in the M3 slice (SLA has no
-            // `..=` surface); reject it by name instead of letting
-            // it fall out as a stray `=` error.
             if self.at_punct("..=") {
-                let t = self.peek().clone();
+                // The dedicated loop header parser consumes this
+                // lowest-precedence separator after the left expression.
+                if mode == ExprMode::ForHeader {
+                    break;
+                }
                 return Err(self.err(
-                    &t,
-                    "inclusive range '..=' is rejected in the M3 slice: use half-open 'a..b'",
+                    self.peek(),
+                    "inclusive range '..=' is supported only in a direct for header",
                 ));
             }
             let (op, prec) = match &self.peek().tok {
@@ -1416,7 +1434,7 @@ impl Parser {
             // belong to the body even though this lookahead would match.
             if let Expr::Path(name) = &e {
                 if self.at_punct("{") && self.looks_like_struct_lit() {
-                    if mode != ExprMode::BeforeBlock {
+                    if !matches!(mode, ExprMode::BeforeBlock | ExprMode::ForHeader) {
                         let name = name.clone();
                         e = self.parse_struct_lit(name)?;
                         continue;
@@ -1717,18 +1735,23 @@ impl Parser {
                     }
                     "for" => {
                         self.next();
-                        let (var, _, _) = self.expect_ident()?;
+                        let (var, line, column) = self.expect_ident()?;
                         if !self.eat_ident("in") {
                             return Err(self.err(
                                 &self.peek().clone(),
                                 "expected 'in' after for-loop variable".to_string(),
                             ));
                         }
-                        let iter = self.parse_before_block()?;
+                        let (iter, inclusive) = self.parse_for_header()?;
+                        if inclusive && var != "_" && !ordinary_scalar_binding(&var) {
+                            return Err(RsaError::new(line, column,
+                                "inclusive for needs an ordinary binding name or '_'"));
+                        }
                         let body = self.parse_block()?;
                         Ok(Expr::For {
                             var,
                             iter: Box::new(iter),
+                            inclusive,
                             body,
                         })
                     }
@@ -1848,7 +1871,7 @@ impl Parser {
             if !scalar_initializer_type(ty) {
                 return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
             }
-            if !ordinary_scalar_block_binding(name) {
+            if !ordinary_scalar_binding(name) {
                 return Err(self.err(start, format!("scalar block needs an ordinary binding name, not `{name}`")));
             }
             // The initializer is in the OLD scope, even if its
@@ -2277,7 +2300,7 @@ impl Parser {
 
 // In this slice a bare name is a new local, not a reserved word,
 // prelude variant pattern, or a nonstandard binding form.
-fn ordinary_scalar_block_binding(name: &str) -> bool {
+fn ordinary_scalar_binding(name: &str) -> bool {
     name != "_"
         && name.bytes().next().is_some_and(|c| c == b'_' || c.is_ascii_lowercase())
         && !matches!(name,

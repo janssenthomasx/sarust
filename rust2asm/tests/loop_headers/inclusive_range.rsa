@@ -1,0 +1,5 @@
+fn main() {
+    let limit: i32 = 3;
+    for _value in 0..=limit {}
+    for n in 0..=limit { println!("{}", n); }
+}

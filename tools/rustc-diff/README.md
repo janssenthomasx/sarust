@@ -412,3 +412,23 @@ even if its value is read repeatedly. A skipped enclosing branch does
 not run its block. This does not extend general Rust block values,
 inferred or aliased results, owned bindings, mutation, other statements,
 nested blocks, or the target's signed literal magnitude.
+
+## Direct i32 inclusive range loops
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_inclusive_range.py --out /path/to/new-results
+
+`for n in 1..=3 { ... }` accepts ordinary immutable bindings or `_` and
+direct ranges with two signed i32 bounds. A bound may be a checked integer
+literal, a proven initialized i32 local or parameter, or a resolved
+zero-argument in-crate function returning i32. The bounds run once in source
+order, even for a reversed, empty range. The last element is included
+without incrementing at i32::MAX. Break and continue retain the same loop
+targets; half-open ranges are unchanged.
+
+Range values, parentheses around the entire range, widths inferred only
+from the body, arbitrary endpoint expressions, other widths, delayed
+initialization, and complex patterns are not added. Valid Rust
+outside this subset receives a diagnostic and is not counted as native
+parity. The suite separately checks source-invalid bounds and assignment
+to the immutable loop variable.

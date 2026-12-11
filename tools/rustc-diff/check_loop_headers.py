@@ -14,7 +14,7 @@ from check_scalar_tail import check
 
 NATIVE = (
     "while_paths", "range_bound", "range_wildcard", "nonempty_control",
-    "nested_struct", "parenthesized_struct",
+    "nested_struct", "parenthesized_struct", "inclusive_range",
 )
 REJECT = (
     (
@@ -49,11 +49,6 @@ REJECT = (
     ),
 )
 SUBSET = (
-    (
-        "inclusive_range",
-        "fn main() { let limit: i32 = 3; for _value in 0..=limit {} }",
-        b"inclusive range '..=' is rejected",
-    ),
     (
         "rhs_block_value",
         'fn main() { let x = true && { println!("branch"); true }; }',

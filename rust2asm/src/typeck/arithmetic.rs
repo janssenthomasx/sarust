@@ -220,9 +220,25 @@ impl Arithmetic<'_, '_> {
                 self.expr(cond, None)?;
                 self.block(body, None)?;
             }
-            Expr::For { var, iter, body } => {
-                let ty = self.types.for_var_ty(iter);
-                self.expr(iter, None)?;
+            Expr::For { var, iter, inclusive, body } => {
+                let ty = if *inclusive {
+                    // Source checking has proved i32 atoms. Keep
+                    // signed literal spellings for exact canonical
+                    // emission (including i32::MIN).
+                    let Expr::Range(lo, hi) = iter.as_mut() else {
+                        return Err(RsaError::lower("invalid checked inclusive for"));
+                    };
+                    for bound in [lo, hi] {
+                        if super::scalar_int_literal(bound).is_none() {
+                            self.expr(bound, Some("i32"))?;
+                        }
+                    }
+                    Ty::Int("i32")
+                } else {
+                    let ty = self.types.for_var_ty(iter);
+                    self.expr(iter, None)?;
+                    ty
+                };
                 self.types.push_scope();
                 self.types.declare(var.clone(), ty);
                 let result = self.list(body, None);

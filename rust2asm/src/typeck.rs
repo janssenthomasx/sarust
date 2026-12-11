@@ -516,6 +516,7 @@ struct LocalType {
     // A parameter or binding introduced with a value. The match-arm
     // slice deliberately does not infer definite initialization.
     initialized: bool,
+    inclusive_index: bool,
     unit_enum: Option<(Vec<String>, String)>,
 }
 
@@ -571,7 +572,7 @@ impl<'a> TyCk<'a> {
 
     fn declare_binding(&mut self, name: String, ty: Ty, mutable: bool, initialized: bool) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, LocalType { ty, mutable, initialized, unit_enum: None });
+            top.insert(name, LocalType { ty, mutable, initialized, inclusive_index: false, unit_enum: None });
         }
     }
 
@@ -1766,6 +1767,70 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
+    fn check_inclusive_for(&mut self, var: &str, iter: &Expr) -> RsaResult<()> {
+        let Expr::Range(start, end) = iter else {
+            return Err(self.err("inclusive for range needs exactly two bounds".into()));
+        };
+        if var != "_" && !self.cx.is_scalar_block_binding(self.cur, var) {
+            return Err(self.err(format!("inclusive for binding `{var}` conflicts with a source item")));
+        }
+        for bound in [start, end] {
+            // The generic literal walk checks a suffixed magnitude
+            // before its unary minus. In this exact source shape Rust
+            // spells i32::MIN with one extra unit of magnitude.
+            let signed_min = matches!(self.infer(bound), Ty::Int("i32"))
+                && scalar_int_literal_value(bound) == Some(i128::from(i32::MIN));
+            if !signed_min {
+                self.walk_expr(bound)?;
+            }
+        }
+        let endpoint_ty = |expr: &Expr| match expr {
+            Expr::Path(name) if name != "_" && !name.contains("::") => self.binding(name)
+                .filter(|local| local.initialized)
+                .map(|local| local.ty.clone())
+                .ok_or_else(|| self.err(format!(
+                    "`{name}` is not a proven initialized inclusive for endpoint"
+                ))),
+            Expr::Call { .. } => self.scalar_initializer_atom(expr, "inclusive for"),
+            Expr::Bool(_) => Ok(Ty::Bool),
+            _ if scalar_int_literal(expr).is_some() => Ok(self.infer(expr)),
+            _ => Err(self.err(
+                "inclusive for endpoint needs an i32 literal, initialized local, or known zero-argument function".into()
+            )),
+        };
+        let lo = endpoint_ty(start)?;
+        let hi = endpoint_ty(end)?;
+        let (actual, expected) = if matches!(lo, Ty::IntLit { .. }) {
+            (&lo, &hi)
+        } else {
+            (&hi, &lo)
+        };
+        check_compat(actual, expected).map_err(|m| self.err(m))?;
+        if matches!((&lo, &hi), (Ty::Bool, Ty::Bool)) {
+            return Err(self.err(
+                "boolean endpoints do not implement the step operation (rustc E0277)".into()
+            ));
+        }
+        if !self.cx.is_source_scalar(self.cur, "i32")
+            || ![&lo, &hi].iter().all(|t| matches!(t, Ty::Int("i32") | Ty::IntLit { .. }))
+        {
+            return Err(self.err("inclusive for range currently supports only i32 endpoints".into()));
+        }
+        for (expr, ty) in [(start, lo), (end, hi)] {
+            if scalar_int_literal(expr).is_some() {
+                let n = scalar_int_literal_value(expr)
+                    .ok_or_else(|| self.err("invalid inclusive for integer literal".into()))?;
+                // Explicitly suffixed bounds also need the numeric check.
+                i32::try_from(n).map_err(|_| self.err("literal out of range for `i32`".into()))?;
+            } else if !matches!(ty, Ty::Int("i32")) {
+                // An unconstrained local is not a contextual literal,
+                // and we do not infer its width from the loop.
+                return Err(self.err("inclusive for endpoint needs a proven i32 type".into()));
+            }
+        }
+        Ok(())
+    }
+
     fn walk_stmts(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
         self.walk_stmt_list(stmts, false)
     }
@@ -1850,6 +1915,11 @@ impl<'a> TyCk<'a> {
                     self.walk_expr(value)?;
                     self.walk_target(target)?;
                     if let AssignTarget::Path(n) = target {
+                        if self.binding(n).is_some_and(|binding| binding.inclusive_index) {
+                            return Err(self.err(format!(
+                                "cannot assign to immutable inclusive for binding `{n}` (rustc E0384)"
+                            )));
+                        }
                         // Cluster 4: the assigned value decides the
                         // new zero fact (`d = 0` re-arms it,
                         // `d = 2` clears it). This runs after the
@@ -2455,15 +2525,25 @@ impl<'a> TyCk<'a> {
                 self.zero = join_zero(&before, &self.zero);
                 Ok(())
             }
-            Expr::For { var, iter, body } => {
-                self.walk_expr(iter)?;
-                self.check_for_iterable(iter)?;
-                let vt = self.for_var_ty(iter);
+            Expr::For { var, iter, inclusive, body } => {
+                let vt = if *inclusive {
+                    self.check_inclusive_for(var, iter)?;
+                    Ty::Int("i32")
+                } else {
+                    self.walk_expr(iter)?;
+                    self.check_for_iterable(iter)?;
+                    self.for_var_ty(iter)
+                };
                 // Cluster 4: the body may run zero times — see the
                 // `loop` arm.
                 let before = self.zero.clone();
                 self.push_scope();
                 self.declare(var.clone(), vt);
+                if *inclusive {
+                    if let Some(binding) = self.scopes.last_mut().and_then(|s| s.get_mut(var)) {
+                        binding.inclusive_index = true;
+                    }
+                }
                 let r = self.walk_stmts(body);
                 self.pop_scope();
                 r?;

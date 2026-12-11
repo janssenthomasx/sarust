@@ -1,7 +1,4 @@
-// expect: inclusive range '..=' is rejected
-fn main() -> i32 {
-    for i in 0..=3 {
-        println!("{}", i);
-    }
-    return 0;
+// expect: inclusive range '..=' is supported only in a direct for header
+fn main() {
+    let first_class = 0..=3;
 }

@@ -990,7 +990,7 @@ impl<'a> Analysis<'a> {
                 self.walk_expr(cond, loc);
                 self.walk_list(body, loc);
             }
-            Expr::For { var, iter, body } => {
+            Expr::For { var, iter, body, .. } => {
                 self.walk_expr(iter, loc);
                 // The loop var's type comes from the iterable.
                 if let Some(it) = self.env.infer(iter) {
@@ -3327,7 +3327,7 @@ impl<'a> MutCk<'a> {
                 self.pop_scope();
                 r
             }
-            Expr::For { var, iter, body } => {
+            Expr::For { var, iter, body, .. } => {
                 self.walk_expr(iter)?;
                 self.push_scope();
                 self.declare(
