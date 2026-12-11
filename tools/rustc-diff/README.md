@@ -131,3 +131,15 @@ parse-only success is not type validation. Bound, prelude, and SDK names are
 not required to have an SLA representation just to declare an unused alias.
 Compound type shapes, longer paths, alias cycles, kind/visibility rules, and
 other expression/annotation sites are not expanded by this check.
+
+## Scalar short-circuiting
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_short_circuit.py --out /path/to/new-results
+
+The gate checks exact evaluation order in ordinary value, call, return,
+condition, and loop positions. When a literal `false &&` or `true ||` skips
+its right operand, source type errors still apply but the zero-divisor
+runtime-panic lint does not. Reachable integer division/remainder continues
+to be diagnosed or guarded as before. This is not general constant folding
+or support for arbitrary block values on a Boolean operand.

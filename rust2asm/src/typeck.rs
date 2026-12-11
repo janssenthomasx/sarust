@@ -69,7 +69,9 @@
 //!   `let e = d` or an annotated `let d: i32 = 0`). Zero knowledge is
 //!   flow-joined at branches (AND-join: a local is known-zero after
 //!   a conditional only if it is zero on every path through it);
-//!   an assignment or a `&mut` borrow clears it.
+//!   an assignment or a `&mut` borrow clears it. A right operand
+//!   skipped by a literal `false &&` or `true ||` is still type-checked,
+//!   but cannot trigger the runtime panic lint.
 //!
 //! Registered v1 gaps (cluster 4, documented, not silent accepts of
 //! the 3): zero is not tracked through a `Deref` assignment
@@ -480,6 +482,10 @@ pub(crate) struct TyCk<'a> {
     /// Absent means unknown. Never an error on its own — it only
     /// feeds the `/` / `%` const-zero check.
     zero: Vec<HashMap<String, bool>>,
+    /// The enclosing expression is provably skipped by a literal left
+    /// operand. Only the dynamic panic lint uses this fact; type, move,
+    /// borrow and target arithmetic checks do not rely on it.
+    in_skipped_short_rhs: bool,
     cur: &'a [String],
     cx: &'a Cx,
     ret_ty: Ty,
@@ -490,6 +496,7 @@ impl<'a> TyCk<'a> {
         let mut ck = TyCk {
             scopes: vec![HashMap::new()],
             zero: vec![HashMap::new()],
+            in_skipped_short_rhs: false,
             cur,
             cx,
             ret_ty: f
@@ -1474,7 +1481,7 @@ impl<'a> TyCk<'a> {
                 // `10 / 0`, `10 / d` with `let d = 0`, `10 / (1 - 1)`.
                 // The type check runs first so a mistyped division
                 // still reports E0308, as rustc does.
-                if (op == "/" || op == "%") && self.is_const_zero(r) {
+                if !self.in_skipped_short_rhs && (op == "/" || op == "%") && self.is_const_zero(r) {
                     let what = if op == "/" {
                         "attempt to divide by zero"
                     } else {
@@ -1551,6 +1558,17 @@ impl<'a> TyCk<'a> {
                 ty_display(&it)
             ))),
         }
+    }
+
+    fn walk_skipped_short_rhs(&mut self, rhs: &Expr) -> RsaResult<()> {
+        let before = self.zero.clone();
+        let nested = std::mem::replace(&mut self.in_skipped_short_rhs, true);
+        let result = self.walk_expr(rhs);
+        self.in_skipped_short_rhs = nested;
+        // Analysis of an unexecuted operand cannot change facts at the
+        // join, but its ordinary source type errors must still propagate.
+        self.zero = before;
+        result
     }
 
     /// E0616: a field read on a struct defined in another module.
@@ -1662,7 +1680,14 @@ impl<'a> TyCk<'a> {
             }
             Expr::Binary(op, l, r) => {
                 self.walk_expr(l)?;
-                self.walk_expr(r)?;
+                if matches!(
+                    (op.as_str(), l.as_ref()),
+                    ("&&", Expr::Bool(false)) | ("||", Expr::Bool(true))
+                ) {
+                    self.walk_skipped_short_rhs(r)?;
+                } else {
+                    self.walk_expr(r)?;
+                }
                 self.check_binary(op, l, r)
             }
             Expr::Range(l, r) => {

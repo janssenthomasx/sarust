@@ -1,0 +1,11 @@
+fn nested() -> bool {
+    false && (true && (12 / 0 == 1))
+}
+
+fn main() {
+    let left = false && (10 / 0 == 3);
+    let right = true || (10 % 0 == 3);
+    let zero = 0;
+    let local = false && (12 / zero == 1);
+    println!("{} {} {} {}", left, right, local, nested());
+}

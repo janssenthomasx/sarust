@@ -1,0 +1,22 @@
+fn trace(label: i32, value: bool) -> bool {
+    println!("visit {} {}", label, value);
+    return value;
+}
+
+fn accept(x: bool) -> bool { return x; }
+
+fn result(x: bool) -> bool { trace(4, x) || trace(5, true) }
+
+fn main() {
+    let a = trace(1, false) && trace(90, true);
+    let b = trace(2, true) || trace(91, false);
+    let c = accept(trace(3, true) && result(false));
+    if trace(6, true) && !trace(7, false) {
+        println!("if arm");
+    }
+    let mut step = 0;
+    while trace(10 + step, step < 2) && trace(20 + step, true) {
+        step += 1;
+    }
+    println!("{} {} {} {}", a, b, c, step);
+}
