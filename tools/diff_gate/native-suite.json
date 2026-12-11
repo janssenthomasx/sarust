@@ -1,0 +1,160 @@
+[
+  {
+    "case_id": "format-repeats-value-not-effect",
+    "source": "cases/gate.rs",
+    "oracle": [
+      {
+        "name": "source_check",
+        "argv": [
+          "@env:RUSTC:rustc",
+          "--edition",
+          "2021",
+          "-O",
+          "{source}",
+          "-o",
+          "oracle-program"
+        ]
+      },
+      {
+        "name": "run",
+        "argv": [
+          "./oracle-program"
+        ]
+      }
+    ],
+    "candidate": [
+      {
+        "name": "lower",
+        "argv": [
+          "@env:RUST2ASM:rust2asm",
+          "--emit-sla",
+          "{source}",
+          "artifact.sla"
+        ]
+      },
+      {
+        "name": "sla_check",
+        "argv": [
+          "@env:SLA_EXE:sla",
+          "check",
+          "artifact.sla"
+        ]
+      },
+      {
+        "name": "sla_lower",
+        "argv": [
+          "@env:SLA_EXE:sla",
+          "build",
+          "artifact.sla",
+          "--out",
+          "artifact.sa"
+        ]
+      },
+      {
+        "name": "sa_check",
+        "argv": [
+          "@env:SA_EXE:sa",
+          "check",
+          "artifact.sa"
+        ]
+      },
+      {
+        "name": "build",
+        "argv": [
+          "@env:SA_EXE:sa",
+          "build-exe",
+          "artifact.sa",
+          "--no-incremental",
+          "-o",
+          "candidate-program"
+        ]
+      },
+      {
+        "name": "run",
+        "argv": [
+          "./candidate-program"
+        ]
+      }
+    ],
+    "compare_stderr": true
+  },
+  {
+    "case_id": "format-source-order",
+    "source": "cases/format-source-order.rs",
+    "oracle": [
+      {
+        "name": "source_check",
+        "argv": [
+          "@env:RUSTC:rustc",
+          "--edition",
+          "2021",
+          "-O",
+          "{source}",
+          "-o",
+          "oracle-program"
+        ]
+      },
+      {
+        "name": "run",
+        "argv": [
+          "./oracle-program"
+        ]
+      }
+    ],
+    "candidate": [
+      {
+        "name": "lower",
+        "argv": [
+          "@env:RUST2ASM:rust2asm",
+          "--emit-sla",
+          "{source}",
+          "artifact.sla"
+        ]
+      },
+      {
+        "name": "sla_check",
+        "argv": [
+          "@env:SLA_EXE:sla",
+          "check",
+          "artifact.sla"
+        ]
+      },
+      {
+        "name": "sla_lower",
+        "argv": [
+          "@env:SLA_EXE:sla",
+          "build",
+          "artifact.sla",
+          "--out",
+          "artifact.sa"
+        ]
+      },
+      {
+        "name": "sa_check",
+        "argv": [
+          "@env:SA_EXE:sa",
+          "check",
+          "artifact.sa"
+        ]
+      },
+      {
+        "name": "build",
+        "argv": [
+          "@env:SA_EXE:sa",
+          "build-exe",
+          "artifact.sa",
+          "--no-incremental",
+          "-o",
+          "candidate-program"
+        ]
+      },
+      {
+        "name": "run",
+        "argv": [
+          "./candidate-program"
+        ]
+      }
+    ],
+    "compare_stderr": true
+  }
+]
