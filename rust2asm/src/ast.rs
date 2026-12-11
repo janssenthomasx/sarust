@@ -34,6 +34,32 @@ pub(crate) const PRINT_FORMATTED: &str = "__rsa_print_formatted";
 /// It wraps an ordinary If so the existing visitors see its branches. An
 /// ordinary statement-if or a discarded branch cannot forge this marker.
 pub(crate) const TYPED_SCALAR_IF: &str = "__rsa_typed_scalar_if";
+/// A source scalar block in a direct typed let, with ordinary scoped
+/// statements and a final expression under a private marker.
+pub(crate) const TYPED_SCALAR_BLOCK: &str = "__rsa_typed_scalar_block";
+pub(crate) const SCALAR_BLOCK_LOCAL_PREFIX: &str = "__rsa_scalar_block_";
+
+/// Diagnostic/source spelling retained only for generated binders
+/// under the scalar block marker.
+pub(crate) fn scalar_block_binding_source(name: &str) -> Option<&str> {
+    let (number, source) = name.strip_prefix(SCALAR_BLOCK_LOCAL_PREFIX)?.split_once('_')?;
+    (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then_some(source)
+}
+
+
+pub(crate) fn scalar_block_init_parts(expr: &Expr) -> Option<(&[Stmt], &Expr)> {
+    let Expr::BuiltinPrint { name, args } = expr else {
+        return None;
+    };
+    let [Expr::Block(stmts)] = args.as_slice() else {
+        return None;
+    };
+    let (Stmt::Expr(tail), setup) = stmts.split_last()? else {
+        return None;
+    };
+    (name == TYPED_SCALAR_BLOCK).then_some((setup, tail))
+}
+
 /// A checked integer Match used directly to initialize a typed scalar let.
 /// Keeping the real Match and arm tails preserves the source visitors.
 pub(crate) const TYPED_I32_MATCH: &str = "__rsa_typed_i32_match";

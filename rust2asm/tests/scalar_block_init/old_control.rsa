@@ -1,0 +1,9 @@
+fn count() -> i64 {
+    return 5000000000;
+}
+
+fn main() {
+    let state: bool = true;
+    let number: i64 = if state { count() } else { 0 };
+    println!("{}", number);
+}

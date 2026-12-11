@@ -1,0 +1,10 @@
+fn main() {
+    let base: i32 = 4;
+    let __rsa_scalar_block_0_base: i32 = 90;
+    let answer: i32 = {
+        let base: i32 = base + 1;
+        let base: i32 = base + 2;
+        base
+    };
+    println!("{} {} {}", base, answer, __rsa_scalar_block_0_base);
+}

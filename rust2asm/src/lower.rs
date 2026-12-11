@@ -50,7 +50,8 @@
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
-    is_format_builtin, scalar_if_init_parts, scalar_match_init_parts, source_unit_return,
+    is_format_builtin, scalar_block_init_parts, scalar_if_init_parts, scalar_match_init_parts,
+    source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -3095,6 +3096,18 @@ impl Cx {
             .is_some_and(|ret| source_unit_return(ret.as_deref()))
     }
 
+    pub(crate) fn is_scalar_block_binding(&self, module: &[String], name: &str) -> bool {
+        // A bare let name must be a binding, not a same-spelled
+        // constructor pattern. Functions can be shadowed; their
+        // declaration still resolves in the RHS of the first let.
+        match self.resolve_segments(module, &[name]) {
+            Ok(SegTarget::Item(owner, item)) => self.items.get(&(owner, item))
+                .is_some_and(|info| info.kind != Kind::Struct),
+            Ok(SegTarget::External(_)) | Err(SegFail::Hard(_)) => false,
+            _ => true,
+        }
+    }
+
     pub(crate) fn is_source_scalar(&self, module: &[String], name: &str) -> bool {
         self.source_scalars.get(module).is_some_and(|types| types.contains(name))
     }
@@ -5368,6 +5381,31 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
+    if let Some((setup, tail)) = scalar_block_init_parts(e) {
+        let ty = norm_ty(expected_ty);
+        if !cx.is_source_scalar(cur, &ty) {
+            return Err(RsaError::lower("typed scalar block lost its source result type"));
+        }
+        // As for other sequenced expressions, the target's constant
+        // if provides a scope at this evaluation point. The untouched
+        // parent decides whether this entire expression is reached.
+        let mut out = String::from("(if true {\n");
+        for stmt in setup {
+            if !matches!(stmt, Stmt::Let { mutable: false, ty: Some(_), init: Some(_), .. }) {
+                return Err(RsaError::lower("unexpected statement in checked scalar block"));
+            }
+            out.push_str(&lower_stmt(
+                stmt, 1, in_main, ret_ty, fname, cur, locals, local_strs, cx,
+            )?);
+        }
+        let tail = lower_expr(tail, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+        if ty == "bool" {
+            out.push_str(&format!("{tail} }} else {{ false }})"));
+        } else {
+            out.push_str(&format!("({tail} as {ty}) }} else {{ (0 as {ty}) }})"));
+        }
+        return Ok(out);
+    }
     if let Some(parts) = scalar_if_init_parts(e) {
         let ty = norm_ty(expected_ty);
         if !cx.is_source_scalar(cur, &ty) {

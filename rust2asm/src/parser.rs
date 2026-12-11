@@ -20,10 +20,12 @@
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
     EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
-    TYPED_I32_MATCH, TYPED_SCALAR_IF, Vis, has_i32_match_patterns,
+    SCALAR_BLOCK_LOCAL_PREFIX, TYPED_I32_MATCH, TYPED_SCALAR_BLOCK, TYPED_SCALAR_IF, Vis,
+    has_i32_match_patterns,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
+use std::collections::{HashMap, HashSet};
 
 /// print!/println!/eprintln!/format! are builtin syntax forms, not macros
 /// (muse 32350(a)): the frontend lowers them by hand to rsa_std calls.
@@ -42,6 +44,8 @@ pub fn parse_source(src: &str) -> RsaResult<File> {
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    scalar_block_names: Option<HashSet<String>>,
+    next_scalar_block_local: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,7 +117,7 @@ const COMPOUND_OPS: &[(&str, &str)] = &[
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Self { toks, pos: 0 }
+        Self { toks, pos: 0, scalar_block_names: None, next_scalar_block_local: 0 }
     }
 
     fn peek(&self) -> &Token {
@@ -1062,6 +1066,8 @@ impl Parser {
                         let typed_scalar = ty.as_deref().is_some_and(scalar_initializer_type);
                         init = Some(if typed_scalar && self.at_ident("if") {
                             self.parse_typed_scalar_if()?
+                        } else if typed_scalar && self.at_punct("{") {
+                            self.parse_typed_scalar_block()?
                         } else if typed_scalar && self.at_ident("match") {
                             let value = self.parse_match(true)?;
                             if matches!(&value,
@@ -1803,6 +1809,85 @@ impl Parser {
         self.parse_binary_suffix(e, 0, mode)
     }
 
+    fn fresh_scalar_block_local(&mut self, source: &str) -> String {
+        let taken = self.scalar_block_names.get_or_insert_with(|| {
+            self.toks.iter().filter_map(|t| match &t.tok {
+                Tok::Ident(name) => Some(name.clone()),
+                _ => None,
+            }).collect()
+        });
+        loop {
+            let name = format!("{SCALAR_BLOCK_LOCAL_PREFIX}{}_{source}", self.next_scalar_block_local);
+            self.next_scalar_block_local += 1;
+            if taken.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+
+    fn parse_typed_scalar_block(&mut self) -> RsaResult<Expr> {
+        let start = self.peek().clone();
+        let (mut body, tail) = self.parse_block_tail(false)?;
+        let mut tail = tail.ok_or_else(|| self.err(
+            &start, "scalar block initializer needs a tail value without a semicolon",
+        ))?;
+        // Both source and target see real Block/Let nodes. Rename
+        // the new scalar bindings only: the target's function-wide
+        // local naming must not conflate them with outer variables.
+        let mut scope = HashMap::new();
+        for stmt in &mut body {
+            let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
+                return Err(self.err(&start, "scalar block needs immutable explicitly typed scalar bindings"));
+            };
+            if !scalar_initializer_type(ty) {
+                return Err(self.err(&start, "scalar block needs immutable explicitly typed scalar bindings"));
+            }
+            if !ordinary_scalar_block_binding(name) {
+                return Err(self.err(&start, format!("scalar block needs an ordinary binding name, not `{name}`")));
+            }
+            // The initializer is in the OLD scope, even if its
+            // statement shadows the name used on its right side.
+            self.rewrite_scalar_block_value(value, &scope, &start)?;
+            let fresh = self.fresh_scalar_block_local(name);
+            scope.insert(std::mem::replace(name, fresh.clone()), fresh);
+        }
+        self.rewrite_scalar_block_value(&mut tail, &scope, &start)?;
+        body.push(Stmt::Expr(tail));
+        Ok(Expr::BuiltinPrint {
+            name: TYPED_SCALAR_BLOCK.into(),
+            args: vec![Expr::Block(body)],
+        })
+    }
+
+    fn rewrite_scalar_block_value(
+        &self,
+        expr: &mut Expr,
+        scope: &HashMap<String, String>,
+        start: &Token,
+    ) -> RsaResult<()> {
+        if let Expr::Call { func, .. } = expr {
+            if let Expr::Path(name) = func.as_ref() {
+                if scope.contains_key(name) {
+                    return Err(self.err(start, format!(
+                        "expected a function, found local binding `{name}` (rustc E0618)"
+                    )));
+                }
+            }
+        }
+        let allowed = match expr {
+            Expr::Binary(op, l, r) if matches!(op.as_str(), "+" | "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                scalar_block_atom(l, scope, false) && scalar_block_atom(r, scope, false)
+            }
+            _ => scalar_block_atom(expr, scope, true),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(self.err(start,
+                "scalar block needs scalar atoms, bare no-argument calls, or a simple addition or comparison"))
+        }
+    }
+
     // This value shape is introduced only for `let name: primitive = if`.
     // Require one value per arm; `expr;` is a discarded (unit) result.
     fn parse_typed_scalar_if(&mut self) -> RsaResult<Expr> {
@@ -2096,7 +2181,7 @@ impl Parser {
 
     /// Parse `{ stmts; tail-expr? }`: like parse_block, but a final
     /// expression with no `;` before `}` is the block's tail value.
-    /// Used for `match` arm bodies only; plain blocks keep M0 rules.
+    /// Used for `match` arms and bounded initializers; plain blocks keep M0 rules.
     fn parse_block_tail(
         &mut self,
         integer_statement_arm: bool,
@@ -2166,6 +2251,41 @@ impl Parser {
             }
         }
         Ok((stmts, None))
+    }
+}
+
+// In this slice a bare name is a new local, not a reserved word,
+// prelude variant pattern, or a nonstandard binding form.
+fn ordinary_scalar_block_binding(name: &str) -> bool {
+    name != "_"
+        && name.bytes().next().is_some_and(|c| c == b'_' || c.is_ascii_lowercase())
+        && !matches!(name,
+            "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" |
+            "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" |
+            "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" |
+            "self" | "static" | "struct" | "super" | "trait" | "true" | "type" |
+            "unsafe" | "use" | "where" | "while" | "async" | "await" | "dyn" |
+            "abstract" | "become" | "box" | "do" | "final" | "gen" | "macro" |
+            "override" | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield")
+}
+
+// Resolve just the names introduced by the bounded block. A
+// same-spelled local callee has already been rejected in the parser;
+// names from an enclosing scope are left to normal source resolution.
+fn scalar_block_atom(expr: &mut Expr, scope: &HashMap<String, String>, allow_call: bool) -> bool {
+    match expr {
+        Expr::Int(_) | Expr::Bool(_) => true,
+        Expr::Unary(op, inner) => op == "-" && matches!(inner.as_ref(), Expr::Int(_)),
+        Expr::Path(name) if name != "_" && !name.contains("::") => {
+            if let Some(replacement) = scope.get(name) {
+                name.clone_from(replacement);
+            }
+            true
+        }
+        Expr::Call { func, args, ty_args } if allow_call && args.is_empty() && ty_args.is_empty() => {
+            matches!(func.as_ref(), Expr::Path(_)) && scalar_block_atom(func, scope, false)
+        }
+        _ => false,
     }
 }
 

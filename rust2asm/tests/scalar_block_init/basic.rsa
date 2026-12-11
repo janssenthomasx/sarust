@@ -1,0 +1,7 @@
+fn main() {
+    let answer: i32 = {
+        let base: i32 = 4;
+        base
+    };
+    println!("{}", answer);
+}

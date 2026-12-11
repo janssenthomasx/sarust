@@ -362,3 +362,25 @@ expressions, aliases that the normal type checker does not equate, and
 checks still run and can conservatively reject later uses of the same
 enum. Those Rust-valid cases are reported as outside this slice, not as
 invalid Rust or native parity.
+
+## Direct typed scalar block initializers
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_block_init.py --out /path/to/new-results
+
+A direct `let answer: i32 = { let base: i32 = 4; base };` accepts the
+unshadowed `bool`, `i32`, `i64` and `u32` types. Inside the block, each
+binding must be immutable, explicitly typed and initialized, with an
+ordinary lowercase or underscore-prefixed local name (not a constructor
+pattern or keyword). The result is a final expression without a semicolon. Initializers and results
+accept scalar literals, proven initialized local reads, known bare
+zero-argument scalar functions, or one addition/comparison of pure
+scalar atoms. Comparisons of Boolean values use equality or inequality.
+
+Bindings introduced in this block get distinct target local names;
+a binding is not visible on its own right side or after this block.
+Evaluation stays at the original site and each initializer runs once,
+even if its value is read repeatedly. A skipped enclosing branch does
+not run its block. This does not extend general Rust block values,
+inferred or aliased results, owned bindings, mutation, other statements,
+nested blocks, or the target's signed literal magnitude.

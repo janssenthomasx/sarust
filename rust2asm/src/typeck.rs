@@ -83,7 +83,8 @@
 pub(crate) mod arithmetic;
 
 use crate::ast::{
-    has_i32_match_patterns, scalar_if_init_parts, scalar_match_init_parts, stmt_list_exits_fn,
+    has_i32_match_patterns, scalar_block_binding_source, scalar_block_init_parts, scalar_if_init_parts, scalar_match_init_parts,
+    stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
     AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
 };
@@ -1456,6 +1457,110 @@ impl<'a> TyCk<'a> {
         }
     }
 
+    fn scalar_block_operand(&self, expr: &Expr) -> RsaResult<Ty> {
+        if let Expr::Path(name) = expr {
+            if !self.binding(name).is_some_and(|local| local.initialized) {
+                return Err(self.err(format!(
+                    "`{name}` is not a proven initialized scalar local"
+                )));
+            }
+        }
+        if scalar_int_literal(expr).is_some() {
+            let value = scalar_int_literal_value(expr)
+                .ok_or_else(|| self.err("invalid scalar block integer literal".into()))?;
+            if value < -(i64::MAX as i128) || value > i64::MAX as i128 {
+                return Err(self.err("scalar block literal exceeds the target's signed literal magnitude".into()));
+            }
+        }
+        self.scalar_initializer_atom(expr, "block")
+    }
+
+    fn check_scalar_block_value(&self, expr: &Expr, expected: &Ty) -> RsaResult<()> {
+        if let Expr::Binary(op, l, r) = expr {
+            // The source shape allows only pure atoms in operands.
+            if matches!(l.as_ref(), Expr::Call { .. }) || matches!(r.as_ref(), Expr::Call { .. }) {
+                return Err(self.err("scalar block binary operands must be pure scalar atoms".into()));
+            }
+            let left = self.scalar_block_operand(l)?;
+            let right = self.scalar_block_operand(r)?;
+            match op.as_str() {
+                "+" => {
+                    let Ty::Int(name) = expected else {
+                        return Err(self.err("scalar block addition needs an integer result type".into()));
+                    };
+                    self.check_scalar_operand(l, &left, expected)?;
+                    self.check_scalar_operand(r, &right, expected)?;
+                    if let (Some(lhs), Some(rhs), Some((lo, hi))) =
+                        (scalar_int_literal_value(l), scalar_int_literal_value(r), int_range(name))
+                    {
+                        if lhs.checked_add(rhs).is_none_or(|sum| sum < lo || sum > hi) {
+                            return Err(self.err("scalar block literal addition would overflow".into()));
+                        }
+                    }
+                    self.check_against(expr, expected)
+                }
+                "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                    check_compat(&Ty::Bool, expected).map_err(|m| self.err(m))?;
+                    if matches!((&left, &right), (Ty::Bool, Ty::Bool)) && !matches!(op.as_str(), "==" | "!=") {
+                        return Err(self.err("scalar block comparisons of bool support `==` or `!=`".into()));
+                    }
+                    self.check_scalar_comparison(l, r, &left, &right)
+                }
+                _ => Err(self.err("unsupported scalar block operation".into())),
+            }
+        } else {
+            let ty = self.scalar_block_operand(expr)?;
+            self.check_scalar_operand(expr, &ty, expected)
+        }
+    }
+
+    fn check_scalar_block_init(
+        &mut self,
+        declared: &str,
+        expected: &Ty,
+        setup: &[Stmt],
+        tail: &Expr,
+    ) -> RsaResult<()> {
+        if !self.cx.is_source_scalar(self.cur, declared)
+            || !matches!(expected, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
+        {
+            return Err(self.err(format!(
+                "scalar block initializer type `{declared}` is not an unshadowed source primitive"
+            )));
+        }
+        self.push_scope();
+        let result = (|| {
+            for stmt in setup {
+                let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
+                    return Err(self.err("invalid checked scalar block binding".into()));
+                };
+                let source = scalar_block_binding_source(name)
+                    .ok_or_else(|| self.err("missing checked scalar block binding name".into()))?;
+                if !self.cx.is_scalar_block_binding(self.cur, source) {
+                    return Err(self.err(format!(
+                        "scalar block binding `{source}` conflicts with a source item"
+                    )));
+                }
+                let inner = parse_ty_str(ty, self.cur, self.cx);
+                if !self.cx.is_source_scalar(self.cur, ty)
+                    || !matches!(inner, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
+                {
+                    return Err(self.err(format!(
+                        "scalar block local type `{ty}` is not an unshadowed source primitive"
+                    )));
+                }
+                self.check_scalar_block_value(value, &inner)?;
+                // Normal Let type checking and registration in this
+                // lexical scope, after validation of the right side.
+                self.walk_stmts(std::slice::from_ref(stmt))?;
+            }
+            self.walk_expr(tail)?;
+            self.check_scalar_block_value(tail, expected)
+        })();
+        self.pop_scope();
+        result
+    }
+
     fn check_scalar_if_init(
         &self,
         declared: &str,
@@ -1657,14 +1762,19 @@ impl<'a> TyCk<'a> {
                     // the same name (shadowing), so it is walked
                     // before the new binding is declared.
                     if let Some(e) = init {
-                        self.walk_expr(e)?;
+                        let scalar_block = scalar_block_init_parts(e);
+                        if scalar_block.is_none() {
+                            self.walk_expr(e)?;
+                        }
                         let unit_enum = if *mutable { None } else {
                             self.unit_enum_initializer(e, ty.as_deref())
                         };
                         match ty {
                             Some(t) => {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
-                                if let Some(parts) = scalar_if_init_parts(e) {
+                                if let Some((setup, tail)) = scalar_block {
+                                    self.check_scalar_block_init(t, &ann, setup, tail)?;
+                                } else if let Some(parts) = scalar_if_init_parts(e) {
                                     self.check_scalar_if_init(t, &ann, parts)?;
                                 } else if let Some((_, arms)) = scalar_match_init_parts(e) {
                                     self.check_scalar_match_init(t, &ann, arms)?;
@@ -1674,6 +1784,9 @@ impl<'a> TyCk<'a> {
                                 self.declare_binding(name.clone(), ann, *mutable, true);
                             }
                             None => {
+                                if scalar_block.is_some() {
+                                    return Err(self.err("scalar block needs a result type annotation".into()));
+                                }
                                 self.check_unannotated_lit(e)?;
                                 self.declare_binding(name.clone(), self.infer(e), *mutable, true);
                             }

@@ -1,0 +1,17 @@
+fn main() {
+    let big: i64 = {
+        let left: i64 = 5000000000;
+        left + 1
+    };
+    let large: u32 = {
+        let start: u32 = 4000000000u32;
+        start + 3
+    };
+    let flag: bool = {
+        let pivot: i64 = 5000000000;
+        big > pivot
+    };
+    if flag {
+        println!("{} {}", big, large);
+    }
+}

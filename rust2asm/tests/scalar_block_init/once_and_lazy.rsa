@@ -1,0 +1,26 @@
+fn ping() -> i32 {
+    println!("ping");
+    return 5;
+}
+
+fn unexpected() -> i32 {
+    println!("unexpected");
+    return 0;
+}
+
+fn main() {
+    println!("start");
+    if false {
+        let skipped: i32 = {
+            let candidate: i32 = unexpected();
+            candidate
+        };
+        println!("{}", skipped);
+    }
+    let got: i32 = {
+        let ping: i32 = ping();
+        let sum: i32 = ping + ping;
+        sum
+    };
+    println!("{}", got);
+}
