@@ -68,6 +68,7 @@ struct StatementBlock {
 enum TailMode {
     None,
     Scalar,
+    ScalarWithBlock,
     Unit,
 }
 
@@ -808,7 +809,15 @@ impl Parser {
             (None, false)
         };
         let tail = if possible_scalar {
-            TailMode::Scalar
+            // A nested value block is a separate, narrower slice
+            // than the existing alias and if-branch scalar tails.
+            if generics.is_empty() && name != "main"
+                && ret.as_deref().is_some_and(scalar_initializer_type)
+            {
+                TailMode::ScalarWithBlock
+            } else {
+                TailMode::Scalar
+            }
         } else if source_unit_return(ret.as_deref()) {
             TailMode::Unit
         } else {
@@ -1018,8 +1027,9 @@ impl Parser {
                 continue;
             }
             let stmt = self.parse_stmt(
-                (tail == TailMode::Scalar).then_some(&mut found_tail),
+                matches!(tail, TailMode::Scalar | TailMode::ScalarWithBlock).then_some(&mut found_tail),
                 (tail == TailMode::Unit).then_some(&mut has_unit_call_tail),
+                tail == TailMode::ScalarWithBlock,
             )?;
             if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
                 first_bare_return = Some((stmts.len(), self.pos));
@@ -1044,6 +1054,7 @@ impl Parser {
         &mut self,
         mut scalar_tail: Option<&mut bool>,
         unit_call_tail: Option<&mut bool>,
+        allow_scalar_block_tail: bool,
     ) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
         // x = 1;`) cannot affect scope or visibility; classify them here
@@ -1068,7 +1079,9 @@ impl Parser {
                         init = Some(if typed_scalar && self.at_ident("if") {
                             self.parse_typed_scalar_if()?
                         } else if typed_scalar && self.at_punct("{") {
-                            self.parse_typed_scalar_block()?
+                            self.parse_typed_scalar_block(
+                                "scalar block initializer needs a tail value without a semicolon",
+                            )?
                         } else if typed_scalar && self.at_ident("match") {
                             let value = self.parse_match(true)?;
                             if matches!(&value,
@@ -1157,6 +1170,15 @@ impl Parser {
             let e = self.parse_unit_if_let_stmt()?;
             self.eat_punct(";");
             return Ok(Stmt::Expr(e));
+        }
+        if let Some(found_tail) = scalar_tail.as_deref_mut() {
+            if allow_scalar_block_tail && self.starts_final_braced_expr() {
+                let value = self.parse_typed_scalar_block(
+                    "scalar function tail block needs a value without a semicolon",
+                )?;
+                *found_tail = true;
+                return Ok(Stmt::Return(Some(value)));
+            }
         }
         let start = self.pos;
         let e = match scalar_tail.as_deref_mut() {
@@ -1848,12 +1870,34 @@ impl Parser {
         }
     }
 
-    fn parse_typed_scalar_block(&mut self) -> RsaResult<Expr> {
+    /// Only a direct brace expression in final function-tail position
+    /// can use this grammar. Peek through tokens (not source text) so
+    /// discarded blocks, postfixes, and string braces do not qualify.
+    fn starts_final_braced_expr(&self) -> bool {
+        if !self.at_punct("{") {
+            return false;
+        }
+        let mut depth = 0;
+        let mut tokens = self.toks[self.pos..].iter();
+        while let Some(token) = tokens.next() {
+            match &token.tok {
+                Tok::Punct(p) if p == "{" => depth += 1,
+                Tok::Punct(p) if p == "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(tokens.next(), Some(Token { tok: Tok::Punct(p), .. }) if p == "}");
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_typed_scalar_block(&mut self, missing_tail: &str) -> RsaResult<Expr> {
         let start = self.peek().clone();
         let (body, tail) = self.parse_block_tail(false)?;
-        let tail = tail.ok_or_else(|| self.err(
-            &start, "scalar block initializer needs a tail value without a semicolon",
-        ))?;
+        let tail = tail.ok_or_else(|| self.err(&start, missing_tail))?;
         self.build_typed_scalar_block(body, tail, &start)
     }
 
@@ -2246,7 +2290,7 @@ impl Parser {
             }
             // `let` / `return` can never be a tail value.
             if self.at_ident("let") || self.at_ident("return") {
-                stmts.push(self.parse_stmt(None, None)?);
+                stmts.push(self.parse_stmt(None, None, false)?);
                 continue;
             }
             // Attributes on a tail expression cannot affect scope or

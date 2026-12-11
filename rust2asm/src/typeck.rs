@@ -83,7 +83,7 @@
 pub(crate) mod arithmetic;
 
 use crate::ast::{
-    has_i32_match_patterns, scalar_block_binding_source, scalar_block_init_parts, scalar_if_init_parts, scalar_match_init_parts,
+    has_i32_match_patterns, scalar_block_binding_source, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
     stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
     AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
@@ -537,6 +537,7 @@ pub(crate) struct TyCk<'a> {
     cur: &'a [String],
     cx: &'a Cx,
     ret_ty: Ty,
+    declared_ret: Option<String>,
 }
 
 impl<'a> TyCk<'a> {
@@ -552,6 +553,7 @@ impl<'a> TyCk<'a> {
                 .as_ref()
                 .map(|r| parse_ty_str(r, cur, cx))
                 .unwrap_or(Ty::Unit),
+            declared_ret: f.ret.clone(),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -1289,7 +1291,7 @@ impl<'a> TyCk<'a> {
             return Err(unsupported());
         }
         let scoped_value = value_match && arms.iter().any(|arm| {
-            arm.tail.as_ref().is_some_and(|tail| scalar_block_init_parts(tail).is_some())
+            arm.tail.as_ref().is_some_and(|tail| scalar_block_parts(tail).is_some())
         });
         let ty = match scrutinee {
             Expr::Path(path) if !path.contains("::") => {
@@ -1523,7 +1525,7 @@ impl<'a> TyCk<'a> {
         }
     }
 
-    fn check_scalar_block_init(
+    fn check_scalar_block(
         &mut self,
         declared: &str,
         expected: &Ty,
@@ -1534,7 +1536,7 @@ impl<'a> TyCk<'a> {
             || !matches!(expected, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
         {
             return Err(self.err(format!(
-                "scalar block initializer type `{declared}` is not an unshadowed source primitive"
+                "scalar block result type `{declared}` is not an unshadowed source primitive"
             )));
         }
         self.push_scope();
@@ -1573,8 +1575,8 @@ impl<'a> TyCk<'a> {
     fn check_scalar_if_value(
         &mut self, declared: &str, expected: &Ty, value: &Expr,
     ) -> RsaResult<()> {
-        if let Some((setup, tail)) = scalar_block_init_parts(value) {
-            self.check_scalar_block_init(declared, expected, setup, tail)
+        if let Some((setup, tail)) = scalar_block_parts(value) {
+            self.check_scalar_block(declared, expected, setup, tail)
         } else {
             let ty = self.scalar_if_operand(value)?;
             self.check_scalar_operand(value, &ty, expected)
@@ -1617,8 +1619,8 @@ impl<'a> TyCk<'a> {
         for arm in arms {
             let value = arm.tail.as_ref()
                 .ok_or_else(|| self.err("missing scalar match arm value".into()))?;
-            if let Some((setup, tail)) = scalar_block_init_parts(value) {
-                self.check_scalar_block_init(declared, expected, setup, tail)?;
+            if let Some((setup, tail)) = scalar_block_parts(value) {
+                self.check_scalar_block(declared, expected, setup, tail)?;
                 continue;
             }
             let actual = self.scalar_initializer_atom(value, "match")?;
@@ -1848,7 +1850,7 @@ impl<'a> TyCk<'a> {
                     // the same name (shadowing), so it is walked
                     // before the new binding is declared.
                     if let Some(e) = init {
-                        let scalar_block = scalar_block_init_parts(e);
+                        let scalar_block = scalar_block_parts(e);
                         if scalar_block.is_none() {
                             self.walk_expr(e)?;
                         }
@@ -1859,7 +1861,7 @@ impl<'a> TyCk<'a> {
                             Some(t) => {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
                                 if let Some((setup, tail)) = scalar_block {
-                                    self.check_scalar_block_init(t, &ann, setup, tail)?;
+                                    self.check_scalar_block(t, &ann, setup, tail)?;
                                 } else if let Some(parts) = scalar_if_init_parts(e) {
                                     self.check_scalar_if_init(t, &ann, parts)?;
                                 } else if let Some((_, arms)) = scalar_match_init_parts(e) {
@@ -1897,9 +1899,19 @@ impl<'a> TyCk<'a> {
                 }
                 Stmt::Return(e) => {
                     if let Some(e) = e {
-                        self.walk_expr(e)?;
                         let ret = self.ret_ty.clone();
-                        self.check_against(e, &ret)?;
+                        if let Some((setup, tail)) = scalar_block_parts(e) {
+                            // The contextual source result, not a
+                            // mapped SLA scalar or inferred block
+                            // type, governs this lexical block.
+                            let Some(declared) = self.declared_ret.clone() else {
+                                return Err(self.err("scalar function tail block needs a declared primitive return type".into()));
+                            };
+                            self.check_scalar_block(&declared, &ret, setup, tail)?;
+                        } else {
+                            self.walk_expr(e)?;
+                            self.check_against(e, &ret)?;
+                        }
                     } else if !matches!(self.ret_ty, Ty::Unit) {
                         return Err(self.err(format!(
                             "mismatched types: expected `{}`, found `()` (rustc E0308)",

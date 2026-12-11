@@ -34,8 +34,9 @@ pub(crate) const PRINT_FORMATTED: &str = "__rsa_print_formatted";
 /// It wraps an ordinary If so the existing visitors see its branches. An
 /// ordinary statement-if or a discarded branch cannot forge this marker.
 pub(crate) const TYPED_SCALAR_IF: &str = "__rsa_typed_scalar_if";
-/// A source scalar block in a direct typed let, with ordinary scoped
-/// statements and a final expression under a private marker.
+/// A source scalar block at a checked scalar result (binding, branch,
+/// arm or function tail), with ordinary scoped statements and a final
+/// expression under a private marker.
 pub(crate) const TYPED_SCALAR_BLOCK: &str = "__rsa_typed_scalar_block";
 pub(crate) const SCALAR_BLOCK_LOCAL_PREFIX: &str = "__rsa_scalar_block_";
 
@@ -47,7 +48,7 @@ pub(crate) fn scalar_block_binding_source(name: &str) -> Option<&str> {
 }
 
 
-pub(crate) fn scalar_block_init_parts(expr: &Expr) -> Option<(&[Stmt], &Expr)> {
+pub(crate) fn scalar_block_parts(expr: &Expr) -> Option<(&[Stmt], &Expr)> {
     let Expr::BuiltinPrint { name, args } = expr else {
         return None;
     };

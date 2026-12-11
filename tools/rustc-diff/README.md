@@ -432,3 +432,22 @@ initialization, and complex patterns are not added. Valid Rust
 outside this subset receives a diagnostic and is not counted as native
 parity. The suite separately checks source-invalid bounds and assignment
 to the immutable loop variable.
+
+## Direct scalar function tail blocks
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_tail_block.py --out /path/to/new-results
+
+A direct, final brace expression such as
+`fn answer() -> i32 { { let base: i32 = 4; base } }` is accepted in a
+non-generic helper with an explicit, unshadowed `bool`, `i32`, `i64` or
+`u32` result. It uses the typed scalar block subset above: each local
+is immutable, explicitly typed, initialized, and scoped to the block.
+The final value must match the declared return type; a semicolon inside
+the block discards the value and is not equivalent. An outer return
+that exits first does not run the block.
+
+Aliases, generic helpers, `main`, extra brace expressions inside `if` arms, explicit
+`return { ... }`, and discarded nonterminal blocks are unchanged. This
+does not introduce new general block values, inferred or owned bindings,
+or additional statement forms.

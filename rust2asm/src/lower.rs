@@ -50,7 +50,7 @@
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
-    is_format_builtin, scalar_block_init_parts, scalar_if_init_parts, scalar_match_init_parts,
+    is_format_builtin, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
     source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
@@ -5381,7 +5381,7 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
-    if let Some((setup, tail)) = scalar_block_init_parts(e) {
+    if let Some((setup, tail)) = scalar_block_parts(e) {
         let ty = norm_ty(expected_ty);
         if !cx.is_source_scalar(cur, &ty) {
             return Err(RsaError::lower("typed scalar block lost its source result type"));
@@ -5413,7 +5413,7 @@ fn lower_expected(
         }
         let render = |expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
         let branch_value = |expr| -> RsaResult<String> {
-            if scalar_block_init_parts(expr).is_some() {
+            if scalar_block_parts(expr).is_some() {
                 // Keep the checked block where this branch computes
                 // its result, rather than hoisting any of its bindings.
                 return lower_expected(
@@ -5441,7 +5441,7 @@ fn lower_expected(
             return Err(RsaError::lower("typed scalar match lost its source result type"));
         }
         let render = |expr: &Expr| {
-            if scalar_block_init_parts(expr).is_some() {
+            if scalar_block_parts(expr).is_some() {
                 // This block is evaluated in the matching arm,
                 // never along the path deciding which arm to run.
                 lower_expected(
@@ -5545,7 +5545,7 @@ fn lower_i32_match_value(
         } else {
             render(tail)?
         };
-        if ty == "bool" || scalar_block_init_parts(tail).is_some() {
+        if ty == "bool" || scalar_block_parts(tail).is_some() {
             result.push_str(&arm_value);
         } else {
             result.push_str(&format!("({arm_value} as {ty})"));
