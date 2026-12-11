@@ -361,6 +361,7 @@ mod tests {
                 params: vec![],
                 ret: None,
                 body: vec![],
+                has_implicit_tail: false,
             })],
         };
         let e = assert_no_attrs_file(&f).unwrap_err();

@@ -27,22 +27,43 @@ REJECT = (
      b"E0308", b"each reachable branch"),
     ("literal_range", "fn f() -> u32 { 4294967296 }",
      b"literal out of range for `u32`", b"literal out of range for `u32`"),
+    ("alias_mismatch", "type A = i64; fn f() -> A { false }", b"E0308", b"expected `i64`"),
+    ("nested_alias_mismatch",
+     "type V = i32; mod nested { type V = bool; fn f() -> V { 3 } }",
+     b"E0308", b"expected `bool`"),
+    ("alias_literal_range", "type A = u32; fn f() -> A { 4294967296 }",
+     b"literal out of range for `u32`", b"literal out of range for `u32`"),
+    ("cyclic_alias", "type A = B; type B = A; fn f() -> A { 3 }",
+     b"E0391", b"cyclic type alias"),
 )
 
 SUBSET_LIMIT = (
     ("discarded_if", "fn f(x: bool) -> i32 { if x { 3 } else { 4 }; 5 }",
      b"only as a scalar function tail"),
-    ("alias_return", "type Value = i32; fn f() -> Value { 3 }",
-     b"unsupported tail expression"),
+    ("char_alias", "type A = char; fn f() -> A { 'a' }", b"same-module alias"),
+    ("nominal_alias", "struct S { x: i32 } type A = S; fn f() -> A { S { x: 3 } }",
+     b"non-primitive or ambiguous type binding"),
+    ("shadowed_primitive", "struct i32 { x: bool } type A = i32; fn f() -> A { i32 { x: true } }",
+     b"non-primitive or ambiguous type binding"),
+    ("imported_primitive_shadow",
+     "mod m { pub(crate) struct S { x: i32 } "
+     "pub(crate) fn make() -> S { return S { x: 3 }; } } use crate::m::S as i32; "
+     "type A = i32; fn f() -> A { m::make() }", b"non-primitive or ambiguous type binding"),
+    ("generic_shadow", "type A = i32; fn f<A>(x: A) -> A { x }", b"generic parameter"),
+    ("cross_module_alias", "mod m { pub(crate) type V = i32; } type A = m::V; fn f() -> A { 3 }",
+     b"same-module alias"),
 )
 
 
-def check(out, name, source, tools, rust_reason=None, rsa_reason=None):
+def check(out, name, source, tools, rust_reason=None, rsa_reason=None, modules=()):
     rustc, rsa, sla, sa = tools
     d = out / name
     d.mkdir()
     (d / "case.rs").write_bytes(source)
     (d / "case.rsa").write_bytes(source)
+    for stem, body in modules:
+        (d / (stem + ".rs")).write_bytes(body)
+        (d / (stem + ".rsa")).write_bytes(body)
     oracle = run("rustc", [rustc, "--edition", "2021", "-O", "case.rs", "-o", "oracle"], d)
     front = run("rsa", [rsa, "--emit-sla", "case.rsa", "case.sla"], d)
     if rsa_reason is not None:
@@ -88,17 +109,21 @@ def main():
     tools = (tool("RUSTC", "rustc"), tool("R2A", "rust2asm"),
              tool("SLA_BIN", "sla"), tool("SA_EXE", "sa"))
     cases = [
-        (name, (root / (name + ".rsa")).read_bytes(), None, None)
-        for name in ("scalars", "branches", "explicit_control")
+        (name, (root / (name + ".rsa")).read_bytes(), None, None, ())
+        for name in ("scalars", "branches", "explicit_control", "aliases")
     ]
-    cases.extend((name, (body + "\nfn main() {}\n").encode(), rust, rsa)
+    file_alias = root / "file_alias"
+    cases.append(("file_alias", (file_alias / "main.rsa").read_bytes(), None, None,
+                  (("counters", (file_alias / "counters.rsa").read_bytes()),)))
+    cases.extend((name, (body + "\nfn main() {}\n").encode(), rust, rsa, ())
                  for name, body, rust, rsa in REJECT)
-    cases.extend((name, (body + "\nfn main() {}\n").encode(), None, rsa)
+    cases.extend((name, (body + "\nfn main() {}\n").encode(), None, rsa, ())
                  for name, body, rsa in SUBSET_LIMIT)
     passed = 0
-    for name, source, rust_reason, rsa_reason in cases:
+    for name, source, rust_reason, rsa_reason, modules in cases:
         try:
-            print(f"PASS {name}: {check(out, name, source, tools, rust_reason, rsa_reason)}")
+            details = check(out, name, source, tools, rust_reason, rsa_reason, modules)
+            print(f"PASS {name}: {details}")
             passed += 1
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             print(f"FAIL {name}: {error}")

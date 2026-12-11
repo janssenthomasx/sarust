@@ -47,3 +47,41 @@ fn discarded_branches_do_not_become_implicit_returns() {
     assert!(err.contains("only as a scalar function tail"), "{err}");
     assert!(emit_sla(include_str!("scalar_tail/explicit_control.rsa")).is_ok());
 }
+
+#[test]
+fn a_tail_uses_the_alias_in_the_signature_module() {
+    let sla = emit_sla(include_str!("scalar_tail/aliases.rsa")).unwrap();
+    assert!(sla.contains("fn constant() -> i32"), "{sla}");
+    assert!(sla.contains("fn wide__constant() -> i64"), "{sla}");
+    assert!(sla.contains("fn unsigned__maximum() -> u32"), "{sla}");
+    assert!(sla.contains("fn invert(x: bool) -> bool"), "{sla}");
+
+    let wrong = "type Number = i32; mod inner { type Number = bool; fn f() -> Number { 3 } }";
+    let err = emit_sla(wrong).unwrap_err().to_string();
+    assert!(
+        err.contains("E0308") && err.contains("expected `bool`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn implicit_tails_require_a_source_primitive_not_a_compatible_sla_spelling() {
+    for (source, reason) in [
+        ("type A = char; fn f() -> A { 'a' }", "same-module alias"),
+        (
+            "struct i32 { n: bool } type A = i32; fn f() -> A { i32 { n: true } }",
+            "non-primitive or ambiguous",
+        ),
+        (
+            "type A = i32; fn f<A>(value: A) -> A { value }",
+            "generic parameter",
+        ),
+        (
+            "type A = B; type B = A; fn f() -> A { 3 }",
+            "cyclic type alias",
+        ),
+    ] {
+        let err = emit_sla(source).unwrap_err().to_string();
+        assert!(err.contains(reason), "{source}: {err}");
+    }
+}

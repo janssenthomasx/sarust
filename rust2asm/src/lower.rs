@@ -455,6 +455,13 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // summaries; `Cx` is rebuilt from the monomorphized crate so the
     // scan pass, summaries and lowering see only concrete fns.
     let cx0 = Cx::build(krate)?;
+    for module in &krate.modules {
+        for item in &module.items {
+            if let Item::Fn(f) = item {
+                cx0.check_implicit_tail(f, module)?;
+            }
+        }
+    }
     let mono = monomorphize(krate, &cx0)?;
     let mut cx = Cx::build(&mono)?;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
@@ -831,17 +838,24 @@ fn strip_borrow(norm: &str) -> Option<(bool, &str)> {
 /// if the normalized type is exactly an alias name, replace it with
 /// the target, depth-guarded. Non-alias types come back unchanged.
 pub(crate) fn expand_alias_ty(ty: &str, module: &[String], cx: &Cx) -> String {
-    let mut cur = norm_ty(ty);
-    for _ in 0..32 {
+    alias_type_chain(ty, module, cx)
+        .last()
+        .expect("alias chain contains the original type")
+}
+
+fn alias_type_chain<'a>(
+    ty: &str,
+    module: &'a [String],
+    cx: &'a Cx,
+) -> impl Iterator<Item = String> + 'a {
+    std::iter::successors(Some(norm_ty(ty)), move |cur| {
         if cur.contains("::") {
-            break;
+            None
+        } else {
+            cx.type_alias(module, cur).map(|target| norm_ty(target))
         }
-        match cx.type_alias(module, &cur) {
-            Some(t) => cur = norm_ty(t),
-            None => break,
-        }
-    }
-    cur
+    })
+    .take(33) // The original type plus at most 32 alias hops.
 }
 
 /// Outcome of matching one type pattern against a concrete type.
@@ -2325,6 +2339,58 @@ impl Cx {
     /// D11 Step 2: target type string of a same-module type alias, if any.
     pub(crate) fn type_alias(&self, module: &[String], name: &str) -> Option<&String> {
         self.type_aliases.get(&(module.to_vec(), name.to_string()))
+    }
+
+    /// Prove that a syntactic tail can use the existing scalar return
+    /// path. Resolve in the signature's module before monomorphization;
+    /// mapping a nominal type or `char` to a scalar in SLA is not proof
+    /// of a Rust primitive. This does not extend alias paths/imports.
+    fn check_implicit_tail(&self, f: &FnItem, module: &LoadedModule) -> RsaResult<()> {
+        if !f.has_implicit_tail {
+            return Ok(());
+        }
+        let ret = f.ret.as_deref().unwrap_or("()");
+        let reject = |reason: &str| {
+            RsaError::lower(format!(
+                "unsupported tail expression in fn '{}' with return type '{ret}': {reason}",
+                f.name
+            ))
+        };
+        if f.generics.iter().any(|p| p.name == ret) {
+            return Err(reject("the return name denotes a generic parameter"));
+        }
+        let mut terminal = String::new();
+        for name in alias_type_chain(ret, &module.path, self) {
+            // `rsa_std` imports are omitted by the source namespace
+            // walk; a colliding spelling cannot prove a primitive.
+            let ignored_import = module.items.iter().any(|item| {
+                let Item::Use { path, alias, .. } = item else {
+                    return false;
+                };
+                path.split("::").next() == Some("rsa_std")
+                    && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name.as_str())
+            });
+            let other_binding = match self.resolve_segments(&module.path, &[&name]) {
+                Ok(SegTarget::Item(m, n)) => self.items[&(m, n)].kind != Kind::Fn,
+                Ok(SegTarget::External(_)) | Err(SegFail::Retry) => false,
+                Ok(SegTarget::Module(_) | SegTarget::PkgModule(..)) | Err(SegFail::Hard(_)) => true,
+            };
+            if ignored_import || other_binding {
+                return Err(reject(&format!(
+                    "'{name}' has a non-primitive or ambiguous type binding in this module"
+                )));
+            }
+            terminal = name;
+        }
+        if self.type_alias(&module.path, &terminal).is_some() {
+            return Err(reject("type expansion is too deep (cyclic type alias?)"));
+        }
+        if matches!(terminal.as_str(), "bool" | "i32" | "i64" | "u32") {
+            return Ok(());
+        }
+        Err(reject(
+            "expected `bool`, `i32`, `i64`, `u32`, or a same-module alias to one of them",
+        ))
     }
 
     /// Register one resolved alias in its module. A `pub` / `pub(crate)`

@@ -1,0 +1,10 @@
+type Count = Wide;
+type Wide = i64;
+
+pub(crate) fn next(x: Count) -> Count { x + 1 }
+
+pub(crate) mod inner {
+    type Count = bool;
+
+    pub(crate) fn ready(n: i32) -> Count { n > 7 }
+}

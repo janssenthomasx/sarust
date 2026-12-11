@@ -1,0 +1,9 @@
+mod counters;
+
+type Count = i32;
+
+fn root_value() -> Count { 7 }
+
+fn main() {
+    println!("{} {} {}", root_value(), counters::next(4294967296), counters::inner::ready(8));
+}

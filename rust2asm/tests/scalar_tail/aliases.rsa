@@ -1,0 +1,31 @@
+type Number = i32;
+type Count = Number;
+type Flag = bool;
+
+fn constant() -> Count { 3 }
+
+fn wrapping_next(x: Count) -> Count { x + 1 }
+
+fn invert(x: bool) -> Flag { !x }
+
+mod wide {
+    pub(crate) fn choose(b: bool, x: Number) -> Number {
+        if b { x } else { x + 1 }
+    }
+
+    pub(crate) fn constant() -> Number { 4294967296 }
+
+    type Number = i64;
+}
+
+mod unsigned {
+    type Number = u32;
+
+    pub(crate) fn maximum() -> Number { 4294967295 }
+}
+
+fn main() {
+    let base = wide::constant();
+    println!("{} {} {}", constant(), wrapping_next(2147483647), invert(false));
+    println!("{} {} {}", wide::choose(true, base), wide::choose(false, base), unsigned::maximum());
+}

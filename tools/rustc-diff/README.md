@@ -87,8 +87,12 @@ The gate uses the same Rust source in both compilers and compares native
 exit status, stdout, and stderr. It also checks source error categories and
 reports deliberate subset limits separately. The supported forms are a final
 expression or a direct final `if`/`else` (including `else if`) of a function
-declared with `bool`, `i32`, `i64`, or `u32`. These use the checked explicit
-return path. A semicolon does not become an implicit return; a value-bearing
-`if` outside the tail is still outside the subset. This does not add general
-block values, return-type alias inference, or implicit aggregate/reference
-returns.
+declared with `bool`, `i32`, `i64`, `u32`, or an ordinary same-module type alias
+to one of them. The alias chain is resolved in the function's own module,
+including file modules, and its source type must be an unshadowed primitive.
+The parse-only CLI recognizes the syntax; `--emit-sla` verifies the type
+after loading the crate and before generating any SLA.
+These forms use the checked explicit return path. A semicolon does not become
+an implicit return; a value-bearing `if` outside the tail is still outside
+the subset. This does not add general block values, imported or qualified
+alias resolution, or implicit aggregate/reference returns.

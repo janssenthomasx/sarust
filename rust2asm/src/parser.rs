@@ -759,16 +759,19 @@ impl Parser {
             self.expect_punct(")")?;
             break;
         }
-        let mut ret = None;
-        if self.eat_punct("->") {
-            ret = Some(self.parse_type()?);
-        }
-        // Directly spelled scalar returns (including direct tail `if`
-        // branches) use the checked explicit-return path. This does not
-        // make general blocks value-producing or change aggregate and
-        // reference-returning functions.
-        let scalar_tail = matches!(ret.as_deref(), Some("bool" | "i32" | "i64" | "u32"));
-        let (body, _) = self.parse_statement_block(scalar_tail)?;
+        let (ret, possible_scalar) = if self.eat_punct("->") {
+            let start = self.pos;
+            let ty = self.parse_type()?;
+            // A single name may be a supported scalar or a lexical alias.
+            // Parse the syntax here; only the resolved source type may
+            // authorize the synthesized return before lowering.
+            let bare_name =
+                self.pos == start + 1 && matches!(&self.toks[start].tok, Tok::Ident(_));
+            (Some(ty), bare_name)
+        } else {
+            (None, false)
+        };
+        let (body, has_tail) = self.parse_statement_block(possible_scalar)?;
         Ok(FnItem {
             name,
             vis,
@@ -777,6 +780,7 @@ impl Parser {
             params,
             ret,
             body,
+            has_implicit_tail: has_tail,
         })
     }
 
@@ -1112,7 +1116,7 @@ impl Parser {
             }
             return Err(self.err(
                 self.peek(),
-                "unsupported tail expression outside a function body returning `bool`, `i32`, `i64` or `u32`; use explicit `return` for a function result or `;` to discard the value",
+                "unsupported tail expression outside a scalar function body; use explicit `return` for a function result or `;` to discard the value",
             ));
         }
         Err(self.err(self.peek(), "expected ';' after expression statement"))

@@ -163,6 +163,9 @@ pub struct FnItem {
     pub params: Vec<Param>,
     pub ret: Option<String>,
     pub body: Vec<Stmt>,
+    /// A tail was normalized to a return and needs its declared source
+    /// type verified as scalar at crate name resolution.
+    pub has_implicit_tail: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
