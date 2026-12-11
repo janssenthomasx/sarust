@@ -198,6 +198,20 @@ sites, and scalar-valued tails keep their original lowering. A unit `main`
 cannot declare parameters. The gate compares raw native status and outputs
 and separately checks invalid source and known limits. Unit aliases, general
 tuple/block expressions, and `Result`- or nominal-typed entry points do not
-gain a zero-exit fallback from this change. Statements written after a
-top-level `return;` may still produce an unsupported unreachable target
-block; this fix does not prune them.
+gain a zero-exit fallback from this change.
+
+## Closed literal statements after a unit return
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_dead_unit_tail.py --out /path/to/new-results
+
+After a direct top-level `return;` in a unit function, a suffix of plain
+unqualified `println!("literal");` statements and `if` arms made only of
+those statements with literal Boolean conditions is not emitted into SLA.
+This prevents an unreachable trailing block that the target could not
+terminate. The full body still passes through parsing, source checks,
+ownership checks, and ordinary lowering; only successful output is eligible
+for truncation. A return inside a branch is not a cutoff. Bindings, computed
+conditions, extra formatting arguments or placeholders, qualified macros, and other
+unproven dead statements keep their previous behavior. This is not a
+general reachability analysis or a new support claim for other dead code.

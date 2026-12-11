@@ -12905,10 +12905,24 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     }
     s.push_str(" {\n");
     let in_main = mangled == "main";
+    let mut end_after_return = None;
     for stmt in &f.body {
         s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
+        if source_unit
+            && f.closed_dead_tail
+            && end_after_return.is_none()
+            && matches!(stmt, Stmt::Return(None))
+        {
+            end_after_return = Some(s.len());
+        }
     }
-    let ends_returning = match f.body.last() {
+    // Scope, type/ownership and lowering all saw the complete body.
+    // Only now omit the proven literal suffix from emitted SLA: neither
+    // backend can always terminate the otherwise unreachable block.
+    if let Some(end) = end_after_return {
+        s.truncate(end);
+    }
+    let ends_returning = end_after_return.is_some() || match f.body.last() {
         Some(Stmt::Return(_)) => true,
         Some(Stmt::Expr(e @ Expr::If { els: Some(_), .. })) => {
             // An exhaustive `if` still falls through if a branch only

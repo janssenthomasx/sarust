@@ -50,6 +50,13 @@ enum ExprMode {
     BeforeBlock,
 }
 
+struct StatementBlock {
+    stmts: Vec<Stmt>,
+    has_tail: bool,
+    /// Statement index and first token past a direct bare return.
+    first_bare_return: Option<(usize, usize)>,
+}
+
 const BIN_PREC: &[(&str, u8)] = &[
     // `..` (M3): lowest precedence, like Rust — `a + 1..b` is
     // `(a + 1)..b` and `0..len(v) + 1` is `0..(len(v) + 1)`.
@@ -778,7 +785,19 @@ impl Parser {
         } else {
             (None, false)
         };
-        let (body, has_tail) = self.parse_statement_block(possible_scalar)?;
+        let block = self.parse_statement_block(possible_scalar)?;
+        let closed_dead_tail = generics.is_empty()
+            && block.first_bare_return.is_some_and(|(stmt, after_return)| {
+                let suffix = &block.stmts[stmt + 1..];
+                // The AST represents print builtins by their last path
+                // segment. Do not treat a qualified lookalike as the
+                // ordinary Rust macro or ignore statement attributes.
+                !suffix.is_empty()
+                    && suffix.iter().all(closed_literal_stmt)
+                    && self.toks[after_return..self.pos].iter().all(|t| {
+                        !matches!(&t.tok, Tok::Punct(p) if p == "::" || p == "#")
+                    })
+            });
         Ok(FnItem {
             name,
             vis,
@@ -786,8 +805,9 @@ impl Parser {
             generics,
             params,
             ret,
-            body,
-            has_implicit_tail: has_tail,
+            body: block.stmts,
+            has_implicit_tail: block.has_tail,
+            closed_dead_tail,
         })
     }
 
@@ -943,16 +963,17 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> RsaResult<Vec<Stmt>> {
-        self.parse_statement_block(false).map(|(stmts, _)| stmts)
+        self.parse_statement_block(false).map(|block| block.stmts)
     }
 
     // The flag in the result distinguishes a synthesized tail return from
     // explicit returns, so an `if` with value branches cannot accidentally
     // become a function exit in statement/discard position.
-    fn parse_statement_block(&mut self, scalar_tail: bool) -> RsaResult<(Vec<Stmt>, bool)> {
+    fn parse_statement_block(&mut self, scalar_tail: bool) -> RsaResult<StatementBlock> {
         self.expect_punct("{")?;
         let mut stmts = Vec::new();
         let mut found_tail = false;
+        let mut first_bare_return = None;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -965,9 +986,17 @@ impl Parser {
                 self.next();
                 continue;
             }
-            stmts.push(self.parse_stmt(scalar_tail.then_some(&mut found_tail))?);
+            let stmt = self.parse_stmt(scalar_tail.then_some(&mut found_tail))?;
+            if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
+                first_bare_return = Some((stmts.len(), self.pos));
+            }
+            stmts.push(stmt);
         }
-        Ok((stmts, found_tail))
+        Ok(StatementBlock {
+            stmts,
+            has_tail: found_tail,
+            first_bare_return,
+        })
     }
 
     fn parse_stmt(&mut self, mut scalar_tail: Option<&mut bool>) -> RsaResult<Stmt> {
@@ -1676,7 +1705,7 @@ impl Parser {
     fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {
         self.next(); // 'if'
         let cond = self.parse_before_block()?;
-        let (then, then_tail) = self.parse_statement_block(scalar_tail)?;
+        let then = self.parse_statement_block(scalar_tail)?;
         let (els, else_tail) = if self.eat_ident("else") {
             if self.at_ident("if") {
                 if scalar_tail {
@@ -1691,8 +1720,8 @@ impl Parser {
                     (Some(Box::new(self.parse_expr()?)), false)
                 }
             } else {
-                let (body, tail) = self.parse_statement_block(scalar_tail)?;
-                (Some(Box::new(Expr::Block(body))), tail)
+                let body = self.parse_statement_block(scalar_tail)?;
+                (Some(Box::new(Expr::Block(body.stmts))), body.has_tail)
             }
         } else {
             (None, false)
@@ -1700,10 +1729,10 @@ impl Parser {
         Ok((
             Expr::If {
                 cond: Box::new(cond),
-                then,
+                then: then.stmts,
                 els,
             },
-            then_tail || else_tail,
+            then.has_tail || else_tail,
         ))
     }
 
@@ -1868,6 +1897,32 @@ impl Parser {
             }
         }
         Ok((stmts, None))
+    }
+}
+
+// Bound dead-suffix emission to closed unit statements. The cutoff itself
+// is always the unconditional bare return in the function's own statement
+// list; we do not infer dead edges from a condition or fold expressions.
+// Reject bindings, paths, external calls, and computed/format arguments so
+// the subset cannot depend on a type the backend might normally verify.
+fn closed_literal_stmt(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Expr(expr) if closed_literal_expr(expr))
+}
+
+fn closed_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::BuiltinPrint { name, args } => {
+            name == "println"
+                && matches!(args.as_slice(), [Expr::Str(text)]
+                    if !text.chars().any(|c| c.is_control() || matches!(c, '\\' | '{' | '}')))
+        }
+        Expr::If { cond, then, els } => {
+            matches!(cond.as_ref(), Expr::Bool(_))
+                && then.iter().all(closed_literal_stmt)
+                && els.as_deref().map_or(true, closed_literal_expr)
+        }
+        Expr::Block(stmts) => stmts.iter().all(closed_literal_stmt),
+        _ => false,
     }
 }
 

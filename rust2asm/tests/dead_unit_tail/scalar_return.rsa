@@ -1,0 +1,13 @@
+fn branch(early: bool) -> i32 {
+    if early {
+        return 3;
+    }
+    println!("live");
+    return 7;
+}
+
+fn main() {
+    let a = branch(true);
+    let b = branch(false);
+    println!("{} {}", a, b);
+}

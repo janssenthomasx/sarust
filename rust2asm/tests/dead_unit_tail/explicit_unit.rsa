@@ -1,0 +1,10 @@
+fn main() -> () {
+    println!("entry");
+    return;
+    if true {
+        println!("never");
+    } else if false {
+        println!("never either");
+    }
+    println!("also never");
+}

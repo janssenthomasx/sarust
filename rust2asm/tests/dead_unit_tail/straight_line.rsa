@@ -1,0 +1,11 @@
+fn announce() {
+    println!("enter");
+    return;
+    println!("never");
+    println!("never twice");
+}
+
+fn main() {
+    announce();
+    println!("continuing");
+}
