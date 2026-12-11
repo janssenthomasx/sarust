@@ -48,3 +48,23 @@ under the out dir, one subdir per corpus.
 - Single-test cap 60 s per run (house rule: 10 min per test max).
 - The harness never edits corpus files; `--gen-expected` only rewrites
   `expected.tsv` from a fresh rustc run.
+
+## Portable formatting argument regression
+
+For the ordinary formatting correctness gate, build rust2asm with a stable
+Rust toolchain and run:
+
+```sh
+cargo +stable test --manifest-path rust2asm/Cargo.toml --test format_eval
+R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+  python3 tools/rustc-diff/check_format_eval.py --out /path/to/new-results
+```
+
+The first command checks generated order and diagnostics through the
+rust2asm CLI. The second requires the native SA/SLA standard libraries
+configured for your build. The checked path uses the Rust standalone SLA
+CLI, then `sa check` and `sa build-exe`; it records raw stdout, stderr
+and exit status at each stage, and compares native output against a fresh
+`rustc --edition 2021 -O` oracle. It fails on an unavailable stage or a
+wrong rejection; no fixtures supply a hand-written expected output.
+The three invalid samples must fail with an unused-argument diagnostic.

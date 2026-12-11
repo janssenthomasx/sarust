@@ -19,6 +19,21 @@
 
 use crate::attr::Attr;
 
+/// Internal BuiltinPrint form: one Block argument whose last statement is
+/// the resulting format expression. The parser cannot produce this name.
+/// Keeping the bindings in a block lets the existing scope, type and
+/// ownership passes see their initializers and uses in source order.
+pub(crate) const ORDERED_FORMAT: &str = "__rsa_ordered_format";
+/// Same internal block shape for a short-circuit RHS whose string-view
+/// coercions require locals. They must be initialized only on that edge.
+pub(crate) const SCOPED_BOOL: &str = "__rsa_scoped_bool";
+/// Statement-level print! with a single already-desugared String value.
+pub(crate) const PRINT_FORMATTED: &str = "__rsa_print_formatted";
+
+pub(crate) fn is_format_builtin(name: &str) -> bool {
+    matches!(name, "format" | ORDERED_FORMAT)
+}
+
 /// Item visibility (muse 32581: `pub` / `pub(crate)` are native Rust
 /// forms). Default is private. `pub(crate)` and `pub` are both
 /// visible inside the crate; only `pub` is meant to cross a package

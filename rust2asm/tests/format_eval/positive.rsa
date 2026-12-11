@@ -1,0 +1,50 @@
+fn tap(value: i32) -> i32 {
+    println!("tap{}", value);
+    return value;
+}
+
+fn text(value: i32) -> String {
+    println!("text{}", value);
+    return format!("str{}", value);
+}
+
+fn measured(value: String) -> i32 {
+    println!("loaded={}", value);
+    return 17;
+}
+
+fn has_value(value: String) -> bool {
+    return value.len() == 1;
+}
+
+fn log_line() -> bool {
+    println!("unreachable");
+    return false;
+}
+
+fn main() {
+    let __rsa_fmt_arg_0 = 99;
+    println!("{1}:{0}:{1}", tap(1), tap(2));
+    println!("{0}:{0}", tap(3));
+    let captured = 8;
+    let nested = format!("{1}:{captured}:{0}:{1:x}", tap(4), tap(15));
+    println!("nested={}", nested);
+    let word = text(5);
+    println!("{1}:{0}:{0}:{1}", word, text(6));
+    println!("still={}", word);
+    println!("{{{captured}}} {0}:{}:{0}", tap(7));
+    print!("{1}:{0}:{1}\n", tap(8), tap(9));
+    if false && has_value(format!("{1}:{0}", tap(10), tap(11))) {
+        log_line();
+    }
+    println!("{1}:{0}:{1}", tap(12), measured(format!("{}", tap(13))));
+    println!("{}:{}", tap(20), measured(format!("{}", tap(21))));
+    let shadow = text(14);
+    println!("{0}:{0}", shadow);
+    println!("still={}", shadow);
+    if true {
+        let shadow = 19;
+        println!("{0}:{0}", shadow);
+    }
+    println!("{}", __rsa_fmt_arg_0);
+}

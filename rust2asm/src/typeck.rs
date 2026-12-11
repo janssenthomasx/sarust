@@ -789,9 +789,14 @@ impl<'a> TyCk<'a> {
                 def_mod: self.cx.struct_def_module(self.cur, name),
                 name: norm_ty(name),
             },
-            Expr::BuiltinPrint { name, .. } => {
-                if name == "format" {
+            Expr::BuiltinPrint { name, args } => {
+                if crate::ast::is_format_builtin(name) {
                     Ty::String
+                } else if name == crate::ast::SCOPED_BOOL {
+                    match args.as_slice() {
+                        [Expr::Block(stmts)] => self.block_value_ty(stmts),
+                        _ => Ty::Unknown,
+                    }
                 } else {
                     Ty::Unit
                 }

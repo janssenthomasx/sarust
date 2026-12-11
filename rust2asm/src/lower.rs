@@ -47,7 +47,10 @@
 //!   accepted by SLA too (probe_stmt.sla, rc=0), so `f()?;` needs no
 //!   special statement form.
 
-use crate::ast::{AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis};
+use crate::ast::{
+    AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
+    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, is_format_builtin,
+};
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
 use std::collections::{HashMap, HashSet};
@@ -4213,7 +4216,7 @@ fn expr_str_kind(
 ) -> Option<StrKind> {
     match e {
         Expr::Str(_) => Some(StrKind::Raw),
-        Expr::BuiltinPrint { name, .. } if name == "format" => Some(StrKind::RawBuf),
+        Expr::BuiltinPrint { name, .. } if is_format_builtin(name) => Some(StrKind::RawBuf),
         Expr::Path(p) if !p.contains("::") => local_strs.get(p).copied(),
         Expr::Call { func, args, .. } => {
             if let Expr::Path(p) = func.as_ref() {
@@ -5219,7 +5222,7 @@ fn collect_local_strs_expr(
 /// needed there is rejected loudly instead of evaluated eagerly or
 /// repeatedly. Match arm tails hoist into the arm's own statement list.
 fn is_format_call(e: &Expr) -> bool {
-    matches!(e, Expr::BuiltinPrint { name, .. } if name == "format")
+    matches!(e, Expr::BuiltinPrint { name, .. } if is_format_builtin(name))
 }
 
 /// A string value that must be bound to a temp before a view/copy is
@@ -5269,7 +5272,8 @@ fn hoist_stmts(
                         && needs_str_temp(init_expr, kinds, cur, cx)
                     {
                         let name = fresh_view_temp(taken, next);
-                        let orig = std::mem::replace(init_expr, Expr::Path(name.clone()));
+                        let mut orig = std::mem::replace(init_expr, Expr::Path(name.clone()));
+                        hoist_expr(&mut orig, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
                         sink.push(Stmt::Let {
                             name,
                             mutable: false,
@@ -5294,7 +5298,8 @@ fn hoist_stmts(
                         && !matches!(e, Expr::Str(_) | Expr::Path(_))
                     {
                         let name = fresh_view_temp(taken, next);
-                        let orig = std::mem::replace(e, Expr::Path(name.clone()));
+                        let mut orig = std::mem::replace(e, Expr::Path(name.clone()));
+                        hoist_expr(&mut orig, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
                         sink.push(Stmt::Let {
                             name,
                             mutable: false,
@@ -5313,20 +5318,15 @@ fn hoist_stmts(
                 // The format! result must be bound exactly once (a
                 // direct view would evaluate it twice, S05).
                 if let Expr::BuiltinPrint { name, args } = e {
-                    if name.as_str() == "print" {
-                        for a in args.iter_mut() {
-                            hoist_expr(a, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
-                        }
+                    if name == PRINT_FORMATTED {
+                        let mut formatted = args.pop().expect("print format value");
+                        hoist_expr(&mut formatted, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
                         let tname = fresh_view_temp(taken, next);
-                        let fmt_args = std::mem::take(args);
                         sink.push(Stmt::Let {
                             name: tname.clone(),
                             mutable: false,
                             ty: None,
-                            init: Some(Expr::BuiltinPrint {
-                                name: "format".to_string(),
-                                args: fmt_args,
-                            }),
+                            init: Some(formatted),
                         });
                         *e = Expr::BuiltinPrint {
                             name: "print_str".to_string(),
@@ -5348,7 +5348,8 @@ fn hoist_stmts(
                 if let AssignTarget::Path(name) = target {
                     if kinds.get(name) == Some(&StrKind::Str) && is_format_call(value) {
                         let tname = fresh_view_temp(taken, next);
-                        let orig = std::mem::replace(value, Expr::Path(tname.clone()));
+                        let mut orig = std::mem::replace(value, Expr::Path(tname.clone()));
+                        hoist_expr(&mut orig, Some(&mut sink), ret_is_str, cur, cx, kinds, taken, next);
                         sink.push(Stmt::Let {
                             name: tname,
                             mutable: false,
@@ -5511,6 +5512,15 @@ fn hoist_expr(
                 hoist_expr(a, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
             }
         }
+        Expr::Binary(op, l, r) if op == "&&" || op == "||" => {
+            hoist_expr(l, sink, ret_is_str, cur, cx, kinds, taken, next);
+            let mut setup = Vec::new();
+            hoist_expr(r, Some(&mut setup), ret_is_str, cur, cx, kinds, taken, next);
+            if !setup.is_empty() {
+                let rhs = std::mem::replace(r.as_mut(), Expr::Bool(false));
+                *r.as_mut() = scoped_value(SCOPED_BOOL, setup, rhs);
+            }
+        }
         Expr::Binary(_, l, r) | Expr::Range(l, r) => {
             hoist_expr(l, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
             hoist_expr(r, sink.as_deref_mut(), ret_is_str, cur, cx, kinds, taken, next);
@@ -5604,6 +5614,38 @@ fn hoist_expr(
                     // No sink (while cond / else-if cond): leave it;
                     // lowering rejects loudly (established discipline).
                 }
+            }
+        }
+        Expr::BuiltinPrint { name, args } if name == "format" => {
+            // A string-view prelude in a later argument must not run
+            // before preceding arguments in the same formatting call.
+            // Localize it to this expression and process each argument in
+            // turn. All holes have already been reduced to plain `{}`;
+            // when a prelude exists, save the nonliteral rendered parts so
+            // SLA can concatenate their values without evaluating them again.
+            let mut preludes = Vec::new();
+            for arg in args.iter_mut().skip(1) {
+                let mut prelude = Vec::new();
+                hoist_expr(arg, Some(&mut prelude), ret_is_str, cur, cx, kinds, taken, next);
+                preludes.push(prelude);
+            }
+            if preludes.iter().any(|prelude| !prelude.is_empty()) {
+                let mut setup = Vec::new();
+                for (arg, mut prelude) in args.iter_mut().skip(1).zip(preludes) {
+                    setup.append(&mut prelude);
+                    if !fmt_literal(arg) {
+                        let name = fresh_view_temp(taken, next);
+                        let orig = std::mem::replace(arg, Expr::Path(name.clone()));
+                        setup.push(Stmt::Let {
+                            name,
+                            mutable: false,
+                            ty: None,
+                            init: Some(fmt_copy(orig)),
+                        });
+                    }
+                }
+                let format = std::mem::replace(e, Expr::Bool(false));
+                *e = scoped_value(ORDERED_FORMAT, setup, format);
             }
         }
         Expr::BuiltinPrint { args, .. } => {
@@ -11237,9 +11279,9 @@ fn ret_borrow_annotation(
 // the build-then-print shape restores Rust evaluation order. Literal
 // braces from `{{`/`}}` cannot stay in the fmt (SLA would read them
 // as placeholders), so each becomes a `{}` hole fed by a `"{"`/`"}"`
-// literal argument. This pass runs right after `hoist_str_views`,
-// before the moveck check, so the borrow/move checks see the true
-// evaluation shape.
+// literal argument. Bind reordered/repeated arguments before the
+// string-view hoist: any coercion prelude in a saved argument stays
+// in that argument's binding, rather than escaping to the statement.
 
 /// A placeholder's argument reference in a Rust format string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11735,7 +11777,7 @@ fn infer_expr_ty(
             "len" => Some("usize".to_string()),
             _ => None,
         },
-        Expr::BuiltinPrint { name, .. } if name == "format" => {
+        Expr::BuiltinPrint { name, .. } if is_format_builtin(name) => {
             Some("String".to_string())
         }
         Expr::Ref { inner, .. } => {
@@ -11931,40 +11973,82 @@ fn fmt_debug_expr(arg: Expr, ty: &str, fname: &str) -> RsaResult<Expr> {
 /// format! in the fn body (post-order, so nested format strings are
 /// simplified first).
 fn desugar_fmt(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> RsaResult<()> {
-    let locals = collect_locals(f);
-    let tys = collect_local_tys(f, cur, cx);
-    desugar_fmt_stmts(&mut f.body, fname, &locals, &tys, cur, cx)
+    let mut names = FmtNames { taken: collect_locals(f), next: 0 };
+    let mut scope = FmtScope::default();
+    for param in &f.params {
+        scope.bind(&param.name, Some(norm_ty(&param.ty)));
+    }
+    desugar_fmt_stmts(&mut f.body, fname, &mut names, &mut scope, cur, cx)
+}
+
+/// Unlike the broader lowering type census, formatting must not pick up a
+/// later binding of the same spelling. Distinguish in-scope but unproven
+/// bindings, since plain named captures do not require a proven type.
+#[derive(Clone, Default)]
+struct FmtScope {
+    locals: HashSet<String>,
+    tys: HashMap<String, String>,
+}
+
+impl FmtScope {
+    fn bind(&mut self, name: &str, ty: Option<String>) {
+        self.locals.insert(name.to_string());
+        if let Some(ty) = ty {
+            self.tys.insert(name.to_string(), ty);
+        } else {
+            self.tys.remove(name);
+        }
+    }
 }
 
 fn desugar_fmt_stmts(
     stmts: &mut [Stmt],
     fname: &str,
-    locals: &HashSet<String>,
-    tys: &HashMap<String, String>,
+    names: &mut FmtNames,
+    scope: &mut FmtScope,
     cur: &[String],
     cx: &Cx,
 ) -> RsaResult<()> {
     for st in stmts {
         match st {
-            Stmt::Let {
-                init: Some(e), ..
-            } => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
-            Stmt::Return(Some(e)) => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
-            Stmt::Expr(e) => desugar_fmt_expr(e, fname, locals, tys, cur, cx)?,
+            Stmt::Let { name, ty, init, .. } => {
+                let binding_ty = ty.as_deref().map(norm_ty).or_else(|| {
+                    infer_expr_ty(init.as_ref()?, &scope.tys, cur, cx)
+                });
+                if let Some(expr) = init {
+                    desugar_fmt_expr(expr, fname, names, scope, cur, cx)?;
+                }
+                scope.bind(name, binding_ty);
+            }
+            Stmt::Return(Some(e)) => desugar_fmt_expr(e, fname, names, scope, cur, cx)?,
+            Stmt::Expr(Expr::BuiltinPrint { name, args }) if name == "print" => {
+                for arg in args.iter_mut() {
+                    desugar_fmt_expr(arg, fname, names, scope, cur, cx)?;
+                }
+                let value = rewrite_print("format", std::mem::take(args), fname, names, scope, cur, cx)?;
+                *name = PRINT_FORMATTED.to_string();
+                args.push(value);
+            }
+            Stmt::Expr(e) => desugar_fmt_expr(e, fname, names, scope, cur, cx)?,
             Stmt::Assign { target, value } => {
-                desugar_fmt_expr(value, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(value, fname, names, scope, cur, cx)?;
                 match target {
                     AssignTarget::Field { recv, .. } => {
-                        desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?
+                        desugar_fmt_expr(recv, fname, names, scope, cur, cx)?
                     }
                     AssignTarget::Index { recv, idx } => {
-                        desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?;
-                        desugar_fmt_expr(idx, fname, locals, tys, cur, cx)?;
+                        desugar_fmt_expr(recv, fname, names, scope, cur, cx)?;
+                        desugar_fmt_expr(idx, fname, names, scope, cur, cx)?;
                     }
                     AssignTarget::Deref(x) => {
-                        desugar_fmt_expr(x, fname, locals, tys, cur, cx)?
+                        desugar_fmt_expr(x, fname, names, scope, cur, cx)?
                     }
-                    AssignTarget::Path(_) => {}
+                    AssignTarget::Path(name) => {
+                        if scope.locals.contains(name) && !scope.tys.contains_key(name) {
+                            let ty = infer_expr_ty(value, &scope.tys, cur, cx);
+                            scope.bind(name, ty);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -11976,27 +12060,27 @@ fn desugar_fmt_stmts(
 fn desugar_fmt_expr(
     e: &mut Expr,
     fname: &str,
-    locals: &HashSet<String>,
-    tys: &HashMap<String, String>,
+    names: &mut FmtNames,
+    scope: &FmtScope,
     cur: &[String],
     cx: &Cx,
 ) -> RsaResult<()> {
     match e {
         Expr::Call { func, args, .. } => {
-            desugar_fmt_expr(func, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(func, fname, names, scope, cur, cx)?;
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(a, fname, names, scope, cur, cx)?;
             }
         }
         Expr::MethodCall { recv, args, .. } => {
-            desugar_fmt_expr(recv, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(recv, fname, names, scope, cur, cx)?;
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(a, fname, names, scope, cur, cx)?;
             }
         }
         Expr::Binary(_, l, r) | Expr::Index { recv: l, idx: r } | Expr::Range(l, r) => {
-            desugar_fmt_expr(l, fname, locals, tys, cur, cx)?;
-            desugar_fmt_expr(r, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(l, fname, names, scope, cur, cx)?;
+            desugar_fmt_expr(r, fname, names, scope, cur, cx)?;
         }
         Expr::Unary(_, x)
         | Expr::Deref(x)
@@ -12004,52 +12088,62 @@ fn desugar_fmt_expr(
         | Expr::Field { recv: x, .. }
         | Expr::Cast(x, _)
         | Expr::Try(x) => {
-            desugar_fmt_expr(x, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(x, fname, names, scope, cur, cx)?;
         }
-        Expr::Block(stmts) => desugar_fmt_stmts(stmts, fname, locals, tys, cur, cx)?,
+        Expr::Block(stmts) => desugar_fmt_stmts(stmts, fname, names, &mut scope.clone(), cur, cx)?,
         Expr::If { cond, then, els } => {
-            desugar_fmt_expr(cond, fname, locals, tys, cur, cx)?;
-            desugar_fmt_stmts(then, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(cond, fname, names, scope, cur, cx)?;
+            desugar_fmt_stmts(then, fname, names, &mut scope.clone(), cur, cx)?;
             if let Some(els) = els {
-                desugar_fmt_expr(els, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(els, fname, names, scope, cur, cx)?;
             }
         }
         Expr::While { cond, body } => {
-            desugar_fmt_expr(cond, fname, locals, tys, cur, cx)?;
-            desugar_fmt_stmts(body, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(cond, fname, names, scope, cur, cx)?;
+            desugar_fmt_stmts(body, fname, names, &mut scope.clone(), cur, cx)?;
         }
-        Expr::For { iter, body, .. } => {
-            desugar_fmt_expr(iter, fname, locals, tys, cur, cx)?;
-            desugar_fmt_stmts(body, fname, locals, tys, cur, cx)?;
+        Expr::For { var, iter, body } => {
+            desugar_fmt_expr(iter, fname, names, scope, cur, cx)?;
+            let mut body_scope = scope.clone();
+            // This narrow pass does not prove iterator element types;
+            // a loop variable still shadows any same-spelled outer local.
+            body_scope.bind(var, None);
+            desugar_fmt_stmts(body, fname, names, &mut body_scope, cur, cx)?;
         }
-        Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, locals, tys, cur, cx)?,
+        Expr::Loop(stmts) => desugar_fmt_stmts(stmts, fname, names, &mut scope.clone(), cur, cx)?,
         Expr::Match { scrutinee, arms } => {
-            desugar_fmt_expr(scrutinee, fname, locals, tys, cur, cx)?;
+            desugar_fmt_expr(scrutinee, fname, names, scope, cur, cx)?;
             for arm in arms {
-                desugar_fmt_stmts(&mut arm.stmts, fname, locals, tys, cur, cx)?;
+                let mut arm_scope = scope.clone();
+                if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                    for binding in bindings {
+                        arm_scope.bind(binding, None);
+                    }
+                }
+                desugar_fmt_stmts(&mut arm.stmts, fname, names, &mut arm_scope, cur, cx)?;
                 if let Some(t) = arm.tail.as_mut() {
-                    desugar_fmt_expr(t, fname, locals, tys, cur, cx)?;
+                    desugar_fmt_expr(t, fname, names, &arm_scope, cur, cx)?;
                 }
             }
         }
         Expr::StructLit { fields, .. } => {
             for (_, v) in fields.iter_mut() {
-                desugar_fmt_expr(v, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(v, fname, names, scope, cur, cx)?;
             }
         }
         Expr::BuiltinPrint { name, args } => {
             for a in args.iter_mut() {
-                desugar_fmt_expr(a, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(a, fname, names, scope, cur, cx)?;
             }
             if name == "println" || name == "format" {
                 let nm = name.clone();
                 let old_args = std::mem::take(args);
-                *e = rewrite_print(&nm, old_args, fname, locals, tys, cur, cx)?;
+                *e = rewrite_print(&nm, old_args, fname, names, scope, cur, cx)?;
             }
         }
         Expr::Tuple(es) | Expr::Array(es) => {
             for x in es.iter_mut() {
-                desugar_fmt_expr(x, fname, locals, tys, cur, cx)?;
+                desugar_fmt_expr(x, fname, names, scope, cur, cx)?;
             }
         }
         _ => {}
@@ -12057,22 +12151,42 @@ fn desugar_fmt_expr(
     Ok(())
 }
 
-/// Rewrite one println!/format! node: parse its fmt, resolve each
-/// placeholder to an argument (building helper calls for specs),
-/// and rebuild it with a simplified fmt (plain `{}` only). A
-/// non-literal fmt is left for `lower_builtin_print` to reject with
-/// its own message.
+/// Unique temporary names within the function, including user locals,
+/// parameters and pattern bindings. Reserve fresh names for every site.
+struct FmtNames {
+    taken: HashSet<String>,
+    next: usize,
+}
+
+impl FmtNames {
+    fn argument(&mut self) -> String {
+        loop {
+            let name = format!("__rsa_fmt_arg_{}", self.next);
+            self.next += 1;
+            if self.taken.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+}
+
+fn fmt_literal(arg: &Expr) -> bool {
+    matches!(arg, Expr::Int(_) | Expr::Str(_) | Expr::Char(_) | Expr::Bool(_))
+}
+
+/// Resolve source argument uses before constructing any render expressions.
+/// A hole can read a binding repeatedly, but can never re-run its initializer.
 fn rewrite_print(
     name: &str,
     args: Vec<Expr>,
     fname: &str,
-    locals: &HashSet<String>,
-    tys: &HashMap<String, String>,
+    names: &mut FmtNames,
+    scope: &FmtScope,
     cur: &[String],
     cx: &Cx,
 ) -> RsaResult<Expr> {
     let fmt = match args.first() {
-        Some(Expr::Str(s)) => s.clone(),
+        Some(Expr::Str(s)) => s,
         _ => {
             return Ok(Expr::BuiltinPrint {
                 name: name.to_string(),
@@ -12080,12 +12194,84 @@ fn rewrite_print(
             });
         }
     };
-    let segs = parse_fmt(&fmt, fname)?;
+    let segs = parse_fmt(fmt, fname)?;
     let rest = &args[1..];
-    let mut implicit: usize = 0;
-    let mut out_fmt = String::new();
-    let mut out_args: Vec<Expr> = Vec::new();
+    let mut implicit = 0;
+    let mut used = vec![false; rest.len()];
+    let mut order = Vec::new();
+    let mut slots = Vec::with_capacity(segs.len());
     for seg in &segs {
+        let slot = match seg {
+            FmtSeg::Hole { arg: FmtArgRef::Implicit, .. } => {
+                let i = implicit;
+                implicit += 1;
+                if i >= rest.len() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': not enough arguments for format string \"{fmt}\" (placeholder needs argument {i})"
+                    )));
+                }
+                Some(i)
+            }
+            FmtSeg::Hole { arg: FmtArgRef::Positional(i), .. } => {
+                if *i >= rest.len() {
+                    return Err(RsaError::lower(format!(
+                        "in fn '{fname}': format string \"{fmt}\" refers to argument {i}, but only {} were given",
+                        rest.len()
+                    )));
+                }
+                Some(*i)
+            }
+            _ => None,
+        };
+        if let Some(i) = slot {
+            used[i] = true;
+            order.push(i);
+        }
+        slots.push(slot);
+    }
+    if let Some(i) = used.iter().position(|used| !used) {
+        return Err(RsaError::lower(format!(
+            "in fn '{fname}': argument never used (index {i}) in format string \"{fmt}\""
+        )));
+    }
+
+    // Ordinary one-to-one positional formatting is already in evaluation
+    // order. Literal-only reordering/reuse is also observationally inert.
+    let sequence = !order.iter().copied().eq(0..rest.len())
+        && rest.iter().any(|arg| !fmt_literal(arg));
+
+    let mut setup = Vec::new();
+    let mut render_tys = std::borrow::Cow::Borrowed(&scope.tys);
+    let mut values = Vec::with_capacity(rest.len());
+    for (i, arg) in args.into_iter().skip(1).enumerate() {
+        if !sequence || fmt_literal(&arg) {
+            values.push(arg);
+            continue;
+        }
+        let ty = infer_expr_ty(&arg, &scope.tys, cur, cx)
+            .map(|ty| expand_alias_ty(&ty, cur, cx))
+            .filter(|ty| int_ty_info(ty).is_some() || matches!(ty.as_str(), "bool" | "char") || ty_is_str_like(ty))
+            .ok_or_else(|| RsaError::lower(format!(
+                "in fn '{fname}': reordered or repeated format argument {i} needs a proven scalar or string type; bind it with a supported type annotation"
+            )))?;
+        let temp = names.argument();
+        // Rust formatting reads a String without moving it out of its
+        // source binding. Use a rendering copy when saving string bytes;
+        // scalars can be captured as-is. The copy's input runs only once.
+        let init = if ty_is_str_like(&ty) { fmt_copy(arg) } else { arg };
+        render_tys.to_mut().insert(temp.clone(), ty);
+        setup.push(Stmt::Let {
+            name: temp.clone(),
+            mutable: false,
+            ty: None,
+            init: Some(init),
+        });
+        values.push(Expr::Path(temp));
+    }
+
+    let mut out_fmt = String::new();
+    let mut out_args = Vec::new();
+    for (seg, slot) in segs.iter().zip(slots) {
         match seg {
             FmtSeg::Lit(text) => {
                 for c in text.chars() {
@@ -12098,50 +12284,33 @@ fn rewrite_print(
                 }
             }
             FmtSeg::Hole { arg, spec, raw } => {
-                let resolved: Expr = match arg {
-                    FmtArgRef::Implicit => {
-                        let i = implicit;
-                        implicit += 1;
-                        match rest.get(i) {
-                            Some(a) => a.clone(),
-                            None => {
-                                return Err(RsaError::lower(format!(
-                                    "in fn '{fname}': not enough arguments for format string \"{fmt}\" (placeholder needs argument {i})"
-                                )));
-                            }
-                        }
+                let value = if let Some(i) = slot {
+                    values[i].clone()
+                } else if let FmtArgRef::Named(nm) = arg {
+                    if !scope.locals.contains(nm) {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': named format argument '{{{nm}}}' is not a local in scope"
+                        )));
                     }
-                    FmtArgRef::Positional(n) => match rest.get(*n) {
-                        Some(a) => a.clone(),
-                        None => {
-                            return Err(RsaError::lower(format!(
-                                "in fn '{fname}': format string \"{fmt}\" refers to argument {n}, but only {} were given"
-                                , rest.len()
-                            )));
-                        }
-                    },
-                    FmtArgRef::Named(nm) => {
-                        if !locals.contains(nm) {
-                            return Err(RsaError::lower(format!(
-                                "in fn '{fname}': named format argument '{{{nm}}}' is not a local in scope"
-                            )));
-                        }
-                        Expr::Path(nm.clone())
-                    }
+                    Expr::Path(nm.clone())
+                } else {
+                    unreachable!("positional format hole has no resolved slot");
                 };
-                let out_arg = rewrite_hole(resolved, spec, raw, fname, tys, cur, cx)?;
+                out_args.push(rewrite_hole(value, spec, raw, fname, &render_tys, cur, cx)?);
                 out_fmt.push_str("{}");
-                out_args.push(out_arg);
             }
         }
     }
-    let mut fmt_args: Vec<Expr> = Vec::with_capacity(out_args.len() + 1);
+    let mut fmt_args = Vec::with_capacity(out_args.len() + 1);
     fmt_args.push(Expr::Str(out_fmt));
     fmt_args.extend(out_args);
-    let inner = Expr::BuiltinPrint {
+    let mut inner = Expr::BuiltinPrint {
         name: "format".to_string(),
         args: fmt_args,
     };
+    if !setup.is_empty() {
+        inner = scoped_value(ORDERED_FORMAT, setup, inner);
+    }
     if name == "println" {
         Ok(Expr::BuiltinPrint {
             name: "println".to_string(),
@@ -12149,6 +12318,14 @@ fn rewrite_print(
         })
     } else {
         Ok(inner)
+    }
+}
+
+fn scoped_value(name: &str, mut setup: Vec<Stmt>, value: Expr) -> Expr {
+    setup.push(Stmt::Expr(value));
+    Expr::BuiltinPrint {
+        name: name.to_string(),
+        args: vec![Expr::Block(setup)],
     }
 }
 
@@ -12611,10 +12788,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     // Str-expectation positions before lowering, so the view is taken
     // of a temp local and the value is evaluated exactly once.
     let mut f_owned = f.clone();
-    hoist_str_views(&mut f_owned, cur, cx);
-    // Cluster 6 (muse 44477/44585): println!/format! desugar —
-    // build the string with format! first, then one println!("{}", built).
+    // Cluster 6 (muse 44477/44585): println!/format! desugar — build the string with format! first, then one println!("{}", built).
     desugar_fmt(&mut f_owned, mangled, cur, cx)?;
+    hoist_str_views(&mut f_owned, cur, cx);
     // Cluster 1 (muse 43632, clxvii): borrow/move check (E0382 /
     // E0505 / E0506 / E0502) on the hoisted body, before the borrow
     // desugar — it is the only pass that knows the split / collect /
@@ -14638,6 +14814,28 @@ fn lower_builtin_print(
     cx: &Cx,
 ) -> RsaResult<String> {
     match name {
+        ORDERED_FORMAT | SCOPED_BOOL => {
+            let [Expr::Block(stmts)] = args else {
+                return Err(RsaError::lower("invalid internal sequenced expression"));
+            };
+            let Some((Stmt::Expr(tail), setup)) = stmts.split_last() else {
+                return Err(RsaError::lower("missing result in internal sequenced expression"));
+            };
+            // SLA does not have a bare value-block expression. A constant
+            // if-expression provides a lexical block at the same evaluation
+            // point; enclosing branches and short-circuiting stay lazy.
+            let mut out = String::from("(if true {\n");
+            for st in setup {
+                out.push_str(&lower_stmt(st, 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
+            }
+            out.push_str(&lower_expr(tail, in_main, fname, ret_ty, cur, locals, local_strs, cx)?);
+            out.push_str(if name == ORDERED_FORMAT {
+                " } else { format(\"\") })"
+            } else {
+                " } else { false })"
+            });
+            Ok(out)
+        }
         "println" | "format" => {
             let (fmt, rest) = split_fmt_args(args, fname, name)?;
             let mut s = format!("{name}(\"{fmt}\"");

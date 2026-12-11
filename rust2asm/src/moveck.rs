@@ -444,9 +444,14 @@ impl<'a> Env<'a> {
                 ty
             }
             Expr::StructLit { name, .. } => Some(norm_ty(name)),
-            Expr::BuiltinPrint { name, .. } => {
-                if name == "format" {
+            Expr::BuiltinPrint { name, args } => {
+                if crate::ast::is_format_builtin(name) {
                     Some("String".to_string())
+                } else if name == crate::ast::SCOPED_BOOL {
+                    match args.as_slice() {
+                        [Expr::Block(stmts)] => block_value_ty(stmts, self),
+                        _ => None,
+                    }
                 } else {
                     Some("()".to_string())
                 }
