@@ -52,26 +52,42 @@ pub(crate) fn scalar_initializer_type(ty: &str) -> bool {
     matches!(ty, "bool" | "i32" | "i64" | "u32")
 }
 
-pub(crate) fn scalar_if_init_parts(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+pub(crate) struct ScalarIfInit<'a> {
+    pub branches: Vec<(&'a Expr, &'a Expr)>,
+    pub fallback: &'a Expr,
+}
+
+pub(crate) fn scalar_if_init_parts(expr: &Expr) -> Option<ScalarIfInit<'_>> {
     let Expr::BuiltinPrint { name, args } = expr else {
         return None;
     };
     if name != TYPED_SCALAR_IF {
         return None;
     }
-    let [Expr::If { cond, then, els: Some(els) }] = args.as_slice() else {
+    let [first] = args.as_slice() else {
         return None;
     };
-    let [Stmt::Expr(yes)] = then.as_slice() else {
-        return None;
-    };
-    let Expr::Block(elses) = els.as_ref() else {
-        return None;
-    };
-    let [Stmt::Expr(no)] = elses.as_slice() else {
-        return None;
-    };
-    Some((cond, yes, no))
+    let mut branch = first;
+    let mut branches = Vec::new();
+    loop {
+        let Expr::If { cond, then, els: Some(els) } = branch else {
+            return None;
+        };
+        let [Stmt::Expr(value)] = then.as_slice() else {
+            return None;
+        };
+        branches.push((cond.as_ref(), value));
+        match els.as_ref() {
+            Expr::If { .. } => branch = els.as_ref(),
+            Expr::Block(otherwise) => {
+                let [Stmt::Expr(fallback)] = otherwise.as_slice() else {
+                    return None;
+                };
+                return Some(ScalarIfInit { branches, fallback });
+            }
+            _ => return None,
+        }
+    }
 }
 
 pub(crate) fn is_format_builtin(name: &str) -> bool {

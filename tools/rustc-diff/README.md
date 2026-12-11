@@ -277,8 +277,18 @@ Boolean operand of the same forms or a comparison of such operands. The
 condition runs once and only the selected arm runs. Both arms' source types
 are checked before emitting target widths, and writing `a;` discards its value
 rather than making it a branch result. Untyped/aliased bindings, indirect or
-argument-bearing calls in this form, `else if` chains, and general statement
-blocks or borrow-valued results are not extended by this gate.
+argument-bearing calls in this form, and general statement blocks or
+borrow-valued results are still outside this slice.
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_if_chain.py --out /path/to/new-results
+
+The same direct, typed `let` form also accepts repeated `else if` branches
+before the required final `else { value }`. Every condition and value is
+source-checked, including those not reached during execution. Conditions
+run in order until the first match, and only the selected arm computes its
+value. This does not extend parenthesized or inferred initializers,
+alternate patterns, computed arms or arm statement blocks.
 
 ## Literal i32 statement matches
 

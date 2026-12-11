@@ -1,0 +1,24 @@
+mod helper {
+    pub fn count() -> i32 {
+        println!("check");
+        return 2;
+    }
+
+    pub fn value() -> i32 {
+        println!("module value");
+        return 4;
+    }
+}
+
+fn pick_number(code: i32) -> i32 {
+    let value: i32 = if code < 0 { 8 } else if helper::count() == code {
+        helper::value()
+    } else {
+        5
+    };
+    return value;
+}
+
+fn main() {
+    println!("{} {} {}", pick_number(-1), pick_number(2), pick_number(3));
+}

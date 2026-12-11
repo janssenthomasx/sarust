@@ -85,7 +85,7 @@ pub(crate) mod arithmetic;
 use crate::ast::{
     has_i32_match_patterns, scalar_if_init_parts, scalar_match_init_parts, stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
-    AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt,
+    AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
@@ -213,7 +213,7 @@ fn parse_int_lit(s: &str) -> (Option<&'static str>, Option<i128>) {
     (suffix, mag.and_then(|m| i128::try_from(m).ok()))
 }
 
-fn scalar_match_int(expr: &Expr) -> Option<(&str, bool)> {
+fn scalar_int_literal(expr: &Expr) -> Option<(&str, bool)> {
     match expr {
         Expr::Int(s) => Some((s, false)),
         Expr::Unary(op, inner) if op == "-" => match inner.as_ref() {
@@ -227,8 +227,8 @@ fn scalar_match_int(expr: &Expr) -> Option<(&str, bool)> {
 /// Preserve Rust spelling rules when the comparison or arm emits a
 /// canonical target integer. In particular, separators in the digits
 /// must not turn an invalid source suffix into a valid one.
-pub(crate) fn scalar_match_int_value(expr: &Expr) -> Option<i128> {
-    let (text, negative) = scalar_match_int(expr)?;
+pub(crate) fn scalar_int_literal_value(expr: &Expr) -> Option<i128> {
+    let (text, negative) = scalar_int_literal(expr)?;
     let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
         (16, rest)
     } else if let Some(rest) = text.strip_prefix("0o") {
@@ -1250,7 +1250,7 @@ impl<'a> TyCk<'a> {
         if !matches!(ty, Ty::Int("i32") | Ty::IntLit { value: Some(_) }) {
             return Err(unsupported());
         }
-        if scalar_match_int(scrutinee).is_some() && scalar_match_int_value(scrutinee).is_none() {
+        if scalar_int_literal(scrutinee).is_some() && scalar_int_literal_value(scrutinee).is_none() {
             return Err(self.err("invalid i32 match scrutinee literal".into()));
         }
         check_compat(&ty, &Ty::Int("i32")).map_err(|m| self.err(m))?;
@@ -1351,45 +1351,75 @@ impl<'a> TyCk<'a> {
         }
     }
 
-    fn check_scalar_if_init(
-        &self,
-        declared: &str,
-        expected: &Ty,
-        parts: (&Expr, &Expr, &Expr),
-    ) -> RsaResult<()> {
-        if !self.cx.is_source_scalar(self.cur, declared) {
-            return Err(self.err(format!(
-                "scalar if initializer type `{declared}` is not an unshadowed source primitive"
-            )));
+    fn scalar_if_operand(&self, expr: &Expr) -> RsaResult<Ty> {
+        if scalar_int_literal(expr).is_some() && scalar_int_literal_value(expr).is_none() {
+            return Err(self.err("invalid scalar if integer literal".into()));
         }
-        let (cond, yes, no) = parts;
+        self.scalar_initializer_atom(expr, "if")
+    }
+
+    fn check_scalar_operand(
+        &self,
+        expr: &Expr,
+        actual: &Ty,
+        expected: &Ty,
+    ) -> RsaResult<()> {
+        // Checking the numeric value is not enough: written `-0`
+        // still applies unary minus, which is invalid for Rust u32.
+        if matches!((actual, expected), (Ty::IntLit { .. }, Ty::Int("u32")))
+            && scalar_int_literal(expr).is_some_and(|(_, negative)| negative)
+        {
+            return Err(self.err(
+                "cannot apply unary operator `-` to type `u32` (rustc E0600)".into(),
+            ));
+        }
+        check_compat(actual, expected).map_err(|m| self.err(m))
+    }
+
+    fn check_scalar_if_condition(&self, cond: &Expr) -> RsaResult<()> {
         if let Expr::Binary(op, left, right) = cond {
             if !matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") {
                 return Err(self.err(
                     "scalar if condition needs a Boolean atom or a scalar comparison".into(),
                 ));
             }
-            let l = self.scalar_initializer_atom(left, "if")?;
-            let r = self.scalar_initializer_atom(right, "if")?;
+            let l = self.scalar_if_operand(left)?;
+            let r = self.scalar_if_operand(right)?;
             if matches!(l, Ty::IntLit { .. }) && matches!(r, Ty::IntLit { .. }) {
-                check_compat(&l, &Ty::Int("i32")).map_err(|m| self.err(m))?;
-                check_compat(&r, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+                self.check_scalar_operand(left, &l, &Ty::Int("i32"))?;
+                self.check_scalar_operand(right, &r, &Ty::Int("i32"))?;
             }
-            let (actual, expected) = if matches!(l, Ty::IntLit { .. }) {
-                (&l, &r)
+            if matches!(l, Ty::IntLit { .. }) {
+                self.check_scalar_operand(left, &l, &r)
             } else {
-                (&r, &l)
-            };
-            check_compat(actual, expected).map_err(|m| self.err(m))?;
+                self.check_scalar_operand(right, &r, &l)
+            }
         } else {
-            let ty = self.scalar_initializer_atom(cond, "if")?;
-            check_compat(&ty, &Ty::Bool).map_err(|m| self.err(m))?;
+            let ty = self.scalar_if_operand(cond)?;
+            self.check_scalar_operand(cond, &ty, &Ty::Bool)
         }
-        for arm in [yes, no] {
-            let ty = self.scalar_initializer_atom(arm, "if")?;
-            check_compat(&ty, expected).map_err(|m| self.err(m))?;
+    }
+
+    fn check_scalar_if_init(
+        &self,
+        declared: &str,
+        expected: &Ty,
+        parts: ScalarIfInit<'_>,
+    ) -> RsaResult<()> {
+        if !self.cx.is_source_scalar(self.cur, declared)
+            || !matches!(expected, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
+        {
+            return Err(self.err(format!(
+                "scalar if initializer type `{declared}` is not an unshadowed source primitive"
+            )));
         }
-        Ok(())
+        for (cond, value) in parts.branches {
+            self.check_scalar_if_condition(cond)?;
+            let ty = self.scalar_if_operand(value)?;
+            self.check_scalar_operand(value, &ty, expected)?;
+        }
+        let ty = self.scalar_if_operand(parts.fallback)?;
+        self.check_scalar_operand(parts.fallback, &ty, expected)
     }
 
     fn check_scalar_match_init(
@@ -1409,19 +1439,10 @@ impl<'a> TyCk<'a> {
             let value = arm.tail.as_ref()
                 .ok_or_else(|| self.err("missing scalar match arm value".into()))?;
             let actual = self.scalar_initializer_atom(value, "match")?;
-            if let Some((_, negative)) = scalar_match_int(value) {
-                if scalar_match_int_value(value).is_none() {
-                    return Err(self.err("invalid scalar match arm integer literal".into()));
-                }
-                if negative && matches!(actual, Ty::IntLit { .. })
-                    && matches!(expected, Ty::Int("u32"))
-                {
-                    return Err(self.err(
-                        "cannot apply unary operator `-` to type `u32` (rustc E0600)".into()
-                    ));
-                }
+            if scalar_int_literal(value).is_some() && scalar_int_literal_value(value).is_none() {
+                return Err(self.err("invalid scalar match arm integer literal".into()));
             }
-            check_compat(&actual, expected).map_err(|m| self.err(m))?;
+            self.check_scalar_operand(value, &actual, expected)?;
         }
         Ok(())
     }

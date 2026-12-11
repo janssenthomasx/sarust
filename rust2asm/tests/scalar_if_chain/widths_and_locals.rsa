@@ -1,0 +1,14 @@
+fn main() {
+    let threshold: i64 = 5000000000;
+    let outside: u32 = 4000000001;
+    let gate: bool = false;
+    let signed: i64 = if gate { 2 } else if threshold >= 5000000000 {
+        5000000001
+    } else {
+        -3000000000
+    };
+    let unsigned: u32 = if 2 < 1 { 3 } else if gate { 4 } else { outside };
+    let accepted: bool = if gate { false } else if unsigned > 20 { true } else { false };
+    let selected: i32 = if accepted { -9 } else if gate { 0 } else { 1 };
+    println!("{} {} {}", signed, unsigned, selected);
+}

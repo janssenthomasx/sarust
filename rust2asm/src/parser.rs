@@ -1795,23 +1795,38 @@ impl Parser {
     // This value shape is introduced only for `let name: primitive = if`.
     // Require one value per arm; `expr;` is a discarded (unit) result.
     fn parse_typed_scalar_if(&mut self) -> RsaResult<Expr> {
-        self.next(); // 'if'
-        let cond = self.parse_before_block()?;
-        let then = self.parse_scalar_if_value()?;
-        if !self.eat_ident("else") || !self.at_punct("{") {
+        let mut branches = Vec::new();
+        let fallback = loop {
+            self.next(); // 'if'
+            let cond = self.parse_before_block()?;
+            let value = self.parse_scalar_if_value()?;
+            branches.push((cond, value));
+            if self.eat_ident("else") {
+                if self.at_ident("if") {
+                    continue;
+                }
+                if self.at_punct("{") {
+                    break self.parse_scalar_if_value()?;
+                }
+            }
             return Err(self.err(
                 self.peek(),
                 "a scalar if initializer needs an explicit `else { value }`",
             ));
+        };
+        // Keep ordinary nested If nodes under the one source-only
+        // marker so every existing visitor sees the same branch graph.
+        let mut body = Expr::Block(vec![Stmt::Expr(fallback)]);
+        for (cond, value) in branches.into_iter().rev() {
+            body = Expr::If {
+                cond: Box::new(cond),
+                then: vec![Stmt::Expr(value)],
+                els: Some(Box::new(body)),
+            };
         }
-        let els = self.parse_scalar_if_value()?;
         Ok(Expr::BuiltinPrint {
             name: TYPED_SCALAR_IF.into(),
-            args: vec![Expr::If {
-                cond: Box::new(cond),
-                then: vec![Stmt::Expr(then)],
-                els: Some(Box::new(Expr::Block(vec![Stmt::Expr(els)]))),
-            }],
+            args: vec![body],
         })
     }
 

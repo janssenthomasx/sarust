@@ -5325,22 +5325,27 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
-    if let Some((cond, yes, no)) = scalar_if_init_parts(e) {
+    if let Some(parts) = scalar_if_init_parts(e) {
         let ty = norm_ty(expected_ty);
         if !cx.is_source_scalar(cur, &ty) {
             return Err(RsaError::lower("typed scalar if lost its source result type"));
         }
         let render = |expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
-        let cond = render(cond)?;
-        let (yes, no) = (render(yes)?, render(no)?);
-        return Ok(if ty == "bool" {
-            format!("(if {cond} {{ {yes} }} else {{ {no} }})")
-        } else {
-            // A target branch literal does not reliably see the Rust
-            // annotation's width. Source checking already proved equal
-            // types/ranges, so expose that width in each target arm.
-            format!("(if {cond} {{ ({yes} as {ty}) }} else {{ ({no} as {ty}) }})")
-        });
+        let branch_value = |expr| -> RsaResult<String> {
+            let value = render(expr)?;
+            // The target can't always infer the source width from
+            // the binding annotation. Emit the proved type in every arm.
+            Ok(if ty == "bool" { value } else { format!("({value} as {ty})") })
+        };
+        let mut text = String::from("(");
+        for (cond, value) in parts.branches {
+            let condition = render(cond)?;
+            let value = branch_value(value)?;
+            text.push_str(&format!("if {condition} {{ {value} }} else "));
+        }
+        let fallback = branch_value(parts.fallback)?;
+        text.push_str(&format!("{{ {fallback} }})"));
+        return Ok(text);
     }
     if let Some((scrutinee, arms)) = scalar_match_init_parts(e) {
         let ty = norm_ty(expected_ty);
@@ -5395,7 +5400,7 @@ fn lower_i32_match_value(
     cx: &Cx,
     render: impl Fn(&Expr) -> RsaResult<String>,
 ) -> RsaResult<String> {
-    let value = if let Some(n) = crate::typeck::scalar_match_int_value(scrutinee) {
+    let value = if let Some(n) = crate::typeck::scalar_int_literal_value(scrutinee) {
         format!("({n} as i32)")
     } else {
         render(scrutinee)?
@@ -5415,7 +5420,7 @@ fn lower_i32_match_value(
         }
         let tail = arm.tail.as_ref()
             .ok_or_else(|| RsaError::lower("missing checked match arm value"))?;
-        let arm_value = if let Some(n) = crate::typeck::scalar_match_int_value(tail) {
+        let arm_value = if let Some(n) = crate::typeck::scalar_int_literal_value(tail) {
             if n == i64::MIN as i128 {
                 // Neither target lexer can represent the positive
                 // magnitude of i64::MIN. Both operands and the result

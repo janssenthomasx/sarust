@@ -50,8 +50,8 @@ SUBSET = (
     ("call_with_arguments",
      "fn pick(x: i32) -> i32 { x } fn main() { let n: i32 = if true { pick(3) } else { 4 }; }",
      b"known zero-argument scalar function"),
-    ("else_if", "fn main() { let n: i32 = if false { 3 } else if true { 4 } else { 5 }; }",
-     b"needs an explicit `else { value }`"),
+    ("parenthesized_else_if", "fn main() { let n: i32 = (if false { 3 } else if true { 4 } else { 5 }); }",
+     b"unsupported tail expression"),
 )
 
 

@@ -1,0 +1,44 @@
+fn condition_first() -> bool {
+    println!("first condition");
+    return false;
+}
+
+fn condition_second() -> bool {
+    println!("second condition");
+    return true;
+}
+
+fn condition_late() -> bool {
+    println!("late condition");
+    return true;
+}
+
+fn chosen() -> i32 {
+    println!("chosen");
+    return 9;
+}
+
+fn not_chosen() -> i32 {
+    println!("not chosen");
+    return 0;
+}
+
+fn main() {
+    let middle: i32 = if condition_first() {
+        not_chosen()
+    } else if condition_second() {
+        chosen()
+    } else if condition_late() {
+        not_chosen()
+    } else {
+        not_chosen()
+    };
+    let first: i32 = if condition_second() {
+        chosen()
+    } else if condition_late() {
+        not_chosen()
+    } else {
+        not_chosen()
+    };
+    println!("{} {}", middle, first);
+}
