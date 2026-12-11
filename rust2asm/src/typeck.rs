@@ -1561,8 +1561,19 @@ impl<'a> TyCk<'a> {
         result
     }
 
+    fn check_scalar_if_value(
+        &mut self, declared: &str, expected: &Ty, value: &Expr,
+    ) -> RsaResult<()> {
+        if let Some((setup, tail)) = scalar_block_init_parts(value) {
+            self.check_scalar_block_init(declared, expected, setup, tail)
+        } else {
+            let ty = self.scalar_if_operand(value)?;
+            self.check_scalar_operand(value, &ty, expected)
+        }
+    }
+
     fn check_scalar_if_init(
-        &self,
+        &mut self,
         declared: &str,
         expected: &Ty,
         parts: ScalarIfInit<'_>,
@@ -1576,11 +1587,9 @@ impl<'a> TyCk<'a> {
         }
         for (cond, value) in parts.branches {
             self.check_scalar_if_condition(cond)?;
-            let ty = self.scalar_if_operand(value)?;
-            self.check_scalar_operand(value, &ty, expected)?;
+            self.check_scalar_if_value(declared, expected, value)?;
         }
-        let ty = self.scalar_if_operand(parts.fallback)?;
-        self.check_scalar_operand(parts.fallback, &ty, expected)
+        self.check_scalar_if_value(declared, expected, parts.fallback)
     }
 
     fn check_scalar_match_init(

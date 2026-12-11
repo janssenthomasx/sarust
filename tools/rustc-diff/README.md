@@ -290,6 +290,26 @@ run in order until the first match, and only the selected arm computes its
 value. This does not extend parenthesized or inferred initializers,
 alternate patterns, computed arms or arm statement blocks.
 
+A value arm may also introduce the same immutable, explicitly typed
+scalar bindings as a direct scalar block initializer:
+
+    let value: i32 = if selected {
+        let base: i32 = 4;
+        base
+    } else {
+        6
+    };
+
+Each arm has its own scope and inherits the declared result type.
+Bindings cannot be read by another arm or by a later `else if`
+condition. Initializers run only within the chosen arm, once each.
+Unselected arms still pass source checks. This adds no inferred or
+owned locals, mutations, other statements, or early exits inside these
+value arms.
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_if_branch_block.py --out /path/to/new-results
+
 ## Literal i32 statement matches
 
     R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \

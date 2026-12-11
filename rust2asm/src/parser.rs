@@ -1827,31 +1827,37 @@ impl Parser {
 
     fn parse_typed_scalar_block(&mut self) -> RsaResult<Expr> {
         let start = self.peek().clone();
-        let (mut body, tail) = self.parse_block_tail(false)?;
-        let mut tail = tail.ok_or_else(|| self.err(
+        let (body, tail) = self.parse_block_tail(false)?;
+        let tail = tail.ok_or_else(|| self.err(
             &start, "scalar block initializer needs a tail value without a semicolon",
         ))?;
+        self.build_typed_scalar_block(body, tail, &start)
+    }
+
+    fn build_typed_scalar_block(
+        &mut self, mut body: Vec<Stmt>, mut tail: Expr, start: &Token,
+    ) -> RsaResult<Expr> {
         // Both source and target see real Block/Let nodes. Rename
         // the new scalar bindings only: the target's function-wide
         // local naming must not conflate them with outer variables.
         let mut scope = HashMap::new();
         for stmt in &mut body {
             let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
-                return Err(self.err(&start, "scalar block needs immutable explicitly typed scalar bindings"));
+                return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
             };
             if !scalar_initializer_type(ty) {
-                return Err(self.err(&start, "scalar block needs immutable explicitly typed scalar bindings"));
+                return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
             }
             if !ordinary_scalar_block_binding(name) {
-                return Err(self.err(&start, format!("scalar block needs an ordinary binding name, not `{name}`")));
+                return Err(self.err(start, format!("scalar block needs an ordinary binding name, not `{name}`")));
             }
             // The initializer is in the OLD scope, even if its
             // statement shadows the name used on its right side.
-            self.rewrite_scalar_block_value(value, &scope, &start)?;
+            self.rewrite_scalar_block_value(value, &scope, start)?;
             let fresh = self.fresh_scalar_block_local(name);
             scope.insert(std::mem::replace(name, fresh.clone()), fresh);
         }
-        self.rewrite_scalar_block_value(&mut tail, &scope, &start)?;
+        self.rewrite_scalar_block_value(&mut tail, &scope, start)?;
         body.push(Stmt::Expr(tail));
         Ok(Expr::BuiltinPrint {
             name: TYPED_SCALAR_BLOCK.into(),
@@ -1927,15 +1933,19 @@ impl Parser {
     }
 
     fn parse_scalar_if_value(&mut self) -> RsaResult<Expr> {
-        self.expect_punct("{")?;
-        let value = self.parse_expr()?;
-        if !self.eat_punct("}") {
-            return Err(self.err(
-                self.peek(),
-                "a scalar if arm must contain one value without a semicolon",
-            ));
+        let start = self.peek().clone();
+        let (body, tail) = self.parse_block_tail(false)?;
+        let tail = tail.ok_or_else(|| self.err(
+            &start, "a scalar if arm must contain one value without a semicolon",
+        ))?;
+        if body.is_empty() {
+            // Keep the established single-expression arm.
+            Ok(tail)
+        } else {
+            // The builder starts a new name map on every call. No
+            // arm can bind a name in a sibling or later condition.
+            self.build_typed_scalar_block(body, tail, &start)
         }
-        Ok(value)
     }
 
     fn parse_unit_if_let_stmt(&mut self) -> RsaResult<Expr> {

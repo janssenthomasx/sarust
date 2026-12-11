@@ -1,0 +1,42 @@
+fn first() -> bool {
+    println!("first");
+    return false;
+}
+
+fn second() -> bool {
+    println!("second");
+    return true;
+}
+
+fn late() -> bool {
+    println!("late");
+    return true;
+}
+
+fn chosen() -> i32 {
+    println!("chosen");
+    return 4;
+}
+
+fn unexpected() -> i32 {
+    println!("unexpected");
+    return 20;
+}
+
+fn main() {
+    let selected: i32 = if first() {
+        let value: i32 = unexpected();
+        value
+    } else if second() {
+        let chosen: i32 = chosen();
+        let doubled: i32 = chosen + chosen;
+        doubled
+    } else if late() {
+        let value: i32 = unexpected();
+        value
+    } else {
+        let value: i32 = unexpected();
+        value
+    };
+    println!("{}", selected);
+}

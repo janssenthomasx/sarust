@@ -59,7 +59,7 @@ SUBSET = (
      b"unsupported tail expression"),
     ("with_arm_statements",
      "fn main() { let n: i32 = if true { 1 } else if false { let x = 2; x } else { 3 }; }",
-     b"one value without a semicolon"),
+     b"scalar block needs immutable explicitly typed scalar bindings"),
     ("with_computed_arm",
      "fn main() { let n: i32 = if true { 1 } else if false { 2 + 3 } else { 3 }; }",
      b"needs a literal, a proven scalar local"),

@@ -1,0 +1,19 @@
+fn choose(mode: i32) -> i32 {
+    let base: i32 = 10;
+    let result: i32 = if mode == 1 {
+        let base: i32 = base + 1;
+        base
+    } else if base == mode {
+        let base: i32 = base + 2;
+        base
+    } else {
+        let base: i32 = base + 3;
+        base
+    };
+    println!("outer {}", base);
+    return result;
+}
+
+fn main() {
+    println!("{} {} {}", choose(1), choose(10), choose(0));
+}

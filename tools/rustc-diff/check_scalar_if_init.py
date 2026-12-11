@@ -46,7 +46,7 @@ SUBSET = (
     ("aliased_binding", "type Int = i32; fn main() { let n: Int = if true { 3 } else { 4 }; }",
      b"unsupported tail expression"),
     ("statement_in_arm", "fn main() { let n: i32 = if true { let local = 3; local } else { 4 }; }",
-     b"one value without a semicolon"),
+     b"scalar block needs immutable explicitly typed scalar bindings"),
     ("call_with_arguments",
      "fn pick(x: i32) -> i32 { x } fn main() { let n: i32 = if true { pick(3) } else { 4 }; }",
      b"known zero-argument scalar function"),

@@ -1,0 +1,22 @@
+fn main() {
+    let flag: bool = true;
+    let large: i64 = if flag {
+        let n: i64 = 5000000000;
+        n + 1
+    } else {
+        -3000000000
+    };
+    let unsigned: u32 = if false { 0 } else {
+        let n: u32 = 4000000000;
+        n + 2
+    };
+    let checked: bool = if flag {
+        let lower: i64 = 5000000000;
+        large >= lower
+    } else {
+        false
+    };
+    if checked {
+        println!("{} {}", large, unsigned);
+    }
+}

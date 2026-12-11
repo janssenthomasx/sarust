@@ -5413,6 +5413,13 @@ fn lower_expected(
         }
         let render = |expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
         let branch_value = |expr| -> RsaResult<String> {
+            if scalar_block_init_parts(expr).is_some() {
+                // Keep the checked block where this branch computes
+                // its result, rather than hoisting any of its bindings.
+                return lower_expected(
+                    expr, expected_ty, site, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                );
+            }
             let value = render(expr)?;
             // The target can't always infer the source width from
             // the binding annotation. Emit the proved type in every arm.

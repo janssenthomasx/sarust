@@ -1,0 +1,10 @@
+fn main() {
+    let condition: bool = true;
+    let answer: i32 = if condition {
+        let base: i32 = 4;
+        base
+    } else {
+        6
+    };
+    println!("{}", answer);
+}
