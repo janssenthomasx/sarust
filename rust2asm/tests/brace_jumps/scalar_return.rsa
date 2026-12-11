@@ -1,0 +1,11 @@
+fn pick_value(first: bool) -> i32 {
+    if first {
+        return 7
+    } else {
+        return 2
+    }
+}
+
+fn main() {
+    println!("{} {}", pick_value(true), pick_value(false));
+}

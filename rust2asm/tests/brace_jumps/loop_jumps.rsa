@@ -1,0 +1,15 @@
+fn main() {
+    let mut index: i32 = 0;
+    let mut total: i32 = 0;
+    while index < 5 {
+        index += 1;
+        if index == 2 { continue }
+        if index == 4 { break }
+        total += index;
+    }
+    loop {
+        println!("once");
+        break
+    }
+    println!("{}", total);
+}

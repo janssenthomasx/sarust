@@ -1,0 +1,15 @@
+enum State {
+    Ready,
+    Waiting,
+}
+
+fn code(state: State) -> i32 {
+    match state {
+        State::Ready => { return 5 },
+        State::Waiting => { return 3 },
+    }
+}
+
+fn main() {
+    println!("{} {}", code(State::Ready), code(State::Waiting));
+}

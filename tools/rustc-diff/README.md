@@ -215,3 +215,15 @@ for truncation. A return inside a branch is not a cutoff. Bindings, computed
 conditions, extra formatting arguments or placeholders, qualified macros, and other
 unproven dead statements keep their previous behavior. This is not a
 general reachability analysis or a new support claim for other dead code.
+
+## Jumps at the end of a block
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_brace_jumps.py --out /path/to/new-results
+
+An ordinary function, branch or loop block can end with `return`,
+`return value`, `break` or `continue` immediately before `}`. Those forms
+produce the same AST statements and SLA as their semicolon forms; return
+type checks and loop-depth checks still apply. Brace-bodied match arms also
+accept a final `return`. This does not add value-bearing or labeled breaks,
+single-expression match-arm jumps, or new types of return values.

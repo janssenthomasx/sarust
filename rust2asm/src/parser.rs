@@ -999,6 +999,12 @@ impl Parser {
         })
     }
 
+    /// A jump may omit its semicolon only at the end of this block.
+    /// Leave the closing brace for the caller that opened the block.
+    fn eat_jump_end(&mut self) -> bool {
+        self.eat_punct(";") || self.at_punct("}")
+    }
+
     fn parse_stmt(&mut self, mut scalar_tail: Option<&mut bool>) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
         // x = 1;`) cannot affect scope or visibility; classify them here
@@ -1031,36 +1037,37 @@ impl Parser {
                 }
                 "return" => {
                     self.next();
-                    let mut expr = None;
-                    if !self.at_punct(";") {
-                        expr = Some(self.parse_expr()?);
+                    let expr = if self.at_punct(";") || self.at_punct("}") {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    if !self.eat_jump_end() {
+                        return Err(self.err(self.peek(), "expected ';' after `return`"));
                     }
-                    self.expect_punct(";")?;
                     return Ok(Stmt::Return(expr));
                 }
                 "break" => {
-                    // M4: `break;` ends the innermost loop. A value
+                    // M4: bare `break` ends the innermost loop. A value
                     // (`break v;`) is a loop-value form and lands later.
                     self.next();
-                    if !self.at_punct(";") {
+                    if !self.eat_jump_end() {
                         return Err(self.err(
                             &self.peek().clone(),
                             "`break` with a value lands after M4 in rust2asm v1: use plain `break;`".to_string(),
                         ));
                     }
-                    self.next();
                     return Ok(Stmt::Break);
                 }
                 "continue" => {
-                    // M4: `continue;` starts the next loop iteration.
+                    // M4: bare `continue` starts the next iteration.
                     self.next();
-                    if !self.at_punct(";") {
+                    if !self.eat_jump_end() {
                         return Err(self.err(
                             &self.peek().clone(),
                             "expected ';' after `continue`".to_string(),
                         ));
                     }
-                    self.next();
                     return Ok(Stmt::Continue);
                 }
                 "unsafe" => {
