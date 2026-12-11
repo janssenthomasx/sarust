@@ -607,3 +607,27 @@ constant values, other argument counts or nominal and owning parameters.
 The special entry point does not become callable as a tail; a normally
 terminating helper may call itself. A semicolon still discards the
 source call result as an ordinary statement.
+
+## Immediate local function item calls
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_local_item_call.py --out /path/to/new-results
+
+The final two statements of a non-generic unit function can be
+`let callback = show; callback(7);`. The immutable, unannotated local
+must be fresh, unassigned, and used solely as the immediately following
+call target. The item it names must resolve to a visible authored
+non-generic unit function in this crate, with zero, one or two directly
+written `i32` parameters. Rust scope rules apply to the original source;
+a same-spelled local is not evidence of the named function item. The
+arguments use checked i32 value operands (literals, proven initialized
+locals, and known zero-argument scalar calls).
+
+The original binding and call go through the frontend checks before
+lowering emits a direct call to the resolved item, without a function
+value or pointer at runtime. Arguments run once, left to right.
+The alias must not escape, be reassigned, shadow a source binding,
+be called more than once, or be a written function-pointer type.
+Other expressions using the alias, a missing call semicolon, trailing
+statements, the entry point as callee, direct self aliases, and generic
+or other ABI signatures remain outside this rule.

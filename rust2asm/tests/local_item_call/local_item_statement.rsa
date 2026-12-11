@@ -1,0 +1,5 @@
+fn show(n:i32) { println!("{}", n); }
+fn main() {
+    let callback = show;
+    callback(7);
+}

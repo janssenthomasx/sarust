@@ -1,0 +1,6 @@
+fn value() -> i32 { println!("arg"); return 7; }
+fn show(n:i32) { println!("saw {}", n); }
+fn main() {
+    let callback = show;
+    callback(value());
+}

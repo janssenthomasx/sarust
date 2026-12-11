@@ -90,7 +90,7 @@ use crate::ast::{
     AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt, SCALAR_LITERAL_ARRAY_READ,
 };
 use crate::error::{RsaError, RsaResult};
-use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx};
+use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx, LocalItemCall};
 use std::collections::{HashMap, HashSet};
 
 /// Types the checker distinguishes. `Unknown` = unresolvable: never
@@ -542,6 +542,7 @@ pub(crate) struct TyCk<'a> {
     cx: &'a Cx,
     ret_ty: Ty,
     declared_ret: Option<String>,
+    local_item_call: Option<&'a LocalItemCall>,
 }
 
 impl<'a> TyCk<'a> {
@@ -558,6 +559,7 @@ impl<'a> TyCk<'a> {
                 .map(|r| parse_ty_str(r, cur, cx))
                 .unwrap_or(Ty::Unit),
             declared_ret: f.ret.clone(),
+            local_item_call: cx.local_item_call(cur, &f.name),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -1307,6 +1309,29 @@ impl<'a> TyCk<'a> {
                 }
             }
             self.check_scalar_block_value(arg, &expected)?;
+        }
+        Ok(())
+    }
+
+    fn check_local_item_call(&self, f: &FnItem) -> RsaResult<()> {
+        let Some(call) = self.local_item_call else {
+            return Ok(());
+        };
+        let args = call.checked_args(&f.body)?;
+        let arity = call.arity();
+        if args.len() != arity {
+            let plural = if arity == 1 { "" } else { "s" };
+            return Err(self.err(format!(
+                "local function item call expects {arity} argument{plural}, found {} (rustc E0061)",
+                args.len()
+            )));
+        }
+        // All other visitors saw the original let and call above.
+        // Check exactly the proven scalar parameters in this source
+        // scope; don't infer a callable value for any other local.
+        for arg in args {
+            let ty = self.scalar_block_operand(arg)?;
+            self.check_scalar_operand(arg, &ty, &Ty::Int("i32"))?;
         }
         Ok(())
     }
@@ -2115,6 +2140,13 @@ impl<'a> TyCk<'a> {
 
     fn walk_target(&mut self, t: &AssignTarget) -> RsaResult<()> {
         match t {
+            AssignTarget::Path(name) if self.local_item_call.is_some_and(|call| call.forbids_write(name)) => {
+                // The name-use walker counts reads, not bare write
+                // targets. This additional source check applies only
+                // to a certified alias and its item, including in
+                // earlier nested or unexecuted statements.
+                Err(self.err(format!("local function item call does not permit assignment to `{name}`")))
+            }
             AssignTarget::Path(_) => Ok(()),
             AssignTarget::Field { recv, .. } => self.walk_expr(recv),
             AssignTarget::Index { recv, idx } => {
@@ -2867,6 +2899,7 @@ pub(crate) fn check_types(f: &FnItem, cur: &[String], cx: &Cx) -> RsaResult<()> 
     ck.check_signature(f)?;
     ck.walk_stmts(&f.body)?;
     ck.check_unit_call_tail(f)?;
+    ck.check_local_item_call(f)?;
     // Cluster 4: the fn must not fall off the end when its return
     // type is not `()` (E0317 for a trailing `if` without `else`,
     // E0308 otherwise).

@@ -2719,7 +2719,7 @@ fn is_scalar_statement_scope(stmts: &[Stmt]) -> bool {
 
 // In this slice a bare name is a new local, not a reserved word,
 // prelude variant pattern, or a nonstandard binding form.
-fn ordinary_scalar_binding(name: &str) -> bool {
+pub(crate) fn ordinary_scalar_binding(name: &str) -> bool {
     name != "_"
         && name.bytes().next().is_some_and(|c| c == b'_' || c.is_ascii_lowercase())
         && !matches!(name,

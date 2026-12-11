@@ -459,7 +459,9 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // first `Cx::build` (whose resolution the pass uses) and the
     // summaries; `Cx` is rebuilt from the monomorphized crate so the
     // scan pass, summaries and lowering see only concrete fns.
-    let cx0 = Cx::build(krate)?;
+    let mut cx0 = Cx::build(krate)?;
+    cx0.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
+    let local_item_calls = cx0.prove_local_item_calls(krate)?;
     let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
@@ -486,7 +488,8 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // Certify authored function identities from the original source;
     // a generated specialization must not masquerade as a written
     // non-generic scalar-parameter function after monomorphization.
-    cx.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
+    cx.source_scalar_unit_tail_fns = cx0.source_scalar_unit_tail_fns;
+    cx.local_item_calls = local_item_calls;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
         for item in &m.items {
@@ -1948,6 +1951,61 @@ impl SourceUnitEnum<'_> {
     }
 }
 
+/// The one precise terminal call and its already resolved source
+/// function item. Keep the original statements through every check;
+/// this metadata is not a runtime callable value or a local type.
+pub(crate) struct LocalItemCall {
+    binding: String,
+    item: String,
+    target: String,
+    params: Vec<String>,
+}
+
+struct LocalItemCallSyntax<'a> {
+    prefix: &'a [Stmt],
+    binding: &'a str,
+    item: &'a str,
+    args: &'a [Expr],
+}
+
+fn local_item_call_syntax(stmts: &[Stmt]) -> Option<LocalItemCallSyntax<'_>> {
+    let [
+        prefix @ ..,
+        Stmt::Let { name, ty: None, mutable: false, init: Some(Expr::Path(item)) },
+        Stmt::Expr(Expr::Call { func, ty_args, args }),
+    ] = stmts else {
+        return None;
+    };
+    (ty_args.is_empty() && matches!(func.as_ref(), Expr::Path(path) if path == name))
+        .then_some(LocalItemCallSyntax { prefix, binding: name, item, args })
+}
+
+impl LocalItemCall {
+    /// Ensure visitors have not changed the witness or introduced a
+    /// reference to the unmaterialized source value. No other
+    /// statements may be elided by this optimization.
+    pub(crate) fn checked_args<'a>(&self, stmts: &'a [Stmt]) -> RsaResult<&'a [Expr]> {
+        let Some(call) = local_item_call_syntax(stmts) else {
+            return Err(RsaError::lower("checked local function item call lost its terminal statement pair"));
+        };
+        if call.binding != self.binding || call.item != self.item
+            || call.prefix.iter().any(|s| stmt_uses_name(s, call.binding))
+            || call.args.iter().any(|e| expr_uses_name(e, call.binding))
+        {
+            return Err(RsaError::lower("checked local function item call changed its source binding or uses"));
+        }
+        Ok(call.args)
+    }
+
+    pub(crate) fn arity(&self) -> usize {
+        self.params.len()
+    }
+
+    pub(crate) fn forbids_write(&self, name: &str) -> bool {
+        name == self.binding || name == self.item
+    }
+}
+
 /// Definition-site view of a struct, resolved by the same namespace walk
 /// that lowering uses. Keep the declaring module alongside the field types:
 /// an alias in that module must not be rebound at an initializer's call site.
@@ -2077,6 +2135,9 @@ pub(crate) struct Cx {
     /// Exact authored non-generic unit functions with checked scalar
     /// parameter spellings, carried across concrete function rewriting.
     source_scalar_unit_tail_fns: HashSet<String>,
+    /// Terminal local-item alias calls certified in the authored AST,
+    /// indexed by their own concrete caller, never by a bare alias.
+    local_item_calls: HashMap<String, LocalItemCall>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2142,6 +2203,7 @@ impl Cx {
             source_scalars: HashMap::new(),
             source_option_prelude: HashSet::new(),
             source_scalar_unit_tail_fns: HashSet::new(),
+            local_item_calls: HashMap::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -3131,6 +3193,10 @@ impl Cx {
     }
 
     pub(crate) fn scalar_unit_tail_parameters(&self, cur: &[String], path: &str) -> Option<Vec<String>> {
+        self.scalar_unit_tail_target(cur, path).map(|(_, params)| params)
+    }
+
+    fn scalar_unit_tail_target(&self, cur: &[String], path: &str) -> Option<(String, Vec<String>)> {
         if !ordinary_unit_tail_call_path(path) {
             return None;
         }
@@ -3140,7 +3206,78 @@ impl Cx {
         if !self.source_scalar_unit_tail_fns.contains(&mangled) || !self.uses_unit_return_abi(&mangled) {
             return None;
         }
-        self.fn_params(&mangled)
+        let params = self.fn_params(&mangled)?;
+        Some((mangled, params))
+    }
+
+    fn prove_local_item_calls(&self, krate: &Crate) -> RsaResult<HashMap<String, LocalItemCall>> {
+        let mut proved = HashMap::new();
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::Fn(f) = item else { continue };
+                if !f.generics.is_empty() || !source_unit_return(f.ret.as_deref()) {
+                    continue;
+                }
+                let Some(call) = local_item_call_syntax(&f.body) else { continue };
+                let caller = mangle(&module.path, &f.name);
+                let err = |message: &str| RsaError::lower(format!("in fn '{caller}': {message}"));
+                if crate::ast::stmt_list_exits_fn(call.prefix) {
+                    return Err(err("local function item call after a definite exit is outside this slice"));
+                }
+                let mut earlier: HashSet<_> = f.params.iter().map(|p| p.name.clone()).collect();
+                collect_locals_stmts(call.prefix, &mut earlier);
+                if !crate::parser::ordinary_scalar_binding(call.binding)
+                    || call.binding.starts_with("__")
+                    || !self.is_scalar_pair_binding(&module.path, call.binding)
+                    || earlier.contains(call.binding)
+                    || module.items.iter().any(|item| matches!(item,
+                        Item::Const { name, .. } | Item::Static { name, .. } if name == call.binding))
+                {
+                    return Err(err(&format!("local function item call needs a fresh nonconflicting alias, not `{}`", call.binding)));
+                }
+                if !call.item.contains("::") && earlier.contains(call.item) {
+                    return Err(err(&format!("local function item source `{}` is shadowed", call.item)));
+                }
+                if call.prefix.iter().any(|s| stmt_uses_name(s, call.binding))
+                    || call.args.iter().any(|e| expr_uses_name(e, call.binding))
+                {
+                    return Err(err("the local function item alias must occur only in its declaration and immediate call target"));
+                }
+                let Some((target, params)) = self.scalar_unit_tail_target(&module.path, call.item) else {
+                    return Err(err("local function item alias needs a known non-generic in-crate unit function"));
+                };
+                if target == caller {
+                    return Err(err("a local function item alias cannot call its own enclosing function"));
+                }
+                if params.iter().any(|p| p != "i32") {
+                    return Err(err("local function item alias needs at most two i32 parameters"));
+                }
+                // Only value operands already checked by the scalar
+                // rules. Reject generic or computed call sites now,
+                // before other passes could erase their source shape.
+                if call.args.iter().any(|e| match e {
+                    Expr::Int(_) | Expr::Bool(_) | Expr::Path(_) => false,
+                    Expr::Unary(op, inner) if op == "-" && matches!(inner.as_ref(), Expr::Int(_)) => false,
+                    Expr::Call { func, args, ty_args }
+                        if args.is_empty() && ty_args.is_empty()
+                            && matches!(func.as_ref(), Expr::Path(p) if ordinary_unit_tail_call_path(p)) => false,
+                    _ => true,
+                }) {
+                    return Err(err("local function item call needs checked scalar arguments"));
+                }
+                proved.insert(caller, LocalItemCall {
+                    binding: call.binding.into(),
+                    item: call.item.into(),
+                    target,
+                    params,
+                });
+            }
+        }
+        Ok(proved)
+    }
+
+    pub(crate) fn local_item_call(&self, cur: &[String], name: &str) -> Option<&LocalItemCall> {
+        self.local_item_calls.get(&mangle(cur, name))
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -13260,7 +13397,18 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let str_kinds = collect_local_strs(&f_owned, cur, cx);
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
     let f = &f_owned;
-    let locals = collect_locals(f);
+    let mut locals = collect_locals(f);
+    let maybe_item_call = cx.local_item_call(cur, &f.name);
+    let (body, direct_call) = if let Some(call) = maybe_item_call {
+        let args = call.checked_args(&f.body)?;
+        if args.len() != call.arity() {
+            return Err(RsaError::lower("checked local function item call changed its argument count"));
+        }
+        locals.remove(&call.binding);
+        (&f.body[..f.body.len() - 2], Some((call, args)))
+    } else {
+        (f.body.as_slice(), None)
+    };
     // S07 fix: which locals the frontend can prove are strings.
     let local_strs = collect_local_strs(f, cur, cx);
     let mut s = String::new();
@@ -13295,7 +13443,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     s.push_str(" {\n");
     let in_main = mangled == "main";
     let mut end_after_return = None;
-    for stmt in &f.body {
+    for stmt in body {
         s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
         if source_unit
             && f.closed_dead_tail
@@ -13304,6 +13452,14 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         {
             end_after_return = Some(s.len());
         }
+    }
+    if let Some((call, args)) = direct_call {
+        // The source item itself has no evaluation effect. Its sole
+        // use becomes the same direct call as a written item name,
+        // with the ordinary ordered argument lowerer and no object.
+        let args = lower_args(args, Some(&call.params), StrSite::View, in_main, mangled,
+            &ret_ty, cur, &locals, &local_strs, cx)?;
+        s.push_str(&format!("    {}({args});\n", call.target));
     }
     // Scope, type/ownership and lowering all saw the complete body.
     // Only now omit the proven literal suffix from emitted SLA: neither
