@@ -667,3 +667,28 @@ each evaluates once, left to right at the declaration. Written indices
 2 to the two-element form; the index is proved against its particular
 declaration. No array type, layout, dynamic index, mutation, reference
 or whole-array use is introduced.
+
+## One closed immutable fixed local tuple
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_fixed_local_tuple.py --out /path/to/new-results
+
+A non-generic unit function can declare a fresh immutable local as
+`let pair: (i32, i32) = (first(), second());`. The two directly
+written unshadowed primitive types are checked at the declaration.
+Both elements run once and left to right, even if one is never read.
+A written `pair.0` or `pair.1` can be a direct plain positional
+argument of an unqualified `println!` statement or the complete
+initializer of a fresh immutable explicitly typed `i32` local in the
+same statement list. Only the exact numeric field tokens qualify;
+padded spellings and source identifiers that look like internal
+tuple fields make this proof unavailable in that function. The
+existing handling of named and tuple structs elsewhere is unchanged.
+
+The source passes its usual checks before emission as two private
+scalar slots with no tuple storage, layout or call ABI. This proof
+does not add inferred or aliased tuple types, tuple temporary field
+access, wider/other element types, multiple aggregate locals in the
+same function, whole-value uses, mutation, borrows, call arguments,
+escaping values, or nested/computed reads. See the separate tuple
+binding and array gates for their supported forms.

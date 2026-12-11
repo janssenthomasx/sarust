@@ -65,6 +65,9 @@ fn main() {
     println!("{}", a);
 }
 '''),
+    # Keep the exact formerly unsupported source as a native control
+    # for closed local tuple projections, separate from destructuring.
+    ("old_tuple_value_control", 'fn main() { let value: (i32,i32) = (2,3); println!("{} {}", value.0, value.1); }'),
 )
 
 REJECT = (
@@ -87,8 +90,6 @@ REJECT = (
 )
 
 SUBSET = (
-    ("old_tuple_value_control", 'fn main() { let value: (i32,i32) = (2,3); println!("{} {}", value.0, value.1); }',
-     b"has no SLA mapping"),
     ("inferred_types", "fn main() { let (a,b) = (1,2); }",
      b"tuple binding needs an explicit two-scalar type"),
     ("computed_pair", "fn pair()->(i32,i32) { return (1,2); } fn main() { let (a,b): (i32,i32) = pair(); }",

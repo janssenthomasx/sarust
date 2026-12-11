@@ -90,7 +90,7 @@ use crate::ast::{
     AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt, SCALAR_LITERAL_ARRAY_READ,
 };
 use crate::error::{RsaError, RsaResult};
-use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx, FixedLocalArray, LocalItemCall};
+use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx, FixedScalarLocal, LocalItemCall};
 use std::collections::{HashMap, HashSet};
 
 /// Types the checker distinguishes. `Unknown` = unresolvable: never
@@ -543,7 +543,7 @@ pub(crate) struct TyCk<'a> {
     ret_ty: Ty,
     declared_ret: Option<String>,
     local_item_call: Option<&'a LocalItemCall>,
-    fixed_local_array: Option<&'a FixedLocalArray>,
+    fixed_scalar_local: Option<&'a FixedScalarLocal>,
 }
 
 impl<'a> TyCk<'a> {
@@ -561,7 +561,7 @@ impl<'a> TyCk<'a> {
                 .unwrap_or(Ty::Unit),
             declared_ret: f.ret.clone(),
             local_item_call: cx.local_item_call(cur, &f.name),
-            fixed_local_array: cx.fixed_local_array(cur, &f.name),
+            fixed_scalar_local: cx.fixed_scalar_local(cur, &f.name),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -909,6 +909,11 @@ impl<'a> TyCk<'a> {
             }
             Expr::Field { recv, name } => {
                 let rt = self.infer(recv);
+                if let Some(index) = self.fixed_scalar_local.and_then(|local| local.tuple_field(recv, name)) {
+                    if let Ty::Tuple(types) = &rt {
+                        return types.get(index).cloned().unwrap_or(Ty::Unknown);
+                    }
+                }
                 self.field_ty(&rt, name)
             }
             Expr::Index { recv, .. } => {
@@ -1986,16 +1991,23 @@ impl<'a> TyCk<'a> {
                     // The initializer refers to the outer binding of
                     // the same name (shadowing), so it is walked
                     // before the new binding is declared.
-                    if let Some(array) = self.fixed_local_array.filter(|array| &array.name == name) {
-                        // The legacy Array inference uses only the first
-                        // element type. Both source elements must be
-                        // proved independently in the declaration scope.
-                        let elements = array.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
+                    if let Some(local) = self.fixed_scalar_local.filter(|local| &local.name == name) {
+                        // Independently prove all source elements in
+                        // the declaration scope before introducing the
+                        // aggregate binding or compiler storage.
+                        let elements = local.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
                         for element in elements {
                             self.check_scalar_block_value(element, &Ty::Int("i32"))?;
                         }
                     }
                     if let Some(e) = init {
+                        if matches!(e, Expr::Field { recv, name }
+                            if self.fixed_scalar_local.and_then(|local| local.tuple_field(recv, name)).is_some())
+                            && (!crate::parser::ordinary_scalar_binding(name) || self.binding(name).is_some()
+                                || !self.cx.is_scalar_pair_binding(self.cur, name))
+                        {
+                            return Err(self.err(format!("fixed local tuple read result `{name}` needs a fresh local")));
+                        }
                         if matches!(e, Expr::BuiltinPrint { name, .. } if name == SCALAR_LITERAL_ARRAY_READ)
                             && (self.binding(name).is_some() || !self.cx.is_scalar_pair_binding(self.cur, name))
                         {
@@ -2151,17 +2163,20 @@ impl<'a> TyCk<'a> {
 
     fn walk_target(&mut self, t: &AssignTarget) -> RsaResult<()> {
         match t {
-            AssignTarget::Path(name) if self.fixed_local_array.is_some_and(|array| array.forbids_write(name)) => {
-                Err(self.err(format!("fixed local array or protected storage `{name}` may not be assigned")))
-            }
-            AssignTarget::Path(name) if self.local_item_call.is_some_and(|call| call.forbids_write(name)) => {
+            AssignTarget::Path(name) => {
                 // The name-use walker counts reads, not bare write
-                // targets. This additional source check applies only
-                // to a certified alias and its item, including in
-                // earlier nested or unexecuted statements.
-                Err(self.err(format!("local function item call does not permit assignment to `{name}`")))
+                // targets. Protect certified names even in earlier,
+                // nested or unexecuted statements.
+                if let Some(local) = self.fixed_scalar_local.filter(|local| local.forbids_write(name)) {
+                    return Err(self.err(format!(
+                        "{} or protected storage `{name}` may not be assigned", local.kind_description()
+                    )));
+                }
+                if self.local_item_call.is_some_and(|call| call.forbids_write(name)) {
+                    return Err(self.err(format!("local function item call does not permit assignment to `{name}`")));
+                }
+                Ok(())
             }
-            AssignTarget::Path(_) => Ok(()),
             AssignTarget::Field { recv, .. } => self.walk_expr(recv),
             AssignTarget::Index { recv, idx } => {
                 self.walk_expr(recv)?;
@@ -2702,6 +2717,11 @@ impl<'a> TyCk<'a> {
             }
             Expr::Field { recv, name } => {
                 self.walk_expr(recv)?;
+                if self.fixed_scalar_local.and_then(|local| local.tuple_field(recv, name)).is_some()
+                    && !matches!(self.infer(e), Ty::Int("i32"))
+                {
+                    return Err(self.err("checked fixed local tuple field needs a source i32 binding".into()));
+                }
                 self.check_field_vis(recv, name)
             }
             Expr::Index { recv, idx } => {

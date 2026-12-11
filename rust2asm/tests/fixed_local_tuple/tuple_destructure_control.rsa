@@ -1,0 +1,1 @@
+fn main() { let (left, right):(i32,i32) = (2,4); println!("{}", right); }

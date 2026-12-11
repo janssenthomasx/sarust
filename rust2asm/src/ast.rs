@@ -296,6 +296,10 @@ pub struct FnItem {
     /// The builtin print AST stores only the final macro path segment.
     /// Checked fixed local arrays must not enable a qualified lookalike.
     pub(crate) has_qualified_println: bool,
+    /// Legacy field desugaring erases the difference between `.1`,
+    /// `.01` and a named `.__tuple_1`. A closed tuple proof must
+    /// reject those alternate source spellings before using the AST.
+    pub(crate) has_tuple_projection_lookalike: bool,
 }
 
 pub(crate) fn source_unit_return(ret: Option<&str>) -> bool {

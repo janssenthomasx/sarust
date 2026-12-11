@@ -861,6 +861,18 @@ impl Parser {
                 && matches!(&tokens[1].tok, Tok::Ident(p) if p == "println")
                 && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
         });
+        // Only the decimal tokens 0 and 1 are exact source proof
+        // for the new scalar tuple projections. Keep old tuple-struct
+        // names and field AST unchanged; fail closed if this function
+        // contains any token pair that can impersonate those fields.
+        let has_tuple_projection_lookalike = self.toks[body_start..self.pos].windows(2).any(|tokens| {
+            matches!(&tokens[0].tok, Tok::Punct(p) if p == ".") && match &tokens[1].tok {
+                Tok::Ident(name) => matches!(name.as_str(), "__tuple_0" | "__tuple_1"),
+                Tok::IntLit(spelling) => !matches!(spelling.as_str(), "0" | "1")
+                    && matches!(spelling.parse::<usize>(), Ok(0 | 1)),
+                _ => false,
+            }
+        });
         Ok(FnItem {
             name,
             vis,
@@ -873,6 +885,7 @@ impl Parser {
             has_unit_call_tail: block.has_unit_call_tail,
             closed_dead_tail,
             has_qualified_println,
+            has_tuple_projection_lookalike,
         })
     }
 

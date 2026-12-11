@@ -462,7 +462,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     let mut cx0 = Cx::build(krate)?;
     cx0.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
     let local_item_calls = cx0.prove_local_item_calls(krate)?;
-    let fixed_local_arrays = cx0.prove_fixed_local_arrays(krate)?;
+    let fixed_scalar_locals = cx0.prove_fixed_scalar_locals(krate)?;
     let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
@@ -491,7 +491,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // non-generic scalar-parameter function after monomorphization.
     cx.source_scalar_unit_tail_fns = cx0.source_scalar_unit_tail_fns;
     cx.local_item_calls = local_item_calls;
-    cx.fixed_local_arrays = fixed_local_arrays;
+    cx.fixed_scalar_locals = fixed_scalar_locals;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
         for item in &m.items {
@@ -2008,18 +2008,50 @@ impl LocalItemCall {
     }
 }
 
-/// A closed local array use, not a target array representation. Only
+/// A closed aggregate use, not a target representation. Only
 /// the separately stored i32 elements survive the source declaration.
-pub(crate) struct FixedLocalArray {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixedScalarKind {
+    Array,
+    Tuple,
+}
+
+impl FixedScalarKind {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Array => "fixed local array",
+            Self::Tuple => "fixed local tuple",
+        }
+    }
+
+    fn slot_prefix(self) -> &'static str {
+        match self {
+            Self::Array => "__rsa_fixed_array_slot",
+            Self::Tuple => "__rsa_fixed_tuple_slot",
+        }
+    }
+}
+
+pub(crate) struct FixedScalarLocal {
     pub(crate) name: String,
+    kind: FixedScalarKind,
     slots: Vec<String>,
 }
 
-fn fixed_array_initializer<'a>(mutable: bool, ty: Option<&str>, init: Option<&'a Expr>) -> Option<&'a [Expr]> {
+fn fixed_scalar_initializer<'a>(
+    mutable: bool, ty: Option<&str>, init: Option<&'a Expr>,
+) -> Option<(FixedScalarKind, &'a [Expr])> {
     if mutable {
         return None;
     }
     let ty = ty?;
+    if let Some(Expr::Tuple(elements)) = init {
+        return (elements.len() == 2
+            && (ty.split_whitespace().eq(["(", "i32", ",", "i32", ")"])
+                || ty.split_whitespace().eq(["(", "i32", ",", "i32", ",", ")"])))
+            .then_some((FixedScalarKind::Tuple, elements));
+    }
+    let Some(Expr::Array(elements)) = init else { return None };
     let extent = if ty.split_whitespace().eq(["[", "i32", ";", "2", "]"]) {
         2
     } else if ty.split_whitespace().eq(["[", "i32", ";", "3", "]"]) {
@@ -2027,32 +2059,58 @@ fn fixed_array_initializer<'a>(mutable: bool, ty: Option<&str>, init: Option<&'a
     } else {
         return None;
     };
-    let Some(Expr::Array(elements)) = init else { return None };
-    (elements.len() == extent).then_some(elements)
+    (elements.len() == extent).then_some((FixedScalarKind::Array, elements))
 }
 
-impl FixedLocalArray {
+impl FixedScalarLocal {
+    pub(crate) fn kind_description(&self) -> &'static str {
+        self.kind.description()
+    }
+
     pub(crate) fn initialized_elements<'a>(
         &self, mutable: bool, ty: Option<&str>, init: Option<&'a Expr>,
     ) -> RsaResult<&'a [Expr]> {
-        fixed_array_initializer(mutable, ty, init)
-            .filter(|elements| elements.len() == self.slots.len())
-            .ok_or_else(|| RsaError::lower("checked fixed local array lost its proved scalar extent"))
+        fixed_scalar_initializer(mutable, ty, init)
+            .filter(|(kind, elements)| *kind == self.kind && elements.len() == self.slots.len())
+            .map(|(_, elements)| elements)
+            .ok_or_else(|| RsaError::lower(format!(
+                "checked {} lost its proved scalar extent", self.kind_description()
+            )))
     }
 
     pub(crate) fn forbids_write(&self, name: &str) -> bool {
         name == self.name || self.slots.iter().any(|slot| slot == name)
     }
 
-    fn index(&self, expr: &Expr) -> Option<usize> {
-        let Expr::Index { recv, idx } = expr else { return None };
-        if !matches!(recv.as_ref(), Expr::Path(n) if n == &self.name) {
+    fn has_direct_receiver(&self, recv: &Expr) -> bool {
+        matches!(recv, Expr::Path(name) if name == &self.name)
+    }
+
+    fn projection(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Index { recv, idx } if self.has_direct_receiver(recv) => self.index_literal(idx),
+            Expr::Field { recv, name } => self.tuple_field(recv, name),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tuple_field(&self, recv: &Expr, name: &str) -> Option<usize> {
+        if self.kind != FixedScalarKind::Tuple || !self.has_direct_receiver(recv) {
             return None;
         }
-        self.index_literal(idx)
+        // The pre-check excludes alternate source spellings that
+        // can produce these same legacy field names.
+        match name {
+            "__tuple_0" => Some(0),
+            "__tuple_1" => Some(1),
+            _ => None,
+        }
     }
 
     fn index_literal(&self, idx: &Expr) -> Option<usize> {
+        if self.kind != FixedScalarKind::Array {
+            return None;
+        }
         let index = match idx {
             Expr::Int(s) if matches!(s.as_str(), "0" | "0usize") => 0,
             Expr::Int(s) if matches!(s.as_str(), "1" | "1usize") => 1,
@@ -2063,7 +2121,11 @@ impl FixedLocalArray {
     }
 
     fn verify_use_closure(&self, f: &FnItem, formatted: bool) -> RsaResult<()> {
-        let err = |reason: &str| RsaError::lower(format!("fixed local array `{}` {reason}", self.name));
+        let err = |reason: &str| RsaError::lower(format!("{} `{}` {reason}",
+            self.kind_description(), self.name));
+        if self.kind == FixedScalarKind::Tuple && f.has_tuple_projection_lookalike {
+            return Err(err("requires the exact numeric field tokens .0 or .1, not a named or alternate spelling"));
+        }
         let mut declarations = f.body.iter().enumerate().filter(|(_, st)| {
             matches!(st, Stmt::Let { name, .. } if name == &self.name)
         });
@@ -2086,19 +2148,35 @@ impl FixedLocalArray {
         {
             return Err(err("cannot be read before its declaration"));
         }
-        let indices = if self.slots.len() == 2 { "0 or 1" } else { "0, 1 or 2" };
+        let selectors = match (self.kind, self.slots.len()) {
+            (FixedScalarKind::Tuple, _) => "field .0 or .1",
+            (FixedScalarKind::Array, 2) => "index 0 or 1",
+            (FixedScalarKind::Array, _) => "index 0, 1 or 2",
+        };
         let invalid = || err(&format!(
-            "needs direct reads at index {indices} in a println! argument or an explicitly typed i32 initializer"
+            "needs direct reads at {selectors} in a println! argument or an explicitly typed i32 initializer"
         ));
         let mut reads = 0;
-        for stmt in &f.body[start + 1..] {
+        let suffix = &f.body[start + 1..];
+        for (position, stmt) in suffix.iter().enumerate() {
             if !stmt_uses_name(stmt, &self.name) {
                 continue;
             }
             match stmt {
-                Stmt::Let { mutable: false, ty: Some(ty), init: Some(init), .. }
-                    if ty == "i32" && self.index(init).is_some() =>
+                Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(init) }
+                    if ty == "i32" && self.projection(init).is_some() =>
                 {
+                    if self.kind == FixedScalarKind::Tuple {
+                        // This source binding is emitted normally,
+                        // unlike the aggregate's private slots. The
+                        // existing scalar checker rejects earlier
+                        // collisions; also exclude later redeclarations.
+                        let mut later = HashSet::new();
+                        collect_locals_stmts(&suffix[position + 1..], &mut later);
+                        if later.contains(name) {
+                            return Err(err(&format!("read result `{name}` needs a fresh local")));
+                        }
+                    }
                     reads += 1;
                 }
                 Stmt::Expr(Expr::BuiltinPrint { name, args }) if name == "println" => {
@@ -2119,7 +2197,7 @@ impl FixedLocalArray {
                     };
                     let [Expr::Str(_), operands @ ..] = args.as_slice() else { return Err(invalid()) };
                     for arg in operands.iter().filter(|arg| expr_uses_name(arg, &self.name)) {
-                        if self.index(arg).is_none() {
+                        if self.projection(arg).is_none() {
                             return Err(invalid());
                         }
                         reads += 1;
@@ -2267,7 +2345,9 @@ pub(crate) struct Cx {
     /// Terminal local-item alias calls certified in the authored AST,
     /// indexed by their own concrete caller, never by a bare alias.
     local_item_calls: HashMap<String, LocalItemCall>,
-    fixed_local_arrays: HashMap<String, FixedLocalArray>,
+    /// Closed aggregate declarations certified in the authored function.
+    /// Their staged scalar slots never enter source name resolution.
+    fixed_scalar_locals: HashMap<String, FixedScalarLocal>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2334,7 +2414,7 @@ impl Cx {
             source_option_prelude: HashSet::new(),
             source_scalar_unit_tail_fns: HashSet::new(),
             local_item_calls: HashMap::new(),
-            fixed_local_arrays: HashMap::new(),
+            fixed_scalar_locals: HashMap::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -3411,7 +3491,7 @@ impl Cx {
         self.local_item_calls.get(&mangle(cur, name))
     }
 
-    fn prove_fixed_local_arrays(&self, krate: &Crate) -> RsaResult<HashMap<String, FixedLocalArray>> {
+    fn prove_fixed_scalar_locals(&self, krate: &Crate) -> RsaResult<HashMap<String, FixedScalarLocal>> {
         let mut proved = HashMap::new();
         for module in &krate.modules {
             for item in &module.items {
@@ -3421,23 +3501,27 @@ impl Cx {
                 }
                 let mut candidates = f.body.iter().enumerate().filter_map(|(i, stmt)| {
                     let Stmt::Let { name, mutable, ty, init } = stmt else { return None };
-                    let elements = fixed_array_initializer(*mutable, ty.as_deref(), init.as_ref())?;
-                    Some((i, name, elements.len()))
+                    let (kind, elements) = fixed_scalar_initializer(*mutable, ty.as_deref(), init.as_ref())?;
+                    Some((i, name, kind, elements.len()))
                 });
-                let Some((decl, name, extent)) = candidates.next() else { continue };
+                let Some((decl, name, kind, extent)) = candidates.next() else { continue };
                 let caller = mangle(&module.path, &f.name);
-                let err = |msg: &str| RsaError::lower(format!("in fn '{caller}': {msg}"));
-                if candidates.next().is_some() {
-                    return Err(err("only one checked fixed local array is supported per function"));
+                let description = kind.description();
+                let err = |msg: &str| RsaError::lower(format!("in fn '{caller}': {description} {msg}"));
+                if let Some((_, _, next_kind, _)) = candidates.next() {
+                    let kind = if kind == next_kind { description } else { "fixed local aggregate" };
+                    return Err(RsaError::lower(format!(
+                        "in fn '{caller}': only one checked {kind} is supported per function"
+                    )));
                 }
                 if f.has_qualified_println {
-                    return Err(err("fixed local array needs unqualified println!"));
+                    return Err(err("needs unqualified println!"));
                 }
                 if !self.is_source_scalar(&module.path, "i32") {
-                    return Err(err("fixed local array needs the unshadowed source primitive i32"));
+                    return Err(err("needs the unshadowed source primitive i32"));
                 }
                 if crate::ast::stmt_list_exits_fn(&f.body[..decl]) {
-                    return Err(err("fixed local array after a definite exit is outside this slice"));
+                    return Err(err("after a definite exit is outside this slice"));
                 }
                 let mut other: HashSet<_> = f.params.iter().map(|p| p.name.clone()).collect();
                 collect_locals_stmts(&f.body[..decl], &mut other);
@@ -3448,18 +3532,18 @@ impl Cx {
                     || module.items.iter().any(|item| matches!(item,
                         Item::Const { name: item_name, .. } | Item::Static { name: item_name, .. } if item_name == name))
                 {
-                    return Err(err("fixed local array needs a fresh nonconflicting binding"));
+                    return Err(err("needs a fresh nonconflicting binding"));
                 }
                 // The compiler-only slots are not source locals. They
                 // are never added to the ordinary local census.
                 other.extend(self.items.values().map(|item| item.mangled.clone()));
                 other.extend(self.external_fn_params.keys().cloned());
                 let slots = (0..).map(|id| {
-                    (0..extent).map(|index| format!("__rsa_fixed_array_slot_{id}_{index}"))
+                    (0..extent).map(|index| format!("{}_{id}_{index}", kind.slot_prefix()))
                         .collect::<Vec<_>>()
                 }).find(|slots| slots.iter().all(|slot| !other.contains(slot)))
                     .expect("finite source names cannot exhaust the slot namespace");
-                let plan = FixedLocalArray { name: name.clone(), slots };
+                let plan = FixedScalarLocal { name: name.clone(), kind, slots };
                 plan.verify_use_closure(f, false)?;
                 proved.insert(caller, plan);
             }
@@ -3467,8 +3551,8 @@ impl Cx {
         Ok(proved)
     }
 
-    pub(crate) fn fixed_local_array(&self, cur: &[String], name: &str) -> Option<&FixedLocalArray> {
-        self.fixed_local_arrays.get(&mangle(cur, name))
+    pub(crate) fn fixed_scalar_local(&self, cur: &[String], name: &str) -> Option<&FixedScalarLocal> {
+        self.fixed_scalar_locals.get(&mangle(cur, name))
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -13589,9 +13673,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
     let f = &f_owned;
     let mut locals = collect_locals(f);
-    if let Some(array) = cx.fixed_local_arrays.get(mangled) {
-        array.verify_use_closure(f, true)?;
-        locals.remove(&array.name);
+    if let Some(local) = cx.fixed_scalar_locals.get(mangled) {
+        local.verify_use_closure(f, true)?;
+        locals.remove(&local.name);
     }
     let maybe_item_call = cx.local_item_call(cur, &f.name);
     let (body, direct_call) = if let Some(call) = maybe_item_call {
@@ -13709,10 +13793,10 @@ fn lower_stmt(
     let pad = "    ".repeat(ind);
     match stmt {
         Stmt::Let { name, ty, init, mutable } => {
-            if let Some(array) = cx.fixed_local_arrays.get(fname).filter(|array| &array.name == name) {
-                let elements = array.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
+            if let Some(local) = cx.fixed_scalar_locals.get(fname).filter(|local| &local.name == name) {
+                let elements = local.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
                 let mut out = String::new();
-                for (slot, element) in array.slots.iter().zip(elements) {
+                for (slot, element) in local.slots.iter().zip(elements) {
                     let value = lower_expected(
                         element, "i32", StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx,
                     )?;
@@ -15197,6 +15281,11 @@ fn lower_expr(
             }
         }
         Expr::Field { recv, name } => {
+            if let Some(local) = cx.fixed_scalar_locals.get(fname) {
+                if let Some(index) = local.tuple_field(recv, name) {
+                    return Ok(local.slots[index].clone());
+                }
+            }
             let r = lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
             // Desugar batch (muse 35798): a field access through a
             // deref (`(*r).a`) keeps its parens -- SLA parses `*r.a`
@@ -15209,8 +15298,8 @@ fn lower_expr(
             Ok(format!("{r}.{name}"))
         }
         Expr::Index { recv, idx } => {
-            if let Some(array) = cx.fixed_local_arrays.get(fname) {
-                if matches!(recv.as_ref(), Expr::Path(name) if name == &array.name) {
+            if let Some(array) = cx.fixed_scalar_locals.get(fname) {
+                if array.kind == FixedScalarKind::Array && array.has_direct_receiver(recv) {
                     let Some(index) = array.index_literal(idx) else {
                         return Err(RsaError::lower("checked fixed local array lost its in-bounds index"));
                     };

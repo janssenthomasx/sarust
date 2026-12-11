@@ -1,0 +1,8 @@
+fn first() -> i32 { println!("first"); return 2; }
+fn second() -> i32 { println!("second"); return 4; }
+fn main() {
+    let pair:(i32, i32) = (first(), second());
+    println!("middle");
+    println!("{} {}", pair.0, pair.1);
+    println!("again {}", pair.1);
+}
