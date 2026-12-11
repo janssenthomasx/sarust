@@ -1,0 +1,14 @@
+type RootAlias = Storage;
+type Storage = i64;
+pub(crate) type RootFlag = bool;
+
+mod worker;
+
+pub(crate) fn root_value() -> crate::RootAlias { 4294967298 }
+
+fn main() {
+    let direct = worker::root_value(false, 4294967296);
+    println!("{} {} {}", root_value(), direct, worker::local_value(2147483647));
+    let nested = worker::nested::root_value();
+    println!("{} {} {} {}", nested, worker::nested::local_max(), worker::nested::ready(nested), worker::local_ready(3));
+}

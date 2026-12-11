@@ -43,6 +43,14 @@ REJECT = (
      b"E0425", b"type alias declared in this module"),
     ("self_alias_cycle", "type A = B; type B = A; fn f() -> self::A { 3 }",
      b"E0391", b"cyclic type alias"),
+    ("crate_root_mismatch", "type A = bool; mod m { type A = i32; fn f() -> crate::A { 3 } }",
+     b"E0308", b"expected `bool`"),
+    ("crate_not_child_alias", "mod m { type A = i32; fn f() -> crate::A { 3 } }",
+     b"E0425", b"type alias declared at the crate root"),
+    ("crate_not_bare_primitive", "fn f() -> crate::i32 { 3 }",
+     b"E0425", b"type alias declared at the crate root"),
+    ("crate_private_child_alias", "mod m { type A = i32; } fn f() -> crate::m::A { 3 }",
+     b"E0603", b"outside a scalar function body"),
 )
 
 SUBSET_LIMIT = (
@@ -69,6 +77,17 @@ SUBSET_LIMIT = (
     ("self_child_path", "mod m { pub(crate) type A = i32; } fn f() -> self::m::A { 3 }",
      b"outside a scalar function body"),
     ("self_alias_to_child", "mod m { pub(crate) type A = i32; } type B = m::A; fn f() -> self::B { 3 }",
+     b"same-module alias"),
+    ("crate_import_lookalike", "mod m { pub(crate) struct T { n: i32 } "
+     "pub(crate) fn make() -> T { return T { n: 3 }; } } use crate::m::T as A; "
+     "fn f() -> crate::A { m::make() }", b"type alias declared at the crate root"),
+    ("crate_primitive_shadow", "struct i32 { x: bool } type A = i32; "
+     "pub(crate) fn make() -> A { return i32 { x: true }; } "
+     "mod m { type A = i32; fn f() -> crate::A { crate::make() } }",
+     b"non-primitive or ambiguous type binding"),
+    ("crate_public_child_alias", "mod m { pub(crate) type A = i32; } fn f() -> crate::m::A { 3 }",
+     b"outside a scalar function body"),
+    ("crate_alias_to_child", "mod m { pub(crate) type A = i32; } type B = m::A; fn f() -> crate::B { 3 }",
      b"same-module alias"),
 )
 
@@ -130,9 +149,10 @@ def main():
         (name, (root / (name + ".rsa")).read_bytes(), None, None, ())
         for name in ("scalars", "branches", "explicit_control", "aliases", "self_alias")
     ]
-    file_alias = root / "file_alias"
-    cases.append(("file_alias", (file_alias / "main.rsa").read_bytes(), None, None,
-                  (("counters", (file_alias / "counters.rsa").read_bytes()),)))
+    for name, module in (("file_alias", "counters"), ("crate_alias", "worker")):
+        case = root / name
+        cases.append((name, (case / "main.rsa").read_bytes(), None, None,
+                      ((module, (case / (module + ".rsa")).read_bytes()),)))
     cases.extend((name, (body + "\nfn main() {}\n").encode(), rust, rsa, ())
                  for name, body, rust, rsa in REJECT)
     cases.extend((name, (body + "\nfn main() {}\n").encode(), None, rsa, ())

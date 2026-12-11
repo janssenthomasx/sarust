@@ -1,0 +1,20 @@
+type RootAlias = i32;
+type Storage = bool;
+
+pub(crate) fn root_value(flag: bool, x: i64) -> crate::RootAlias {
+    if flag { x } else { x + 1 }
+}
+
+pub(crate) fn local_value(x: i32) -> self::RootAlias { x + 1 }
+
+pub(crate) fn local_ready(n: i32) -> Storage { n > 1 }
+
+pub(crate) mod nested {
+    type RootAlias = u32;
+
+    pub(crate) fn root_value() -> crate::RootAlias { crate::root_value() - 1 }
+
+    pub(crate) fn local_max() -> self::RootAlias { 4294967295 }
+
+    pub(crate) fn ready(x: i64) -> crate::RootFlag { x >= 4294967296 }
+}

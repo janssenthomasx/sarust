@@ -126,3 +126,45 @@ fn self_qualified_tail_does_not_gain_cross_module_or_nominal_resolution() {
         assert!(err.contains(reason), "{source}: {err}");
     }
 }
+
+#[test]
+fn crate_qualified_tail_uses_the_private_root_alias_and_its_definition_scope() {
+    let source = "type Width = i64; type A = Width; mod inner {
+        type A = i32; type Width = bool;
+        pub(crate) fn root() -> crate::A { 4294967296 }
+        pub(crate) fn local() -> self::A { 3 }
+    }";
+    let sla = emit_sla(source).unwrap();
+    assert!(sla.contains("fn inner__root() -> i64"), "{sla}");
+    assert!(sla.contains("fn inner__local() -> i32"), "{sla}");
+
+    let wrong = "type A = bool; mod inner { type A = i32; fn f() -> crate::A { 3 } }";
+    let err = emit_sla(wrong).unwrap_err().to_string();
+    assert!(
+        err.contains("E0308") && err.contains("expected `bool`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn crate_qualified_tail_does_not_fall_back_to_a_local_or_nominal_name() {
+    for (source, reason) in [
+        (
+            "mod inner { type A = i32; fn f() -> crate::A { 3 } }",
+            "alias declared at the crate root",
+        ),
+        (
+            "fn f() -> crate::i32 { 3 }",
+            "alias declared at the crate root",
+        ),
+        (
+            "struct i32 { n: bool } type A = i32;
+             pub(crate) fn make() -> A { return i32 { n: true }; }
+             mod inner { type A = i32; fn f() -> crate::A { crate::make() } }",
+            "non-primitive or ambiguous",
+        ),
+    ] {
+        let err = emit_sla(source).unwrap_err().to_string();
+        assert!(err.contains(reason), "{source}: {err}");
+    }
+}

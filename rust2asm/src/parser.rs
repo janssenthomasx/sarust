@@ -762,16 +762,16 @@ impl Parser {
         let (ret, possible_scalar) = if self.eat_punct("->") {
             let start = self.pos;
             let ty = self.parse_type()?;
-            // A bare name or exactly `self::Name` may denote a scalar
-            // alias. Only crate resolution may authorize the synthesized
-            // return; other qualified shapes remain outside this slice.
+            // A bare name, `self::Name` or `crate::Name` may denote a
+            // scalar alias. Only crate resolution can authorize the
+            // synthesized return; longer paths are outside this slice.
             let candidate = match &self.toks[start..self.pos] {
                 [Token { tok: Tok::Ident(_), .. }] => true,
                 [
                     Token { tok: Tok::Ident(scope), .. },
                     Token { tok: Tok::Punct(sep), .. },
                     Token { tok: Tok::Ident(_), .. },
-                ] => scope == "self" && sep == "::",
+                ] => matches!(scope.as_str(), "self" | "crate") && sep == "::",
                 _ => false,
             };
             (Some(ty), candidate)

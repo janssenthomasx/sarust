@@ -455,11 +455,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // summaries; `Cx` is rebuilt from the monomorphized crate so the
     // scan pass, summaries and lowering see only concrete fns.
     let cx0 = Cx::build(krate)?;
+    let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
         for (i, item) in module.items.iter().enumerate() {
             if let Item::Fn(f) = item {
-                if let Some(ty) = cx0.check_implicit_tail(f, module)? {
+                if let Some(ty) = cx0.check_implicit_tail(f, module, crate_root)? {
                     let prepared = normalized.get_or_insert_with(|| krate.clone());
                     let Item::Fn(signature) = &mut prepared.modules[m].items[i] else {
                         unreachable!("normalization only rewrites cloned signatures");
@@ -469,9 +470,9 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
             }
         }
     }
-    // A proved `self::Alias` tail is a primitive in the source language.
-    // Normalize only its return annotation and rebuild the signature table
-    // so callers, type checking, arithmetic and codegen all see that type.
+    // A proved `self::Alias` or `crate::Alias` tail has a primitive source
+    // type. Normalize only its return annotation and rebuild the signature
+    // table so callers, type checking, arithmetic and codegen agree.
     let mono = match normalized {
         Some(prepared) => monomorphize(&prepared, &Cx::build(&prepared)?)?,
         None => monomorphize(krate, &cx0)?,
@@ -2355,11 +2356,16 @@ impl Cx {
     }
 
     /// Prove that a syntactic tail can use the existing scalar return
-    /// path. Resolve in the signature's module before monomorphization;
+    /// path. Resolve at the declaration site before monomorphization;
     /// mapping a nominal type or `char` to a scalar in SLA is not proof
-    /// of a Rust primitive. The only spelling that needs normalization
-    /// is an exact `self::Alias` naming a local scalar type alias.
-    fn check_implicit_tail(&self, f: &FnItem, module: &LoadedModule) -> RsaResult<Option<String>> {
+    /// of a Rust primitive. Only exact `self::Alias` and `crate::Alias`
+    /// forms naming supported scalar type aliases need normalization.
+    fn check_implicit_tail(
+        &self,
+        f: &FnItem,
+        module: &LoadedModule,
+        crate_root: Option<&LoadedModule>,
+    ) -> RsaResult<Option<String>> {
         if !f.has_implicit_tail {
             return Ok(None);
         }
@@ -2370,42 +2376,63 @@ impl Cx {
                 f.name
             ))
         };
-        let qualified = ret.starts_with("self::");
-        let start = if qualified {
-            let parts: Vec<_> = ret.split("::").collect();
-            let no_alias = || reject("`self::` must name a type alias declared in this module");
-            let ["self", name] = parts.as_slice() else {
-                return Err(no_alias());
+        let qualified = ret
+            .split_once("::")
+            .filter(|(scope, _)| matches!(*scope, "self" | "crate"));
+        let (start, definition) = if let Some((scope, name)) = qualified {
+            let no_alias = || {
+                if scope == "self" {
+                    reject("`self::` must name a type alias declared in this module")
+                } else {
+                    reject("`crate::` must name a type alias declared at the crate root")
+                }
             };
+            if name.contains("::") {
+                return Err(no_alias());
+            }
+            // The loaded root is an ancestor of every module of this
+            // crate, so even a private root alias is visible here. No
+            // visibility is granted to aliases in sibling modules or
+            // imported/re-exported names.
+            let definition = if scope == "self" {
+                module
+            } else {
+                crate_root.ok_or_else(&no_alias)?
+            };
+            let parts = [scope, name];
             let (defined_in, next) = self
                 .resolve_base(&module.path, &parts)
                 .map_err(|_| no_alias())?;
-            if next != 1 || defined_in != module.path || self.type_alias(&defined_in, name).is_none()
+            if next != 1
+                || defined_in != definition.path
+                || self.type_alias(&defined_in, name).is_none()
             {
                 return Err(no_alias());
             }
             if !f.generics.is_empty() {
-                return Err(reject("a `self::` alias tail requires a non-generic function"));
+                return Err(reject(&format!(
+                    "a `{scope}::` alias tail requires a non-generic function"
+                )));
             }
-            *name
+            (name, definition)
         } else {
-            &ret
+            (ret.as_str(), module)
         };
         if f.generics.iter().any(|p| p.name == ret) {
             return Err(reject("the return name denotes a generic parameter"));
         }
         let mut terminal = String::new();
-        for name in alias_type_chain(start, &module.path, self) {
+        for name in alias_type_chain(start, &definition.path, self) {
             // `rsa_std` imports are omitted by the source namespace
             // walk; a colliding spelling cannot prove a primitive.
-            let ignored_import = module.items.iter().any(|item| {
+            let ignored_import = definition.items.iter().any(|item| {
                 let Item::Use { path, alias, .. } = item else {
                     return false;
                 };
                 path.split("::").next() == Some("rsa_std")
                     && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name.as_str())
             });
-            let other_binding = match self.resolve_segments(&module.path, &[&name]) {
+            let other_binding = match self.resolve_segments(&definition.path, &[&name]) {
                 Ok(SegTarget::Item(m, n)) => self.items[&(m, n)].kind != Kind::Fn,
                 Ok(SegTarget::External(_)) | Err(SegFail::Retry) => false,
                 Ok(SegTarget::Module(_) | SegTarget::PkgModule(..)) | Err(SegFail::Hard(_)) => true,
@@ -2417,11 +2444,11 @@ impl Cx {
             }
             terminal = name;
         }
-        if self.type_alias(&module.path, &terminal).is_some() {
+        if self.type_alias(&definition.path, &terminal).is_some() {
             return Err(reject("type expansion is too deep (cyclic type alias?)"));
         }
         if matches!(terminal.as_str(), "bool" | "i32" | "i64" | "u32") {
-            return Ok(qualified.then_some(terminal));
+            return Ok(qualified.is_some().then_some(terminal));
         }
         Err(reject(
             "expected `bool`, `i32`, `i64`, `u32`, or a same-module alias to one of them",

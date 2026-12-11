@@ -90,13 +90,15 @@ expression or a direct final `if`/`else` (including `else if`) of a function
 declared with `bool`, `i32`, `i64`, `u32`, or an ordinary same-module type alias
 to one of them. The alias chain is resolved in the function's own module,
 including file modules, and its source type must be an unshadowed primitive.
-In a non-generic function with such a tail, `-> self::Alias` also works when
-`Alias` is a type alias declared in that exact module. The compiler checks the
-actual binding before normalizing this signature for codegen.
+In a non-generic function with such a tail, `-> self::Alias` and
+`-> crate::Alias` also work when `Alias` is declared in the selected module
+or crate root, respectively. Alias expansion uses that declaration scope,
+not the caller's. A private root alias remains visible to descendants. The
+compiler checks the actual binding before normalizing the signature.
 The parse-only CLI recognizes the syntax; `--emit-sla` verifies the type
 after loading the crate and before generating any SLA.
 These forms use the checked explicit return path. A semicolon does not become
 an implicit return; a value-bearing `if` outside the tail is still outside
-the subset. This does not add general block values, `self::Alias` in other
-type positions, cross-module alias paths or imports, or implicit
+the subset. This does not add general block values, qualified aliases in
+other type positions, deeper paths or imported aliases, or implicit
 aggregate/reference returns.
