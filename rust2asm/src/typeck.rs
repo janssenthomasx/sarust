@@ -83,8 +83,8 @@
 pub(crate) mod arithmetic;
 
 use crate::ast::{
-    stmt_list_exits_fn, tail_bare_if, tuple_field_name, AssignTarget, Expr, FnItem, MatchArm,
-    Pattern, Stmt,
+    scalar_if_init_parts, stmt_list_exits_fn, tail_bare_if, tuple_field_name, AssignTarget, Expr,
+    FnItem, MatchArm, Pattern, Stmt,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
@@ -1195,6 +1195,96 @@ impl<'a> TyCk<'a> {
         check_compat(&actual, expected).map_err(|m| self.err(m))
     }
 
+    fn scalar_if_atom(&self, expr: &Expr) -> RsaResult<Ty> {
+        let unsupported = || self.err(
+            "scalar if initializer needs a literal, a proven scalar local, or a known zero-argument scalar function".into(),
+        );
+        let ty = match expr {
+            Expr::Bool(_) | Expr::Int(_) => self.infer(expr),
+            Expr::Unary(op, item) if op == "-" && matches!(item.as_ref(), Expr::Int(_)) => {
+                self.infer(expr)
+            }
+            Expr::Path(path) if !path.contains("::") => {
+                // Do not guess an integer width from a local still
+                // represented by an unconstrained integer literal.
+                let local = self.lookup(path);
+                let name = match &local {
+                    Ty::Bool => "bool",
+                    Ty::Int(ty) => ty,
+                    _ => return Err(unsupported()),
+                };
+                if !self.cx.is_source_scalar(self.cur, name) {
+                    return Err(unsupported());
+                }
+                local
+            }
+            Expr::Call { func, args, ty_args } if args.is_empty() && ty_args.is_empty() => {
+                let Expr::Path(path) = func.as_ref() else {
+                    return Err(unsupported());
+                };
+                if !path.contains("::") && self.scopes.iter().any(|scope| scope.contains_key(path)) {
+                    return Err(self.err(format!(
+                        "expected a function, found local binding `{path}` (rustc E0618)"
+                    )));
+                }
+                match self.cx.scalar_if_callee_ret(self.cur, path).as_deref() {
+                    Some("bool") => Ty::Bool,
+                    Some("i32") => Ty::Int("i32"),
+                    Some("i64") => Ty::Int("i64"),
+                    Some("u32") => Ty::Int("u32"),
+                    _ => return Err(unsupported()),
+                }
+            }
+            _ => return Err(unsupported()),
+        };
+        if matches!(ty, Ty::Bool | Ty::Int("i32" | "i64" | "u32") | Ty::IntLit { value: Some(_) }) {
+            Ok(ty)
+        } else {
+            Err(unsupported())
+        }
+    }
+
+    fn check_scalar_if_init(
+        &self,
+        declared: &str,
+        expected: &Ty,
+        parts: (&Expr, &Expr, &Expr),
+    ) -> RsaResult<()> {
+        if !self.cx.is_source_scalar(self.cur, declared) {
+            return Err(self.err(format!(
+                "scalar if initializer type `{declared}` is not an unshadowed source primitive"
+            )));
+        }
+        let (cond, yes, no) = parts;
+        if let Expr::Binary(op, left, right) = cond {
+            if !matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") {
+                return Err(self.err(
+                    "scalar if condition needs a Boolean atom or a scalar comparison".into(),
+                ));
+            }
+            let l = self.scalar_if_atom(left)?;
+            let r = self.scalar_if_atom(right)?;
+            if matches!(l, Ty::IntLit { .. }) && matches!(r, Ty::IntLit { .. }) {
+                check_compat(&l, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+                check_compat(&r, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+            }
+            let (actual, expected) = if matches!(l, Ty::IntLit { .. }) {
+                (&l, &r)
+            } else {
+                (&r, &l)
+            };
+            check_compat(actual, expected).map_err(|m| self.err(m))?;
+        } else {
+            let ty = self.scalar_if_atom(cond)?;
+            check_compat(&ty, &Ty::Bool).map_err(|m| self.err(m))?;
+        }
+        for arm in [yes, no] {
+            let ty = self.scalar_if_atom(arm)?;
+            check_compat(&ty, expected).map_err(|m| self.err(m))?;
+        }
+        Ok(())
+    }
+
     /// `let` with no annotation whose initializer is an integer
     /// literal: rustc defaults it to `i32`, so range-check it.
     fn check_unannotated_lit(&self, e: &Expr) -> RsaResult<()> {
@@ -1276,7 +1366,11 @@ impl<'a> TyCk<'a> {
                         match ty {
                             Some(t) => {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
-                                self.check_against(e, &ann)?;
+                                if let Some(parts) = scalar_if_init_parts(e) {
+                                    self.check_scalar_if_init(t, &ann, parts)?;
+                                } else {
+                                    self.check_against(e, &ann)?;
+                                }
                                 self.declare(name.clone(), ann);
                             }
                             None => {

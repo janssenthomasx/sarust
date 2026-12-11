@@ -1,0 +1,12 @@
+mod helper {
+    pub fn choose() -> i32 {
+        println!("in module");
+        return 6;
+    }
+}
+
+fn main() {
+    let choose: i32 = 4;
+    let result: i32 = if true { helper::choose() } else { choose };
+    println!("{}", result);
+}

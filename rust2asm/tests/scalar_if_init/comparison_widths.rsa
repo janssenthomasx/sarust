@@ -1,0 +1,10 @@
+fn main() {
+    let low: u32 = 1;
+    let signed: i64 = 3000000000;
+    let compared_unsigned: i32 = if 4294967295 > low { 1 } else { 0 };
+    let compared_signed: i32 = if -4000000000 < signed { 1 } else { 0 };
+    let compared_bool: bool = if true > false { true } else { false };
+    if compared_bool {
+        println!("{} {}", compared_unsigned, compared_signed);
+    }
+}

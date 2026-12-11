@@ -18,8 +18,9 @@
 //! index assignment named as an M4-landing rejection.
 
 use crate::ast::{
-    expr_exits_fn, source_unit_return, tail_bare_if, AssignTarget, EnumVariant, Expr, File, FnItem,
-    GenericParam, Item, MatchArm, Param, Pattern, Stmt, Vis,
+    expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
+    EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
+    TYPED_SCALAR_IF, Vis,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
@@ -1050,7 +1051,13 @@ impl Parser {
                     }
                     let mut init = None;
                     if self.eat_punct("=") {
-                        init = Some(self.parse_expr()?);
+                        let scalar_if = self.at_ident("if")
+                            && ty.as_deref().is_some_and(scalar_initializer_type);
+                        init = Some(if scalar_if {
+                            self.parse_typed_scalar_if()?
+                        } else {
+                            self.parse_expr()?
+                        });
                     }
                     self.expect_punct(";")?;
                     return Ok(Stmt::Let {
@@ -1770,6 +1777,41 @@ impl Parser {
     fn continue_after_if(&mut self, e: Expr, mode: ExprMode) -> RsaResult<Expr> {
         let e = self.parse_postfix_suffix(e, mode)?;
         self.parse_binary_suffix(e, 0, mode)
+    }
+
+    // This value shape is introduced only for `let name: primitive = if`.
+    // Require one value per arm; `expr;` is a discarded (unit) result.
+    fn parse_typed_scalar_if(&mut self) -> RsaResult<Expr> {
+        self.next(); // 'if'
+        let cond = self.parse_before_block()?;
+        let then = self.parse_scalar_if_value()?;
+        if !self.eat_ident("else") || !self.at_punct("{") {
+            return Err(self.err(
+                self.peek(),
+                "a scalar if initializer needs an explicit `else { value }`",
+            ));
+        }
+        let els = self.parse_scalar_if_value()?;
+        Ok(Expr::BuiltinPrint {
+            name: TYPED_SCALAR_IF.into(),
+            args: vec![Expr::If {
+                cond: Box::new(cond),
+                then: vec![Stmt::Expr(then)],
+                els: Some(Box::new(Expr::Block(vec![Stmt::Expr(els)]))),
+            }],
+        })
+    }
+
+    fn parse_scalar_if_value(&mut self) -> RsaResult<Expr> {
+        self.expect_punct("{")?;
+        let value = self.parse_expr()?;
+        if !self.eat_punct("}") {
+            return Err(self.err(
+                self.peek(),
+                "a scalar if arm must contain one value without a semicolon",
+            ));
+        }
+        Ok(value)
     }
 
     fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {

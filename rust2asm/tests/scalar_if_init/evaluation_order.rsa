@@ -1,0 +1,25 @@
+fn yes() -> bool {
+    println!("yes");
+    return true;
+}
+
+fn no() -> bool {
+    println!("no");
+    return false;
+}
+
+fn left() -> i32 {
+    println!("left");
+    return 3;
+}
+
+fn right() -> i32 {
+    println!("right");
+    return 4;
+}
+
+fn main() {
+    let a: i32 = if yes() { left() } else { right() };
+    let b: i32 = if no() { left() } else { right() };
+    println!("{} {}", a, b);
+}

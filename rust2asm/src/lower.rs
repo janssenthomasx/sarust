@@ -49,7 +49,8 @@
 
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
-    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin, source_unit_return,
+    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin,
+    scalar_if_init_parts, source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -2050,6 +2051,8 @@ pub(crate) struct Cx {
     /// aliases only in v1; `map_ty` expands them (depth-guarded)
     /// before name resolution.
     type_aliases: HashMap<(Vec<String>, String), String>,
+    /// Primitive spellings that are not ambiguous in the source type namespace.
+    source_scalars: HashMap<Vec<String>, HashSet<&'static str>>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2112,6 +2115,7 @@ impl Cx {
             mod_vis: HashMap::new(),
             aliases: HashMap::new(),
             type_aliases: HashMap::new(),
+            source_scalars: HashMap::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -2281,6 +2285,24 @@ impl Cx {
             }
         }
         cx.check_direct_alias_targets(krate)?;
+        for m in &krate.modules {
+            let names = ["bool", "i32", "i64", "u32"]
+                .into_iter()
+                .filter(|name| {
+                    if cx.type_alias(&m.path, name).is_some() || ignored_rsa_std_binding(m, name) {
+                        return false;
+                    }
+                    match cx.resolve_segments(&m.path, &[name]) {
+                        Err(SegFail::Retry) => true,
+                        Ok(SegTarget::Item(module, item)) => cx.items
+                            .get(&(module, item))
+                            .is_some_and(|info| info.kind == Kind::Fn),
+                        _ => false,
+                    }
+                })
+                .collect();
+            cx.source_scalars.insert(m.path.clone(), names);
+        }
         cx.register_derived_defaults(krate)?;
         Ok(cx)
     }
@@ -3051,6 +3073,24 @@ impl Cx {
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
         self.fn_ret(mangled)
             .is_some_and(|ret| source_unit_return(ret.as_deref()))
+    }
+
+    pub(crate) fn is_source_scalar(&self, module: &[String], name: &str) -> bool {
+        self.source_scalars.get(module).is_some_and(|types| types.contains(name))
+    }
+
+    pub(crate) fn scalar_if_callee_ret(&self, cur: &[String], path: &str) -> Option<String> {
+        let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, path) else {
+            return None;
+        };
+        if mangled == "main" {
+            return None; // the target entry has a separate exit ABI
+        }
+        let ((owner, _), info) = self.items.iter().find(|(_, item)| {
+            item.mangled == mangled && item.kind == Kind::Fn && item.params.is_empty()
+        })?;
+        let name = norm_ty(info.ret.as_deref()?);
+        self.is_source_scalar(owner, &name).then_some(name)
     }
 
     /// Declared parameter types of a mangled fn name, if it is a known
@@ -5281,6 +5321,23 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
+    if let Some((cond, yes, no)) = scalar_if_init_parts(e) {
+        let ty = norm_ty(expected_ty);
+        if !cx.is_source_scalar(cur, &ty) {
+            return Err(RsaError::lower("typed scalar if lost its source result type"));
+        }
+        let render = |expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
+        let cond = render(cond)?;
+        let (yes, no) = (render(yes)?, render(no)?);
+        return Ok(if ty == "bool" {
+            format!("(if {cond} {{ {yes} }} else {{ {no} }})")
+        } else {
+            // A target branch literal does not reliably see the Rust
+            // annotation's width. Source checking already proved equal
+            // types/ranges, so expose that width in each target arm.
+            format!("(if {cond} {{ ({yes} as {ty}) }} else {{ ({no} as {ty}) }})")
+        });
+    }
     if let Expr::Call { func, args, .. } = e {
         if let Expr::Path(p) = func.as_ref() {
             if matches!(p.as_str(), "Some" | "Ok" | "Err")

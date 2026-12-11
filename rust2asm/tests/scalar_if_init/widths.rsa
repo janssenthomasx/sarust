@@ -1,0 +1,5 @@
+fn main() {
+    let large: i64 = if true { 5000000000 } else { -3000000000 };
+    let unsigned: u32 = if false { 0 } else { 4000000001 };
+    println!("{} {}", large, unsigned);
+}

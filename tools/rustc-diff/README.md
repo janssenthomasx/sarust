@@ -263,3 +263,19 @@ inside its module tree are refused. Use a stable, trusted project tree;
 these layout checks are not a filesystem sandbox. `#[path]` remains unsupported;
 Cargo dependency handling and package imports are unchanged. The one-argument parse-only
 CLI still checks only the named input file, not its module tree.
+
+## Scalar if initializers
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_if_init.py --out /path/to/new-results
+
+A direct `let value: i32 = if condition { a } else { b };` works for
+unshadowed `bool`, `i32`, `i64` and `u32`. An arm must be a single scalar
+literal, a proven scalar local, or a direct zero-argument scalar function
+call whose declaration can be resolved in the crate. Conditions can be a
+Boolean operand of the same forms or a comparison of such operands. The
+condition runs once and only the selected arm runs. Both arms' source types
+are checked before emitting target widths, and writing `a;` discards its value
+rather than making it a branch result. Untyped/aliased bindings, indirect or
+argument-bearing calls in this form, `else if` chains, and general statement
+blocks or borrow-valued results are not extended by this gate.

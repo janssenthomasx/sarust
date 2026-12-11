@@ -1,0 +1,9 @@
+fn value(flag: bool) -> i32 {
+    if flag { 2 } else { 7 }
+}
+
+fn main() {
+    if true {
+        println!("{}", value(false));
+    } else {}
+}

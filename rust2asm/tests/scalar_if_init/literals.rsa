@@ -1,0 +1,7 @@
+fn main() {
+    let x: i32 = if true { -3 } else { 4 };
+    let print: bool = if false { false } else { true };
+    if print {
+        println!("{}", x);
+    }
+}

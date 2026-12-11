@@ -30,6 +30,36 @@ pub(crate) const ORDERED_FORMAT: &str = "__rsa_ordered_format";
 pub(crate) const SCOPED_BOOL: &str = "__rsa_scoped_bool";
 /// Statement-level print! with a single already-desugared String value.
 pub(crate) const PRINT_FORMATTED: &str = "__rsa_print_formatted";
+/// Source-only spelling of a scalar-valued if in a typed let initializer.
+/// It wraps an ordinary If so the existing visitors see its branches. An
+/// ordinary statement-if or a discarded branch cannot forge this marker.
+pub(crate) const TYPED_SCALAR_IF: &str = "__rsa_typed_scalar_if";
+
+pub(crate) fn scalar_initializer_type(ty: &str) -> bool {
+    matches!(ty, "bool" | "i32" | "i64" | "u32")
+}
+
+pub(crate) fn scalar_if_init_parts(expr: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    let Expr::BuiltinPrint { name, args } = expr else {
+        return None;
+    };
+    if name != TYPED_SCALAR_IF {
+        return None;
+    }
+    let [Expr::If { cond, then, els: Some(els) }] = args.as_slice() else {
+        return None;
+    };
+    let [Stmt::Expr(yes)] = then.as_slice() else {
+        return None;
+    };
+    let Expr::Block(elses) = els.as_ref() else {
+        return None;
+    };
+    let [Stmt::Expr(no)] = elses.as_slice() else {
+        return None;
+    };
+    Some((cond, yes, no))
+}
 
 pub(crate) fn is_format_builtin(name: &str) -> bool {
     matches!(name, "format" | ORDERED_FORMAT)
