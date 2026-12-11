@@ -14,6 +14,9 @@ from check_scalar_tail import check
 
 FILES = ("exact_typed_read", "direct_literal_control")
 NATIVE = (
+    # Promote the exact formerly refused fixed length-three source.
+    ("larger_array",
+     'fn main() { let values:[i32;3] = [4,9,12]; println!("{}", values[1]); }'),
     ("declaration_then_effects", """
 fn left() -> i32 { println!("left"); return 4; }
 fn right() -> i32 { println!("right"); return 9; }
@@ -100,9 +103,6 @@ SUBSET = (
     ("inferred_array",
      'fn main() { let values = [4,9]; println!("{}", values[1]); }',
      b"array literal lowering lands in M3"),
-    ("larger_array",
-     'fn main() { let values:[i32;3] = [4,9,12]; println!("{}", values[1]); }',
-     b"has no SLA mapping"),
     ("dynamic_index",
      'fn main() { let i = 1; let values:[i32;2] = [4, 9]; println!("{}", values[i]); }',
      b"needs direct reads at index 0 or 1"),

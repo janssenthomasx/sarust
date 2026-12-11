@@ -654,3 +654,16 @@ mutation, unproved name shadowing, nested or computed read positions,
 dynamic indices, inferred array types, multiple array bindings and other array
 lengths or element types are not added. Existing formatting limits
 remain separate from these array restrictions.
+
+## Three-element fixed local arrays
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_fixed_three_array.py --out /path/to/new-results
+
+The same closed immutable local rule also supports the explicit shape
+`[i32; 3]`. All three literal elements are independently checked and
+each evaluates once, left to right at the declaration. Written indices
+0, 1 and 2 read the corresponding stored scalar. This does not add index
+2 to the two-element form; the index is proved against its particular
+declaration. No array type, layout, dynamic index, mutation, reference
+or whole-array use is introduced.

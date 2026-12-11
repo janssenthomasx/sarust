@@ -1,0 +1,5 @@
+fn main() {
+    let values: [i32; 3] = [2, 4, 6];
+    let selected: i32 = values[1];
+    println!("{}", selected);
+}

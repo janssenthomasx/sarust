@@ -2009,18 +2009,26 @@ impl LocalItemCall {
 }
 
 /// A closed local array use, not a target array representation. Only
-/// the two i32 elements are stored, in their original declaration scope.
+/// the separately stored i32 elements survive the source declaration.
 pub(crate) struct FixedLocalArray {
     pub(crate) name: String,
-    slots: [String; 2],
+    slots: Vec<String>,
 }
 
 fn fixed_array_initializer<'a>(mutable: bool, ty: Option<&str>, init: Option<&'a Expr>) -> Option<&'a [Expr]> {
-    if mutable || !ty.is_some_and(|ty| ty.split_whitespace().eq(["[", "i32", ";", "2", "]"])) {
+    if mutable {
         return None;
     }
+    let ty = ty?;
+    let extent = if ty.split_whitespace().eq(["[", "i32", ";", "2", "]"]) {
+        2
+    } else if ty.split_whitespace().eq(["[", "i32", ";", "3", "]"]) {
+        3
+    } else {
+        return None;
+    };
     let Some(Expr::Array(elements)) = init else { return None };
-    (elements.len() == 2).then_some(elements)
+    (elements.len() == extent).then_some(elements)
 }
 
 impl FixedLocalArray {
@@ -2028,7 +2036,8 @@ impl FixedLocalArray {
         &self, mutable: bool, ty: Option<&str>, init: Option<&'a Expr>,
     ) -> RsaResult<&'a [Expr]> {
         fixed_array_initializer(mutable, ty, init)
-            .ok_or_else(|| RsaError::lower("checked fixed local array lost its two scalar initializers"))
+            .filter(|elements| elements.len() == self.slots.len())
+            .ok_or_else(|| RsaError::lower("checked fixed local array lost its proved scalar extent"))
     }
 
     pub(crate) fn forbids_write(&self, name: &str) -> bool {
@@ -2044,11 +2053,13 @@ impl FixedLocalArray {
     }
 
     fn index_literal(&self, idx: &Expr) -> Option<usize> {
-        match idx {
-            Expr::Int(s) if matches!(s.as_str(), "0" | "0usize") => Some(0),
-            Expr::Int(s) if matches!(s.as_str(), "1" | "1usize") => Some(1),
-            _ => None,
-        }
+        let index = match idx {
+            Expr::Int(s) if matches!(s.as_str(), "0" | "0usize") => 0,
+            Expr::Int(s) if matches!(s.as_str(), "1" | "1usize") => 1,
+            Expr::Int(s) if matches!(s.as_str(), "2" | "2usize") => 2,
+            _ => return None,
+        };
+        (index < self.slots.len()).then_some(index)
     }
 
     fn verify_use_closure(&self, f: &FnItem, formatted: bool) -> RsaResult<()> {
@@ -2075,7 +2086,10 @@ impl FixedLocalArray {
         {
             return Err(err("cannot be read before its declaration"));
         }
-        let invalid = || err("needs direct reads at index 0 or 1 in a println! argument or an explicitly typed i32 initializer");
+        let indices = if self.slots.len() == 2 { "0 or 1" } else { "0, 1 or 2" };
+        let invalid = || err(&format!(
+            "needs direct reads at index {indices} in a println! argument or an explicitly typed i32 initializer"
+        ));
         let mut reads = 0;
         for stmt in &f.body[start + 1..] {
             if !stmt_uses_name(stmt, &self.name) {
@@ -3407,10 +3421,10 @@ impl Cx {
                 }
                 let mut candidates = f.body.iter().enumerate().filter_map(|(i, stmt)| {
                     let Stmt::Let { name, mutable, ty, init } = stmt else { return None };
-                    fixed_array_initializer(*mutable, ty.as_deref(), init.as_ref())?;
-                    Some((i, name))
+                    let elements = fixed_array_initializer(*mutable, ty.as_deref(), init.as_ref())?;
+                    Some((i, name, elements.len()))
                 });
-                let Some((decl, name)) = candidates.next() else { continue };
+                let Some((decl, name, extent)) = candidates.next() else { continue };
                 let caller = mangle(&module.path, &f.name);
                 let err = |msg: &str| RsaError::lower(format!("in fn '{caller}': {msg}"));
                 if candidates.next().is_some() {
@@ -3440,10 +3454,10 @@ impl Cx {
                 // are never added to the ordinary local census.
                 other.extend(self.items.values().map(|item| item.mangled.clone()));
                 other.extend(self.external_fn_params.keys().cloned());
-                let slots = (0..).map(|id| [
-                    format!("__rsa_fixed_array_slot_{id}_0"),
-                    format!("__rsa_fixed_array_slot_{id}_1"),
-                ]).find(|slots| slots.iter().all(|slot| !other.contains(slot)))
+                let slots = (0..).map(|id| {
+                    (0..extent).map(|index| format!("__rsa_fixed_array_slot_{id}_{index}"))
+                        .collect::<Vec<_>>()
+                }).find(|slots| slots.iter().all(|slot| !other.contains(slot)))
                     .expect("finite source names cannot exhaust the slot namespace");
                 let plan = FixedLocalArray { name: name.clone(), slots };
                 plan.verify_use_closure(f, false)?;
