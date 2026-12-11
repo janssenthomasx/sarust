@@ -1,8 +1,8 @@
 //! rust2asm CLI.
 //!
 //! Usage:
-//!   `rust2asm <file.rsa>` — parse check only (M0).
-//!   `rust2asm --emit-sla <file.rsa> <file.sla>` — lower to .sla (M1).
+//!   `rust2asm <file.rs|file.rsa>` — parse the entry file only.
+//!   `rust2asm --emit-sla <file.rs|file.rsa> <file.sla>` — lower the crate.
 
 use std::process::ExitCode;
 
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        eprintln!("usage: rust2asm <file.rsa> | rust2asm --emit-sla <file.rsa> <file.sla>");
+        eprintln!("usage: rust2asm <file.rs|file.rsa> | rust2asm --emit-sla <file.rs|file.rsa> <file.sla>");
         ExitCode::from(2)
     }
 }

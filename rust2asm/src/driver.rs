@@ -1,11 +1,11 @@
 //! Multi-file crate driver for rust2asm (M2 second step, muse 32581 /
 //! 32603).
 //!
-//! A crate is one entry `.rsa` file plus the files its `mod foo;`
-//! declarations point at (`foo.rsa` / `foo/mod.rsa` next to the
-//! declaring file, or `foo/bar.rsa` / `foo/bar/mod.rsa` when the
-//! declaring file is itself `foo.rsa` — the same layout rule as Rust).
-//! Inline `mod foo { ... }` needs no file. The driver also reads the
+//! An entry's extension chooses the static module layout. A Rust `.rs`
+//! entry looks for `foo.rs` or `foo/mod.rs`; a legacy entry looks for
+//! `foo.rsa` or `foo/mod.rsa` with the existing flat-file precedence.
+//! Inline `mod foo { ... }` needs no file, but in Rust layout its
+//! file-backed children live in the `foo/` directory. The driver also reads the
 //! entry crate's `Cargo.toml` (searched upward from the entry file)
 //! for path dependencies: each `name = { path = "..." }` entry must
 //! point at a directory holding an `sa.mod` whose `package "..."`
@@ -28,7 +28,13 @@ use crate::ast::Item;
 use crate::error::{RsaError, RsaResult};
 use crate::parser::parse_source;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+enum ModuleLayout {
+    Legacy,
+    Rust { root: PathBuf },
+}
 
 /// One loaded module: its path in the crate (`[]` is the crate root)
 /// plus the parsed items and the file it came from.
@@ -76,7 +82,7 @@ pub struct Crate {
     pub pkg_symbols: HashMap<(String, Vec<String>), Vec<SlaFnSig>>,
 }
 
-/// Lower an entry `.rsa` file (plus its module tree and Cargo.toml)
+/// Lower an entry source file (plus its module tree and Cargo.toml)
 /// to `.sla` source text.
 pub fn emit_sla_file(entry: &Path) -> RsaResult<String> {
     let krate = load_crate(entry)?;
@@ -87,7 +93,25 @@ pub fn emit_sla_file(entry: &Path) -> RsaResult<String> {
 /// files, then resolve the Cargo.toml path dependencies and scan the
 /// `.sla` files referenced by package `use` items.
 pub fn load_crate(entry: &Path) -> RsaResult<Crate> {
+    let rust_layout = entry.extension().is_some_and(|ext| ext == "rs");
+    if rust_layout {
+        let meta = std::fs::symlink_metadata(entry).map_err(|e| {
+            RsaError::lower(format!("cannot read entry file {}: {e}", entry.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(RsaError::lower(format!(
+                "Rust source entry {} must be a regular file, not a symlink",
+                entry.display()
+            )));
+        }
+    }
     let entry = normalize(entry)?;
+    let dir = entry.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let layout = if rust_layout {
+        ModuleLayout::Rust { root: dir.clone() }
+    } else {
+        ModuleLayout::Legacy
+    };
     let src = std::fs::read_to_string(&entry).map_err(|e| {
         RsaError::lower(format!(
             "cannot read entry file {}: {e}",
@@ -101,10 +125,11 @@ pub fn load_crate(entry: &Path) -> RsaResult<Crate> {
     load_module(
         &mut krate,
         &mut loaded,
+        &layout,
         Vec::new(),
         file.items,
         entry.clone(),
-        entry.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        dir,
     )?;
     krate.packages = load_packages(&entry)?;
     scan_package_uses(&mut krate)?;
@@ -117,6 +142,7 @@ pub fn load_crate(entry: &Path) -> RsaResult<Crate> {
 fn load_module(
     krate: &mut Crate,
     loaded: &mut HashMap<PathBuf, Vec<String>>,
+    layout: &ModuleLayout,
     path: Vec<String>,
     items: Vec<Item>,
     file_path: PathBuf,
@@ -135,12 +161,10 @@ fn load_module(
                 inline: None,
                 ..
             } => {
-                let child_file = resolve_module_file(name, &path, &dir)?;
-                load_file_module(krate, loaded, {
-                    let mut p = path.clone();
-                    p.push(name.clone());
-                    p
-                }, child_file)?;
+                let child_file = resolve_module_file(name, &path, &dir, layout)?;
+                let mut child_path = path.clone();
+                child_path.push(name.clone());
+                load_file_module(krate, loaded, layout, child_path, child_file)?;
             }
             Item::Mod {
                 name,
@@ -152,10 +176,14 @@ fn load_module(
                 load_module(
                     krate,
                     loaded,
+                    layout,
                     child_path,
                     inner.clone(),
                     file_path.clone(),
-                    dir.clone(),
+                    match layout {
+                        ModuleLayout::Legacy => dir.clone(),
+                        ModuleLayout::Rust { .. } => dir.join(name),
+                    },
                 )?;
             }
             _ => {}
@@ -169,6 +197,7 @@ fn load_module(
 fn load_file_module(
     krate: &mut Crate,
     loaded: &mut HashMap<PathBuf, Vec<String>>,
+    layout: &ModuleLayout,
     path: Vec<String>,
     file: PathBuf,
 ) -> RsaResult<()> {
@@ -192,48 +221,124 @@ fn load_file_module(
         ))
     })?;
     let parsed = parse_source(&src)?;
-    let dir = module_base_dir(&file);
-    load_module(krate, loaded, path, parsed.items, file, dir)
+    let dir = module_base_dir(&file, layout);
+    load_module(krate, loaded, layout, path, parsed.items, file, dir)
 }
 
-/// Directory that nested `mod` declarations resolve against: for a
-/// root file (`main.rsa`, `lib.rsa`, `mod.rsa`) it is the file's own
-/// directory; otherwise it is `<dir>/<stem>/` (Rust's `foo.rs` ->
-/// `foo/bar.rs` rule).
-fn module_base_dir(file: &Path) -> PathBuf {
+/// Directory for a loaded child's own static modules. Rust treats a
+/// child `foo.rs` as `<dir>/foo`, including `lib.rs` or `main.rs`
+/// used as child names. A child `foo/mod.rs` already lives there.
+fn module_base_dir(file: &Path, layout: &ModuleLayout) -> PathBuf {
     let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if stem == "main" || stem == "lib" || stem == "mod" {
+    if stem == "mod"
+        || (matches!(layout, ModuleLayout::Legacy) && matches!(stem.as_str(), "main" | "lib"))
+    {
         dir
     } else {
         dir.join(stem)
     }
 }
 
-/// Candidate files for `mod name;` declared in a file under `dir`
-/// whose module path is `parent`: `<dir>/name.rsa`,
-/// `<dir>/name/mod.rsa`.
-fn module_file_candidates(name: &str, dir: &Path) -> Vec<PathBuf> {
-    vec![dir.join(format!("{name}.rsa")), dir.join(name).join("mod.rsa")]
+fn module_file_candidates(name: &str, dir: &Path, extension: &str) -> [PathBuf; 2] {
+    [
+        dir.join(format!("{name}.{extension}")),
+        dir.join(name).join(format!("mod.{extension}")),
+    ]
 }
 
-fn resolve_module_file(name: &str, parent: &[String], dir: &Path) -> RsaResult<PathBuf> {
+fn resolve_module_file(
+    name: &str,
+    parent: &[String],
+    dir: &Path,
+    layout: &ModuleLayout,
+) -> RsaResult<PathBuf> {
     let mut path = parent.to_vec();
     path.push(name.to_string());
-    for cand in module_file_candidates(name, dir) {
-        if cand.is_file() {
-            return Ok(cand);
+    let extension = match layout {
+        ModuleLayout::Legacy => "rsa",
+        ModuleLayout::Rust { .. } => "rs",
+    };
+    let [flat, nested] = module_file_candidates(name, dir, extension);
+    match layout {
+        ModuleLayout::Legacy => {
+            if flat.is_file() {
+                return Ok(flat);
+            }
+            if nested.is_file() {
+                return Ok(nested);
+            }
+        }
+        ModuleLayout::Rust { root } => match (
+            rust_module_candidate(root, &flat)?,
+            rust_module_candidate(root, &nested)?,
+        ) {
+            (Some(_), Some(_)) => return Err(RsaError::lower(format!(
+                "file for module '{}' found at both {} and {} (rustc E0761)",
+                path.join("::"),
+                flat.display(),
+                nested.display(),
+            ))),
+            (Some(file), None) | (None, Some(file)) => return Ok(file),
+            (None, None) => {}
+        },
+    }
+    let code = if extension == "rs" { " (rustc E0583)" } else { "" };
+    Err(RsaError::lower(format!(
+        "module '{}' not found: 'mod {name};' looked for {} (and {}), none exists{code}",
+        path.join("::"),
+        flat.display(),
+        nested.display(),
+    )))
+}
+
+/// Inspect each component below the caller's resolved entry directory
+/// without following module symlinks. Only ordinary in-tree source
+/// files are handed to the existing module reader.
+fn rust_module_candidate(root: &Path, candidate: &Path) -> RsaResult<Option<PathBuf>> {
+    let outside = || {
+        RsaError::lower(format!(
+            "Rust module candidate {} is outside the entry directory",
+            candidate.display()
+        ))
+    };
+    let relative = candidate.strip_prefix(root).map_err(|_| outside())?;
+    let mut components = relative.components().peekable();
+    let mut checked = root.to_path_buf();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(outside());
+        };
+        checked.push(name);
+        let meta = match std::fs::symlink_metadata(&checked) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(RsaError::lower(format!(
+                "cannot inspect Rust module candidate {}: {e}", checked.display()
+            ))),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(RsaError::lower(format!(
+                "symbolic links are not supported in Rust module paths: {}", checked.display()
+            )));
+        }
+        let valid_kind = if components.peek().is_some() {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
+        if !valid_kind {
+            return Ok(None);
         }
     }
-    Err(RsaError::lower(format!(
-        "module '{}' not found: 'mod {name};' looked for {} (and {}), none exists",
-        path.join("::"),
-        module_file_candidates(name, dir)[0].display(),
-        module_file_candidates(name, dir)[1].display(),
-    )))
+    let canonical = normalize(&checked)?;
+    if !canonical.starts_with(root) {
+        return Err(outside());
+    }
+    Ok(Some(canonical))
 }
 
 fn normalize(p: &Path) -> RsaResult<PathBuf> {
@@ -636,6 +741,42 @@ mod tests {
         write_file(&dir.join("main.rsa"), "mod nope;\nfn main() {}\n");
         let e = load_crate(&dir.join("main.rsa")).unwrap_err();
         assert!(e.to_string().contains("module 'nope' not found"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_directory_ambiguity_is_not_legacy_flat_precedence() {
+        let dir = tmp_crate("rs-ambiguity");
+        write_file(&dir.join("main.rs"), "mod child; fn main() {}");
+        write_file(&dir.join("child.rs"), "pub fn flat() {}");
+        write_file(&dir.join("child/mod.rs"), "pub fn nested() {}");
+        let err = load_crate(&dir.join("main.rs")).unwrap_err().to_string();
+        assert!(err.contains("E0761") && err.replace('\\', "/").contains("child/mod.rs"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_module_layout_refuses_in_tree_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tmp_crate("rs-in-tree-link");
+        write_file(&dir.join("main.rs"), "mod child; fn main() {}");
+        symlink("main.rs", dir.join("entry_alias.rs")).unwrap();
+        let err = load_crate(&dir.join("entry_alias.rs")).unwrap_err().to_string();
+        assert!(err.contains("regular file, not a symlink"), "{err}");
+
+        write_file(&dir.join("regular.rs"), "pub fn show() {}");
+        let flat = dir.join("child.rs");
+        symlink("regular.rs", &flat).unwrap();
+        let err = load_crate(&dir.join("main.rs")).unwrap_err().to_string();
+        assert!(err.contains("symbolic links are not supported"), "{err}");
+        std::fs::remove_file(flat).unwrap();
+
+        write_file(&dir.join("regular/mod.rs"), "pub fn show() {}");
+        symlink("regular", dir.join("child")).unwrap();
+        let err = load_crate(&dir.join("main.rs")).unwrap_err().to_string();
+        assert!(err.contains("symbolic links are not supported"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

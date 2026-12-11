@@ -244,3 +244,22 @@ source result still goes through normal checks.
 This does not add arbitrary block or branch values, unit aliases, qualified
 macro results, tuple lowering, or new function-call forms with arguments
 in unit function tails.
+
+## Static module files
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_module_files.py --out /path/to/new-results
+
+With `rust2asm --emit-sla main.rs main.sla`, a static `mod helper;`
+looks for `helper.rs` and `helper/mod.rs`. Both files present is an error,
+as in Rust. File-backed children follow the Rust directory for their
+module, including those declared in inline modules. Legacy `.rsa` entries
+still use only `.rsa` candidates, with their existing flat-file precedence
+and inline-directory behavior. The two layouts never fall back to each other.
+
+Rust-layout module candidates must be ordinary source files beneath the
+explicit entry's resolved directory; symbolic links on the entry file or
+inside its module tree are refused. Use a stable, trusted project tree;
+these layout checks are not a filesystem sandbox. `#[path]` remains unsupported;
+Cargo dependency handling and package imports are unchanged. The one-argument parse-only
+CLI still checks only the named input file, not its module tree.
