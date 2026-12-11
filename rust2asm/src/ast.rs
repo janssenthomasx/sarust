@@ -34,6 +34,19 @@ pub(crate) const PRINT_FORMATTED: &str = "__rsa_print_formatted";
 /// It wraps an ordinary If so the existing visitors see its branches. An
 /// ordinary statement-if or a discarded branch cannot forge this marker.
 pub(crate) const TYPED_SCALAR_IF: &str = "__rsa_typed_scalar_if";
+/// A checked integer Match used directly to initialize a typed scalar let.
+/// Keeping the real Match and arm tails preserves the source visitors.
+pub(crate) const TYPED_I32_MATCH: &str = "__rsa_typed_i32_match";
+
+pub(crate) fn scalar_match_init_parts(expr: &Expr) -> Option<(&Expr, &[MatchArm])> {
+    let Expr::BuiltinPrint { name, args } = expr else {
+        return None;
+    };
+    let [Expr::Match { scrutinee, arms }] = args.as_slice() else {
+        return None;
+    };
+    (name == TYPED_I32_MATCH).then_some((scrutinee.as_ref(), arms.as_slice()))
+}
 
 pub(crate) fn scalar_initializer_type(ty: &str) -> bool {
     matches!(ty, "bool" | "i32" | "i64" | "u32")
@@ -262,11 +275,11 @@ pub enum AssignTarget {
     Deref(Box<Expr>),
 }
 
-/// A match-arm pattern in the enum or bounded i32 statement slice.
+/// A match-arm pattern in the enum or bounded i32 slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
     Wildcard,
-    /// A single signed decimal literal in the i32 statement-match slice.
+    /// A single signed decimal literal in the i32 match slice.
     I32Literal(i32),
     Variant {
         /// `Some`, `None`, `Shape::Circle`, ...

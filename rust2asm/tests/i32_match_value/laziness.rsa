@@ -1,0 +1,31 @@
+mod helper {
+    pub fn first() -> i32 {
+        println!("first");
+        return 7;
+    }
+
+    pub fn second() -> i32 {
+        println!("second");
+        return 8;
+    }
+
+    pub fn fallback() -> i32 {
+        println!("fallback");
+        return 9;
+    }
+}
+
+fn pick_value(code: i32) -> i32 {
+    println!("before");
+    let value: i32 = match code {
+        1 => helper::first(),
+        2 => { helper::second() },
+        _ => helper::fallback(),
+    };
+    println!("after");
+    return value;
+}
+
+fn main() {
+    println!("{} {} {}", pick_value(2), pick_value(9), pick_value(1));
+}

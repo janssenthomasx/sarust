@@ -1,0 +1,11 @@
+fn main() {
+    let negative: i64 = match 2 {
+        2 => -9223372036854775808,
+        _ => 0,
+    };
+    let bits: i32 = match 0x2i32 {
+        2 => 0b1_0000,
+        _ => 0o12,
+    };
+    println!("{} {}", negative, bits);
+}

@@ -1,0 +1,14 @@
+enum Signal {
+    On,
+    Off,
+}
+fn pick_value(signal: Signal) -> i32 {
+    let value: i32 = match signal {
+        Signal::On => 70,
+        Signal::Off => 90,
+    } + 2;
+    return value;
+}
+fn main() {
+    println!("{} {}", pick_value(Signal::On), pick_value(Signal::Off));
+}

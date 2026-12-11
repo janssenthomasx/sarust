@@ -34,7 +34,7 @@ SUBSET = (
      b"requires a proven i32 local or literal scrutinee"),
     ("computed_scrutinee", "fn x() -> i32 { 1 } fn main() { match x() { 1 => {}, _ => {} } }",
      b"requires a proven i32 local or literal scrutinee"),
-    ("value_match", "fn main() { let x:i32 = 1; let n:i32 = match x { 1 => 3, _ => 4 }; }",
+    ("untyped_value_match", "fn main() { let x:i32 = 1; let n = match x { 1 => 3, _ => 4 }; }",
      b"integer match statement arms must be blocks without tail values"),
     ("nondecimal_literal", "fn main() { let x:i32 = 1; match x { 0x1 => {}, _ => {} } }",
      b"need decimal i32 literals"),

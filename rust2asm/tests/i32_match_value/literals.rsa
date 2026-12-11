@@ -1,0 +1,13 @@
+fn label(code: i32) -> i32 {
+    let value: i32 = match code {
+        -2147483648 => -20,
+        -1_0i32 => { -3 }
+        1 => { 11 },
+        _ => 90,
+    };
+    return value;
+}
+
+fn main() {
+    println!("{} {} {} {}", label(-2147483648), label(-10), label(1), label(2));
+}

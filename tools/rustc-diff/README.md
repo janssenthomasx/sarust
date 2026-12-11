@@ -296,3 +296,24 @@ This does not add general match values, inferred or different-width
 scrutinees, computed scrutinees, guards, ranges, alternative patterns,
 or duplicate/early wildcard arms. It uses the existing match-arm statement
 subset; it does not introduce further statements within those blocks.
+
+## Scalar values from literal i32 matches
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_i32_match_value.py --out /path/to/new-results
+
+A direct `let value: i32 = match code { 1 => 7, _ => 8 };` may
+return an unshadowed `bool`, `i32`, `i64` or `u32`. The scrutinee
+must be a proven `i32` local or literal; the patterns are distinct
+signed decimal literals followed by one final `_`. Every arm must be a
+single scalar literal, a proven scalar local, or a resolved direct
+zero-argument scalar function in this crate. A brace-delimited arm can
+contain that same single expression, but a semicolon discards its value.
+All arms are checked, including those not reached in the test input;
+only the selected arm runs. Enum matches are unchanged.
+
+This slice does not add arbitrary match expressions, inferred or aliased
+result types, computed scrutinees, arm statements, guards, or other
+patterns. The existing source checker still rejects an explicitly
+suffixed signed minimum (e.g. `-2147483648i32`); the unsuffixed literal
+in a matching typed arm is supported.

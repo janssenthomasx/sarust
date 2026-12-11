@@ -7,7 +7,7 @@
 //! enables an unguarded division/remainder.
 
 use super::{parse_int_lit, parse_ty_str, Ty, TyCk};
-use crate::ast::{AssignTarget, Expr, FnItem, Pattern, Stmt, TYPED_SCALAR_IF};
+use crate::ast::{AssignTarget, Expr, FnItem, Pattern, Stmt, TYPED_I32_MATCH, TYPED_SCALAR_IF};
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{int_ty_info, Cx};
 
@@ -268,7 +268,7 @@ impl Arithmetic<'_, '_> {
                     self.expr(value, ty)?;
                 }
             }
-            Expr::BuiltinPrint { name, args } if name == TYPED_SCALAR_IF => {
+            Expr::BuiltinPrint { name, args } if name == TYPED_SCALAR_IF || name == TYPED_I32_MATCH => {
                 for arg in args {
                     self.expr(arg, expected)?;
                 }

@@ -83,7 +83,8 @@
 pub(crate) mod arithmetic;
 
 use crate::ast::{
-    has_i32_match_patterns, scalar_if_init_parts, stmt_list_exits_fn, tail_bare_if, tuple_field_name,
+    has_i32_match_patterns, scalar_if_init_parts, scalar_match_init_parts, stmt_list_exits_fn,
+    tail_bare_if, tuple_field_name,
     AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt,
 };
 use crate::error::{RsaError, RsaResult};
@@ -210,6 +211,40 @@ fn parse_int_lit(s: &str) -> (Option<&'static str>, Option<i128>) {
     }
     let mag = u128::from_str_radix(digits, radix).ok();
     (suffix, mag.and_then(|m| i128::try_from(m).ok()))
+}
+
+fn scalar_match_int(expr: &Expr) -> Option<(&str, bool)> {
+    match expr {
+        Expr::Int(s) => Some((s, false)),
+        Expr::Unary(op, inner) if op == "-" => match inner.as_ref() {
+            Expr::Int(s) => Some((s, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Preserve Rust spelling rules when the comparison or arm emits a
+/// canonical target integer. In particular, separators in the digits
+/// must not turn an invalid source suffix into a valid one.
+pub(crate) fn scalar_match_int_value(expr: &Expr) -> Option<i128> {
+    let (text, negative) = scalar_match_int(expr)?;
+    let (radix, digits) = if let Some(rest) = text.strip_prefix("0x") {
+        (16, rest)
+    } else if let Some(rest) = text.strip_prefix("0o") {
+        (8, rest)
+    } else if let Some(rest) = text.strip_prefix("0b") {
+        (2, rest)
+    } else {
+        (10, text)
+    };
+    let end = digits.find(|c: char| c != '_' && !c.is_digit(radix)).unwrap_or(digits.len());
+    let (digits, suffix) = digits.split_at(end);
+    if !matches!(suffix, "" | "i32" | "i64" | "u32") {
+        return None;
+    }
+    let magnitude = i128::from_str_radix(&digits.replace('_', ""), radix).ok()?;
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 /// Split a `(A, B, ...)` tuple type into its elements (same shape as
@@ -1189,7 +1224,12 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
-    fn check_i32_match(&self, scrutinee: &Expr, arms: &[MatchArm]) -> RsaResult<()> {
+    fn check_i32_match(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        value_match: bool,
+    ) -> RsaResult<()> {
         let unsupported = || self.err(
             "integer match requires a proven i32 local or literal scrutinee".into(),
         );
@@ -1210,12 +1250,21 @@ impl<'a> TyCk<'a> {
         if !matches!(ty, Ty::Int("i32") | Ty::IntLit { value: Some(_) }) {
             return Err(unsupported());
         }
+        if scalar_match_int(scrutinee).is_some() && scalar_match_int_value(scrutinee).is_none() {
+            return Err(self.err("invalid i32 match scrutinee literal".into()));
+        }
         check_compat(&ty, &Ty::Int("i32")).map_err(|m| self.err(m))?;
 
         let mut seen = HashSet::new();
         let mut fallback = false;
         for (index, arm) in arms.iter().enumerate() {
-            if arm.tail.is_some() {
+            if value_match {
+                if !arm.stmts.is_empty() || arm.tail.is_none() {
+                    return Err(self.err(
+                        "in a scalar match initializer, each arm must contain one value without a semicolon".into(),
+                    ));
+                }
+            } else if arm.tail.is_some() {
                 return Err(self.err(
                     "integer match statement arms must be blocks without tail values".into(),
                 ));
@@ -1252,10 +1301,10 @@ impl<'a> TyCk<'a> {
         check_compat(&actual, expected).map_err(|m| self.err(m))
     }
 
-    fn scalar_if_atom(&self, expr: &Expr) -> RsaResult<Ty> {
-        let unsupported = || self.err(
-            "scalar if initializer needs a literal, a proven scalar local, or a known zero-argument scalar function".into(),
-        );
+    fn scalar_initializer_atom(&self, expr: &Expr, kind: &str) -> RsaResult<Ty> {
+        let unsupported = || self.err(format!(
+            "scalar {kind} initializer needs a literal, a proven scalar local, or a known zero-argument scalar function"
+        ));
         let ty = match expr {
             Expr::Bool(_) | Expr::Int(_) => self.infer(expr),
             Expr::Unary(op, item) if op == "-" && matches!(item.as_ref(), Expr::Int(_)) => {
@@ -1284,7 +1333,8 @@ impl<'a> TyCk<'a> {
                         "expected a function, found local binding `{path}` (rustc E0618)"
                     )));
                 }
-                match self.cx.scalar_if_callee_ret(self.cur, path).as_deref() {
+                let callee = self.cx.resolve_scalar_callee(self.cur, path);
+                match callee.as_ref().map(|(_, ty)| ty.as_str()) {
                     Some("bool") => Ty::Bool,
                     Some("i32") => Ty::Int("i32"),
                     Some("i64") => Ty::Int("i64"),
@@ -1319,8 +1369,8 @@ impl<'a> TyCk<'a> {
                     "scalar if condition needs a Boolean atom or a scalar comparison".into(),
                 ));
             }
-            let l = self.scalar_if_atom(left)?;
-            let r = self.scalar_if_atom(right)?;
+            let l = self.scalar_initializer_atom(left, "if")?;
+            let r = self.scalar_initializer_atom(right, "if")?;
             if matches!(l, Ty::IntLit { .. }) && matches!(r, Ty::IntLit { .. }) {
                 check_compat(&l, &Ty::Int("i32")).map_err(|m| self.err(m))?;
                 check_compat(&r, &Ty::Int("i32")).map_err(|m| self.err(m))?;
@@ -1332,12 +1382,46 @@ impl<'a> TyCk<'a> {
             };
             check_compat(actual, expected).map_err(|m| self.err(m))?;
         } else {
-            let ty = self.scalar_if_atom(cond)?;
+            let ty = self.scalar_initializer_atom(cond, "if")?;
             check_compat(&ty, &Ty::Bool).map_err(|m| self.err(m))?;
         }
         for arm in [yes, no] {
-            let ty = self.scalar_if_atom(arm)?;
+            let ty = self.scalar_initializer_atom(arm, "if")?;
             check_compat(&ty, expected).map_err(|m| self.err(m))?;
+        }
+        Ok(())
+    }
+
+    fn check_scalar_match_init(
+        &self,
+        declared: &str,
+        expected: &Ty,
+        arms: &[MatchArm],
+    ) -> RsaResult<()> {
+        if !self.cx.is_source_scalar(self.cur, declared)
+            || !matches!(expected, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
+        {
+            return Err(self.err(format!(
+                "scalar match initializer type `{declared}` is not an unshadowed source primitive"
+            )));
+        }
+        for arm in arms {
+            let value = arm.tail.as_ref()
+                .ok_or_else(|| self.err("missing scalar match arm value".into()))?;
+            let actual = self.scalar_initializer_atom(value, "match")?;
+            if let Some((_, negative)) = scalar_match_int(value) {
+                if scalar_match_int_value(value).is_none() {
+                    return Err(self.err("invalid scalar match arm integer literal".into()));
+                }
+                if negative && matches!(actual, Ty::IntLit { .. })
+                    && matches!(expected, Ty::Int("u32"))
+                {
+                    return Err(self.err(
+                        "cannot apply unary operator `-` to type `u32` (rustc E0600)".into()
+                    ));
+                }
+            }
+            check_compat(&actual, expected).map_err(|m| self.err(m))?;
         }
         Ok(())
     }
@@ -1425,6 +1509,8 @@ impl<'a> TyCk<'a> {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
                                 if let Some(parts) = scalar_if_init_parts(e) {
                                     self.check_scalar_if_init(t, &ann, parts)?;
+                                } else if let Some((_, arms)) = scalar_match_init_parts(e) {
+                                    self.check_scalar_match_init(t, &ann, arms)?;
                                 } else {
                                     self.check_against(e, &ann)?;
                                 }
@@ -1804,7 +1890,70 @@ impl<'a> TyCk<'a> {
         Ok(())
     }
 
+    fn walk_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        value_match: bool,
+    ) -> RsaResult<()> {
+        self.walk_expr(scrutinee)?;
+        let st = self.infer(scrutinee);
+        // Cluster 4: each arm starts from the same zero
+        // facts, and only facts true at the end of EVERY
+        // arm survive (exactly one arm runs).
+        let before = self.zero.clone();
+        let mut merged: Option<Vec<HashMap<String, bool>>> = None;
+        for arm in arms {
+            self.zero = before.clone();
+            self.push_scope();
+            if let Pattern::Variant { path, bindings } = &arm.pattern {
+                let variant = path.rsplit("::").next().unwrap_or(path);
+                if let Some(payload) = self.variant_payload(&st, variant) {
+                    for (b, t) in bindings.iter().zip(payload.iter()) {
+                        if b != "_" {
+                            self.declare(b.clone(), t.clone());
+                        }
+                    }
+                    // A binding with no payload type is
+                    // Unknown (declared so later uses do not
+                    // trip on a missing name).
+                    for b in bindings.iter().skip(payload.len()) {
+                        if b != "_" {
+                            self.declare(b.clone(), Ty::Unknown);
+                        }
+                    }
+                } else {
+                    for b in bindings {
+                        if b != "_" {
+                            self.declare(b.clone(), Ty::Unknown);
+                        }
+                    }
+                }
+            }
+            self.walk_stmts(&arm.stmts)?;
+            if let Some(t) = &arm.tail {
+                self.walk_expr(t)?;
+            }
+            self.pop_scope();
+            merged = Some(match merged {
+                Some(m) => join_zero(&m, &self.zero),
+                None => self.zero.clone(),
+            });
+        }
+        if let Some(m) = merged {
+            self.zero = m;
+        }
+        if has_i32_match_patterns(arms) {
+            self.check_i32_match(scrutinee, arms, value_match)
+        } else {
+            self.check_exhaustive(&st, arms)
+        }
+    }
+
     fn walk_expr(&mut self, e: &Expr) -> RsaResult<()> {
+        if let Some((scrutinee, arms)) = scalar_match_init_parts(e) {
+            return self.walk_match(scrutinee, arms, true);
+        }
         match e {
             Expr::Int(s) => {
                 // A suffixed literal is ill-typed by itself when it
@@ -1984,60 +2133,7 @@ impl<'a> TyCk<'a> {
                 self.zero = join_zero(&before, &self.zero);
                 Ok(())
             }
-            Expr::Match { scrutinee, arms } => {
-                self.walk_expr(scrutinee)?;
-                let st = self.infer(scrutinee);
-                // Cluster 4: each arm starts from the same zero
-                // facts, and only facts true at the end of EVERY
-                // arm survive (exactly one arm runs).
-                let before = self.zero.clone();
-                let mut merged: Option<Vec<HashMap<String, bool>>> = None;
-                for arm in arms {
-                    self.zero = before.clone();
-                    self.push_scope();
-                    if let Pattern::Variant { path, bindings } = &arm.pattern {
-                        let variant = path.rsplit("::").next().unwrap_or(path);
-                        if let Some(payload) = self.variant_payload(&st, variant) {
-                            for (b, t) in bindings.iter().zip(payload.iter()) {
-                                if b != "_" {
-                                    self.declare(b.clone(), t.clone());
-                                }
-                            }
-                            // A binding with no payload type is
-                            // Unknown (declared so later uses do not
-                            // trip on a missing name).
-                            for b in bindings.iter().skip(payload.len()) {
-                                if b != "_" {
-                                    self.declare(b.clone(), Ty::Unknown);
-                                }
-                            }
-                        } else {
-                            for b in bindings {
-                                if b != "_" {
-                                    self.declare(b.clone(), Ty::Unknown);
-                                }
-                            }
-                        }
-                    }
-                    self.walk_stmts(&arm.stmts)?;
-                    if let Some(t) = &arm.tail {
-                        self.walk_expr(t)?;
-                    }
-                    self.pop_scope();
-                    merged = Some(match merged {
-                        Some(m) => join_zero(&m, &self.zero),
-                        None => self.zero.clone(),
-                    });
-                }
-                if let Some(m) = merged {
-                    self.zero = m;
-                }
-                if has_i32_match_patterns(arms) {
-                    self.check_i32_match(scrutinee, arms)
-                } else {
-                    self.check_exhaustive(&st, arms)
-                }
-            }
+            Expr::Match { scrutinee, arms } => self.walk_match(scrutinee, arms, false),
             Expr::StructLit { name, fields } => {
                 let declarations = self.source_struct_fields(name, self.cur);
                 for (field, value) in fields {

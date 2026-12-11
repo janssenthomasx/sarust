@@ -50,7 +50,7 @@
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
-    is_format_builtin, scalar_if_init_parts, source_unit_return,
+    is_format_builtin, scalar_if_init_parts, scalar_match_init_parts, source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -3079,7 +3079,11 @@ impl Cx {
         self.source_scalars.get(module).is_some_and(|types| types.contains(name))
     }
 
-    pub(crate) fn scalar_if_callee_ret(&self, cur: &[String], path: &str) -> Option<String> {
+    pub(crate) fn resolve_scalar_callee(
+        &self,
+        cur: &[String],
+        path: &str,
+    ) -> Option<(String, String)> {
         let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, path) else {
             return None;
         };
@@ -3090,7 +3094,7 @@ impl Cx {
             item.mangled == mangled && item.kind == Kind::Fn && item.params.is_empty()
         })?;
         let name = norm_ty(info.ret.as_deref()?);
-        self.is_source_scalar(owner, &name).then_some(name)
+        self.is_source_scalar(owner, &name).then_some((mangled, name))
     }
 
     /// Declared parameter types of a mangled fn name, if it is a known
@@ -5338,6 +5342,14 @@ fn lower_expected(
             format!("(if {cond} {{ ({yes} as {ty}) }} else {{ ({no} as {ty}) }})")
         });
     }
+    if let Some((scrutinee, arms)) = scalar_match_init_parts(e) {
+        let ty = norm_ty(expected_ty);
+        if !cx.is_source_scalar(cur, &ty) {
+            return Err(RsaError::lower("typed scalar match lost its source result type"));
+        }
+        let render = |expr: &Expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
+        return lower_i32_match_value(scrutinee, arms, &ty, cur, cx, render);
+    }
     if let Expr::Call { func, args, .. } = e {
         if let Expr::Path(p) = func.as_ref() {
             if matches!(p.as_str(), "Some" | "Ok" | "Err")
@@ -5370,6 +5382,75 @@ fn lower_expected(
         ),
         StrSite::View => lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx),
     }
+}
+
+// A value match must stay an expression so its selected arm computes
+// precisely one result. The scrutinee was proved a pure i32 read or
+// literal, and comparison predicates run before any selected arm.
+fn lower_i32_match_value(
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    ty: &str,
+    cur: &[String],
+    cx: &Cx,
+    render: impl Fn(&Expr) -> RsaResult<String>,
+) -> RsaResult<String> {
+    let value = if let Some(n) = crate::typeck::scalar_match_int_value(scrutinee) {
+        format!("({n} as i32)")
+    } else {
+        render(scrutinee)?
+    };
+    let mut result = String::from("(");
+    for (index, arm) in arms.iter().enumerate() {
+        if !arm.stmts.is_empty() {
+            return Err(RsaError::lower("unexpected statements in checked scalar match arm"));
+        }
+        if index > 0 {
+            result.push_str(" else ");
+        }
+        match arm.pattern {
+            Pattern::I32Literal(n) => result.push_str(&format!("if ({value} == ({n} as i32)) {{ ")),
+            Pattern::Wildcard if index + 1 == arms.len() => result.push_str("{ "),
+            _ => return Err(RsaError::lower("unexpected pattern in checked integer match")),
+        }
+        let tail = arm.tail.as_ref()
+            .ok_or_else(|| RsaError::lower("missing checked match arm value"))?;
+        let arm_value = if let Some(n) = crate::typeck::scalar_match_int_value(tail) {
+            if n == i64::MIN as i128 {
+                // Neither target lexer can represent the positive
+                // magnitude of i64::MIN. Both operands and the result
+                // of this constant subtraction fit i64.
+                "((-9223372036854775807 as i64) - (1 as i64))".to_string()
+            } else {
+                n.to_string()
+            }
+        } else if let Expr::Call { func, args, ty_args } = tail {
+            // Use the declaration proven in the source checker,
+            // not a same-spelled target builtin or constructor.
+            let Expr::Path(path) = func.as_ref() else {
+                return Err(RsaError::lower("invalid checked scalar match call"));
+            };
+            if !args.is_empty() || !ty_args.is_empty() {
+                return Err(RsaError::lower("unexpected arguments in checked scalar match call"));
+            }
+            let (name, call_ty) = cx.resolve_scalar_callee(cur, path)
+                .ok_or_else(|| RsaError::lower("unresolved checked scalar match call"))?;
+            if call_ty != ty {
+                return Err(RsaError::lower("unexpected type for checked scalar match call"));
+            }
+            format!("{name}()")
+        } else {
+            render(tail)?
+        };
+        if ty == "bool" {
+            result.push_str(&arm_value);
+        } else {
+            result.push_str(&format!("({arm_value} as {ty})"));
+        }
+        result.push_str(" }");
+    }
+    result.push(')');
+    Ok(result)
 }
 
 /// Lower `e` in return position (S06 fix, muse 35183): constructor

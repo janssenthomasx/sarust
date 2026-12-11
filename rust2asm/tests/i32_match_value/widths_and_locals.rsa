@@ -1,0 +1,19 @@
+fn main() {
+    let left: i64 = 5000000000;
+    let right: i64 = -3000000000;
+    let signed: i64 = match -2 {
+        -2 => left,
+        _ => right,
+    };
+    let unsigned: u32 = match 0 {
+        4 => 0,
+        _ => 4294967295u32,
+    };
+    let flag: bool = match 4 {
+        4 => true,
+        _ => false,
+    };
+    if flag {
+        println!("{} {}", signed, unsigned);
+    }
+}

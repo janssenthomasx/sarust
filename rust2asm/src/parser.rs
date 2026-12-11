@@ -20,7 +20,7 @@
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
     EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
-    TYPED_SCALAR_IF, Vis,
+    TYPED_I32_MATCH, TYPED_SCALAR_IF, Vis, has_i32_match_patterns,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
@@ -1051,10 +1051,23 @@ impl Parser {
                     }
                     let mut init = None;
                     if self.eat_punct("=") {
-                        let scalar_if = self.at_ident("if")
-                            && ty.as_deref().is_some_and(scalar_initializer_type);
-                        init = Some(if scalar_if {
+                        let typed_scalar = ty.as_deref().is_some_and(scalar_initializer_type);
+                        init = Some(if typed_scalar && self.at_ident("if") {
                             self.parse_typed_scalar_if()?
+                        } else if typed_scalar && self.at_ident("match") {
+                            let value = self.parse_match(true)?;
+                            if matches!(&value,
+                                Expr::Match { arms, .. } if has_i32_match_patterns(arms))
+                            {
+                                Expr::BuiltinPrint {
+                                    name: TYPED_I32_MATCH.into(),
+                                    args: vec![value],
+                                }
+                            } else {
+                                // The established enum expression path
+                                // can have postfix or binary operators.
+                                self.continue_after_block(value, ExprMode::Value)?
+                            }
                         } else {
                             self.parse_expr()?
                         });
@@ -1145,7 +1158,7 @@ impl Parser {
                     *found_tail = true;
                     return Ok(Stmt::Expr(e));
                 }
-                self.continue_after_if(e, ExprMode::Statement)?
+                self.continue_after_block(e, ExprMode::Statement)?
             }
             _ => self.parse_stmt_expr()?.0,
         };
@@ -1670,7 +1683,7 @@ impl Parser {
                         Ok(Expr::Bool(false))
                     }
                     "if" => self.parse_if(false).map(|(e, _)| e),
-                    "match" => self.parse_match(),
+                    "match" => self.parse_match(false),
                     "loop" => {
                         self.next();
                         let b = self.parse_block()?;
@@ -1774,7 +1787,7 @@ impl Parser {
         }
     }
 
-    fn continue_after_if(&mut self, e: Expr, mode: ExprMode) -> RsaResult<Expr> {
+    fn continue_after_block(&mut self, e: Expr, mode: ExprMode) -> RsaResult<Expr> {
         let e = self.parse_postfix_suffix(e, mode)?;
         self.parse_binary_suffix(e, 0, mode)
     }
@@ -1830,7 +1843,7 @@ impl Parser {
                     let e = if tail {
                         e
                     } else {
-                        self.continue_after_if(e, ExprMode::Value)?
+                        self.continue_after_block(e, ExprMode::Value)?
                     };
                     (Some(Box::new(e)), tail)
                 } else {
@@ -1853,7 +1866,7 @@ impl Parser {
         ))
     }
 
-    fn parse_match(&mut self) -> RsaResult<Expr> {
+    fn parse_match(&mut self, permit_integer_values: bool) -> RsaResult<Expr> {
         let mtok = self.peek().clone();
         self.next(); // 'match'
         let scrut = self.parse_expr()?;
@@ -1886,7 +1899,7 @@ impl Parser {
             }
             self.expect_punct("=>")?;
             let is_block_arm = self.at_punct("{");
-            if integer_match && !is_block_arm {
+            if integer_match && !is_block_arm && !permit_integer_values {
                 return Err(self.err(
                     self.peek(),
                     "integer match statement arms must be blocks without tail values",
@@ -1905,9 +1918,12 @@ impl Parser {
             if self.eat_punct(",") {
                 continue;
             }
-            // A comma is required after a single-expression arm; after
-            // a `{ ... }` arm it is optional (same rule as Rust).
-            if is_block_arm && (integer_match || self.at_punct("}")) {
+            // Rust permits omitting the last arm's comma and the
+            // comma after a block arm. Keep the existing enum subset's
+            // policy separate from the new integer value form.
+            if (is_block_arm && integer_match)
+                || (self.at_punct("}") && (is_block_arm || (permit_integer_values && integer_match)))
+            {
                 continue;
             }
             return Err(self.err(
