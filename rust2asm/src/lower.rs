@@ -241,7 +241,17 @@ fn collect_inline_modules(out: &mut Vec<LoadedModule>, path: Vec<String>, items:
 /// the scan flags them (see `uses_fmt_*`); SLA accepts unused fns.
 
 const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill: i32, align: i32) -> String {
-    let n = str_len(s);
+    if width == 0 { return format("{}", s); };
+    let bytes = str_len(s);
+    let n: u64 = 0;
+    let cursor: u64 = 0;
+    while cursor < bytes {
+        let byte = str_byte_at(s, cursor);
+        // Rust's Str inputs contain UTF-8. Each scalar begins at a
+        // non-continuation byte, even for combining marks or wide emoji.
+        if byte < 128 || byte >= 192 { n = n + 1; };
+        cursor = cursor + 1;
+    }
     if n >= width {
         return format("{}", s);
     };
@@ -259,13 +269,13 @@ const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill:
         };
     };
     if fill == 48 && n > 0 && str_byte_at(s, 0) == 45 {
-        let rest = str_slice(s, 1, n);
+        let rest = str_slice(s, 1, bytes);
         let zeros = format("");
         let i: u64 = 0;
         while i < total {
             zeros = format("{}0", zeros);
             i = i + 1;
-        };
+        }
         return format("-{}{}", zeros, rest);
     };
     let l = format("");
@@ -273,13 +283,13 @@ const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill:
     while i < lpad {
         l = format("{}{}", l, str_from_rune(fill));
         i = i + 1;
-    };
+    }
     let r = format("");
     i = 0;
     while i < rpad {
         r = format("{}{}", r, str_from_rune(fill));
         i = i + 1;
-    };
+    }
     return format("{}{}{}", l, s, r);
 }"#;
 
@@ -309,7 +319,7 @@ const FMT_INT_BASE_HELPER: &str = r#"fn rsa_fmt_int_base(v: i64, base: i64, digi
             let code = if d < 10 { 48 + d } else { (if upper { 65 } else { 97 }) + (d - 10) };
             acc = format("{}{}", str_from_rune(code as i32), acc);
             count = count + 1;
-        };
+        }
         if signed10 {
             acc = format("-{}", acc);
         };

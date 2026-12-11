@@ -100,6 +100,7 @@ def main():
     fixtures = Path(__file__).resolve().parents[2] / "rust2asm" / "tests" / "format_eval"
     cases = [
         ("positive.rsa", False),
+        ("unicode_width.rsa", False),
         ("unused.rsa", True),
         ("unused_format.rsa", True),
         ("unused_print.rsa", True),
