@@ -51,7 +51,7 @@ use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
     is_format_builtin, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
-    scalar_statement_scope_stmts, SCALAR_STATEMENT_SCOPE,
+    scalar_pair_read, scalar_statement_scope_stmts, SCALAR_STATEMENT_SCOPE,
     source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
@@ -3109,6 +3109,19 @@ impl Cx {
         }
     }
 
+    pub(crate) fn is_scalar_pair_binding(&self, module: &[String], name: &str) -> bool {
+        // This deliberately narrower pattern does not shadow items,
+        // compiler helpers or the target functions imported for std.
+        !matches!(name, "format" | "println" | "print" | "eprintln" | "len" | "args" | "panic")
+            && !name.starts_with("rsa_")
+            && !name.starts_with("__rsa_")
+            && !name.starts_with("str_")
+            && !self.external_fn_params.contains_key(name)
+            && !self.items.values().any(|item| item.mangled == name)
+            && self.type_alias(module, name).is_none()
+            && matches!(self.resolve_segments(module, &[name]), Err(SegFail::Retry))
+    }
+
     pub(crate) fn is_source_scalar(&self, module: &[String], name: &str) -> bool {
         self.source_scalars.get(module).is_some_and(|types| types.contains(name))
     }
@@ -5382,6 +5395,9 @@ fn lower_expected(
     local_strs: &HashMap<String, StrKind>,
     cx: &Cx,
 ) -> RsaResult<String> {
+    if let Some(value) = scalar_pair_read(e) {
+        return lower_expr(value, in_main, fname, ret_ty, cur, locals, local_strs, cx);
+    }
     if let Some((setup, tail)) = scalar_block_parts(e) {
         let ty = norm_ty(expected_ty);
         if !cx.is_source_scalar(cur, &ty) {

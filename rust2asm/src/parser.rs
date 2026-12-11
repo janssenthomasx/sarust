@@ -20,7 +20,8 @@
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
     EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
-    SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH, TYPED_SCALAR_BLOCK,
+    SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_PAIR_READ, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH,
+    TYPED_SCALAR_BLOCK,
     TYPED_SCALAR_IF, Vis,
     has_i32_match_patterns,
 };
@@ -1033,6 +1034,13 @@ impl Parser {
                 self.next();
                 continue;
             }
+            if tail == TailMode::UnitWithStatementScope && !follows_direct_return
+                && self.at_ident("let")
+                && matches!(self.toks.get(self.pos + 1), Some(Token { tok: Tok::Punct(p), .. }) if p == "(")
+            {
+                stmts.extend(self.parse_scalar_pair_binding()?);
+                continue;
+            }
             let stmt = self.parse_stmt(
                 matches!(tail, TailMode::Scalar | TailMode::ScalarWithBlock).then_some(&mut found_tail),
                 matches!(tail, TailMode::Unit | TailMode::UnitWithStatementScope)
@@ -1052,6 +1060,77 @@ impl Parser {
             has_unit_call_tail,
             first_bare_return,
         })
+    }
+
+    fn parse_scalar_pair_binding(&mut self) -> RsaResult<Vec<Stmt>> {
+        let start = self.next(); // let
+        self.expect_punct("(")?;
+        let pair_name = |parser: &mut Self| -> RsaResult<String> {
+            let t = parser.peek().clone();
+            let (name, _, _) = parser.expect_ident()?;
+            if !ordinary_scalar_binding(&name) {
+                return Err(parser.err(&t, "tuple binding needs an ordinary immutable local name"));
+            }
+            Ok(name)
+        };
+        let left = pair_name(self)?;
+        self.expect_punct(",")?;
+        let right = pair_name(self)?;
+        self.eat_punct(",");
+        self.expect_punct(")")?;
+        if left == right {
+            return Err(self.err(&start, format!("tuple binding `{left}` is bound more than once (rustc E0416)")));
+        }
+        if !self.eat_punct(":") || !self.eat_punct("(") {
+            return Err(self.err(self.peek(), "tuple binding needs an explicit two-scalar type"));
+        }
+        let ty_left = self.parse_type()?;
+        self.expect_punct(",")?;
+        let ty_right = self.parse_type()?;
+        self.eat_punct(",");
+        self.expect_punct(")")?;
+        if !scalar_initializer_type(&ty_left) || !scalar_initializer_type(&ty_right) {
+            return Err(self.err(&start, "tuple binding needs explicit primitive scalar types"));
+        }
+        self.expect_punct("=")?;
+        if !self.eat_punct("(") {
+            return Err(self.err(self.peek(), "tuple binding needs a direct two-element tuple literal"));
+        }
+        let first = self.parse_expr()?;
+        self.expect_punct(",")?;
+        let second = self.parse_expr()?;
+        self.eat_punct(",");
+        if !self.eat_punct(")") {
+            return Err(self.err(self.peek(), "tuple binding needs exactly two literal elements"));
+        }
+        self.expect_punct(";")?;
+
+        // Evaluate both elements in the old scope, left to right,
+        // before declaring either source binding. Only scalar values
+        // flow through these fresh locals, not a target tuple ABI.
+        let mut staged = Vec::new();
+        let mut exposed = Vec::new();
+        for (name, ty, value) in [(left, ty_left, first), (right, ty_right, second)] {
+            let tmp = self.fresh_scalar_block_local("pair_slot");
+            let checked = self.build_typed_scalar_block(Vec::new(), value, &start)?;
+            staged.push(Stmt::Let {
+                name: tmp.clone(),
+                mutable: false,
+                ty: Some(ty.clone()),
+                init: Some(checked),
+            });
+            exposed.push(Stmt::Let {
+                name,
+                mutable: false,
+                ty: Some(ty),
+                init: Some(Expr::BuiltinPrint {
+                    name: SCALAR_PAIR_READ.into(),
+                    args: vec![Expr::Path(tmp)],
+                }),
+            });
+        }
+        staged.extend(exposed);
+        Ok(staged)
     }
 
     /// A jump may omit its semicolon only at the end of this block.

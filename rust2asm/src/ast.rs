@@ -42,6 +42,19 @@ pub(crate) const SCALAR_BLOCK_LOCAL_PREFIX: &str = "__rsa_scalar_block_";
 /// A direct unit statement scope containing ordinary lexical statements.
 /// It has no value-producing tail and is not a general block expression.
 pub(crate) const SCALAR_STATEMENT_SCOPE: &str = "__rsa_scalar_statement_scope";
+/// Read one checked scalar temporary into a binding from a source
+/// pair pattern. No tuple is created in the target.
+pub(crate) const SCALAR_PAIR_READ: &str = "__rsa_scalar_pair_read";
+
+pub(crate) fn scalar_pair_read(expr: &Expr) -> Option<&Expr> {
+    let Expr::BuiltinPrint { name, args } = expr else {
+        return None;
+    };
+    let [value @ Expr::Path(_)] = args.as_slice() else {
+        return None;
+    };
+    (name == SCALAR_PAIR_READ).then_some(value)
+}
 
 pub(crate) fn scalar_statement_scope_stmts(expr: &Expr) -> Option<&[Stmt]> {
     let Expr::BuiltinPrint { name, args } = expr else {

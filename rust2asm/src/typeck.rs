@@ -84,7 +84,7 @@ pub(crate) mod arithmetic;
 
 use crate::ast::{
     has_i32_match_patterns, scalar_block_binding_source, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
-    scalar_statement_scope_stmts,
+    scalar_pair_read, scalar_statement_scope_stmts,
     stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
     AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
@@ -1551,6 +1551,22 @@ impl<'a> TyCk<'a> {
         self.walk_stmts(std::slice::from_ref(stmt))
     }
 
+    fn check_scalar_pair_binding(
+        &mut self, name: &str, declared: &str, expected: &Ty, mutable: bool, value: &Expr,
+    ) -> RsaResult<()> {
+        if mutable || self.binding(name).is_some() {
+            return Err(self.err(format!("tuple binding `{name}` must be a fresh local")));
+        }
+        if !self.cx.is_scalar_pair_binding(self.cur, name) {
+            return Err(self.err(format!("tuple binding `{name}` conflicts with a source item or target name")));
+        }
+        if !self.cx.is_source_scalar(self.cur, declared) {
+            return Err(self.err(format!("tuple binding type `{declared}` is not an unshadowed source primitive")));
+        }
+        self.walk_expr(value)?;
+        self.check_scalar_block_value(value, expected)
+    }
+
     fn check_scalar_statement_scope(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
         self.push_scope();
         let result = (|| {
@@ -1874,7 +1890,8 @@ impl<'a> TyCk<'a> {
                     // before the new binding is declared.
                     if let Some(e) = init {
                         let scalar_block = scalar_block_parts(e);
-                        if scalar_block.is_none() {
+                        let pair_read = scalar_pair_read(e);
+                        if scalar_block.is_none() && pair_read.is_none() {
                             self.walk_expr(e)?;
                         }
                         let unit_enum = if *mutable { None } else {
@@ -1885,6 +1902,8 @@ impl<'a> TyCk<'a> {
                                 let ann = parse_ty_str(t, self.cur, self.cx);
                                 if let Some((setup, tail)) = scalar_block {
                                     self.check_scalar_block(t, &ann, setup, tail)?;
+                                } else if let Some(value) = pair_read {
+                                    self.check_scalar_pair_binding(name, t, &ann, *mutable, value)?;
                                 } else if let Some(parts) = scalar_if_init_parts(e) {
                                     self.check_scalar_if_init(t, &ann, parts)?;
                                 } else if let Some((_, arms)) = scalar_match_init_parts(e) {
@@ -1897,6 +1916,9 @@ impl<'a> TyCk<'a> {
                             None => {
                                 if scalar_block.is_some() {
                                     return Err(self.err("scalar block needs a result type annotation".into()));
+                                }
+                                if pair_read.is_some() {
+                                    return Err(self.err("tuple binding needs an explicit scalar type".into()));
                                 }
                                 self.check_unannotated_lit(e)?;
                                 self.declare_binding(name.clone(), self.infer(e), *mutable, true);

@@ -471,3 +471,22 @@ declared locals of this block. Outside locals, named captures, width and
 other formatting specs inside this new block are not added. Scope syntax
 does not widen explicit block returns, nested statement scopes, scopes
 after direct returns, ownership, mutation, or control statements.
+
+## Explicit scalar pair bindings
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_pair_binding.py --out /path/to/new-results
+
+A direct statement such as `let (left, right): (i32, i32) = (2, 3);`
+works in a non-generic unit-returning function. Both names must be fresh
+ordinary immutable locals, and both types must be explicitly spelled,
+unshadowed `bool`, `i32`, `i64` or `u32`. The two-element tuple on the
+right is a direct literal whose elements use the checked scalar value
+block operand subset. Both elements run once, left to right, before
+either new name is visible. No tuple object or calling convention is
+introduced.
+
+Computed tuple values, general tuple types, inference, wider patterns
+(including wildcards and mutable bindings), owned values, and source
+item or local shadowing are not added. The gate keeps the existing
+general tuple-value mapping refusal separate from the new binding case.
