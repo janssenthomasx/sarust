@@ -1,0 +1,11 @@
+fn code(input: i32) -> i32 {
+    match input {
+        1 => { return 7 },
+        _ => {},
+    }
+    return 3;
+}
+
+fn main() {
+    println!("{} {}", code(1), code(6));
+}

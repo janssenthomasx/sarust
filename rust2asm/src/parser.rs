@@ -1859,6 +1859,8 @@ impl Parser {
         let scrut = self.parse_expr()?;
         self.expect_punct("{")?;
         let mut arms = Vec::new();
+        let mut integer_match = false;
+        let mut extra_comma = None;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -1868,11 +1870,14 @@ impl Parser {
                 return Err(self.err(&t, "unexpected end of file: unclosed match".to_string()));
             }
             if self.at_punct(",") {
-                // Trailing comma after the last arm.
+                // Preserve the older enum slice's handling, but Rust
+                // does not allow leading or doubled arm separators.
+                extra_comma.get_or_insert(t);
                 self.next();
                 continue;
             }
             let pattern = self.parse_pattern()?;
+            integer_match |= matches!(pattern, Pattern::I32Literal(_));
             if self.eat_ident("if") {
                 return Err(self.err(
                     &t,
@@ -1881,6 +1886,12 @@ impl Parser {
             }
             self.expect_punct("=>")?;
             let is_block_arm = self.at_punct("{");
+            if integer_match && !is_block_arm {
+                return Err(self.err(
+                    self.peek(),
+                    "integer match statement arms must be blocks without tail values",
+                ));
+            }
             let (stmts, tail) = if is_block_arm {
                 self.parse_block_tail()?
             } else {
@@ -1896,7 +1907,7 @@ impl Parser {
             }
             // A comma is required after a single-expression arm; after
             // a `{ ... }` arm it is optional (same rule as Rust).
-            if is_block_arm && self.at_punct("}") {
+            if is_block_arm && (integer_match || self.at_punct("}")) {
                 continue;
             }
             return Err(self.err(
@@ -1907,21 +1918,37 @@ impl Parser {
         if arms.is_empty() {
             return Err(self.err(&mtok, "match needs at least one arm".to_string()));
         }
+        if integer_match {
+            if let Some(t) = extra_comma {
+                return Err(self.err(&t, "unexpected extra ',' between integer match arms"));
+            }
+        }
         Ok(Expr::Match {
             scrutinee: Box::new(scrut),
             arms,
         })
     }
 
-    /// M2 first slice patterns: `_`, or a variant `None`, `Some(v)`,
-    /// `Shape::Circle(r)` (bindings are idents or `_`). Guards and
-    /// literal patterns are loud rejections.
+    /// `_`, the existing enum variant patterns, or one i32 decimal
+    /// literal. Other literals, alternatives and guards are not added.
     fn parse_pattern(&mut self) -> RsaResult<Pattern> {
         let t = self.peek().clone();
         match &t.tok {
             Tok::Ident(s) if s == "_" => {
                 self.next();
                 Ok(Pattern::Wildcard)
+            }
+            Tok::IntLit(lit) => {
+                self.next();
+                self.parse_i32_pattern(&t, lit, false)
+            }
+            Tok::Punct(p) if p == "-" => {
+                self.next();
+                let value = self.next();
+                let Tok::IntLit(lit) = value.tok else {
+                    return Err(self.err(&t, "expected a signed decimal i32 pattern after '-'"));
+                };
+                self.parse_i32_pattern(&t, &lit, true)
             }
             Tok::Ident(_) => {
                 let mut path = String::new();
@@ -1951,11 +1978,22 @@ impl Parser {
             _ => Err(self.err(
                 &t,
                 format!(
-                    "pattern {} is rejected in the M2 first slice: only enum-variant patterns and '_' are supported",
+                    "pattern {} is rejected: expected an enum variant, a decimal i32 literal or '_'",
                     t.describe()
                 ),
             )),
         }
+    }
+
+    fn parse_i32_pattern(&self, t: &Token, spelling: &str, negative: bool) -> RsaResult<Pattern> {
+        let digits = spelling.strip_suffix("i32").unwrap_or(spelling);
+        if !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+            return Err(self.err(t, "integer match patterns currently need decimal i32 literals"));
+        }
+        let range_error = || self.err(t, "integer match pattern literal out of range for `i32`");
+        let magnitude = digits.replace('_', "").parse::<i64>().map_err(|_| range_error())?;
+        let value = if negative { -magnitude } else { magnitude };
+        Ok(Pattern::I32Literal(i32::try_from(value).map_err(|_| range_error())?))
     }
 
     /// Parse `{ stmts; tail-expr? }`: like parse_block, but a final

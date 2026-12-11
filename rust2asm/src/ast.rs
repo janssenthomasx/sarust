@@ -262,17 +262,22 @@ pub enum AssignTarget {
     Deref(Box<Expr>),
 }
 
-/// A `match` arm pattern in the M2 first slice: an enum variant
-/// (bare `Some(v)` / `None`, or qualified `Shape::Circle(r)`) or `_`.
+/// A match-arm pattern in the enum or bounded i32 statement slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pattern {
     Wildcard,
+    /// A single signed decimal literal in the i32 statement-match slice.
+    I32Literal(i32),
     Variant {
         /// `Some`, `None`, `Shape::Circle`, ...
         path: String,
         /// Bindings, each a name or `_`. Empty means no payload.
         bindings: Vec<String>,
     },
+}
+
+pub(crate) fn has_i32_match_patterns(arms: &[MatchArm]) -> bool {
+    arms.iter().any(|arm| matches!(arm.pattern, Pattern::I32Literal(_)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

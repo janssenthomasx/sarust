@@ -76,19 +76,19 @@
 //! Registered v1 gaps (cluster 4, documented, not silent accepts of
 //! the 3): zero is not tracked through a `Deref` assignment
 //! (`*r = 0`), through a call return, or through a `const` item
-//! (the AST carries no const value); exhaustiveness only covers
-//! `Option` / `Result` / user enums — literal and `bool` patterns
-//! are rejected by the parser, so they never reach this checker.
+//! (the AST carries no const value). Exhaustiveness covers `Option`,
+//! `Result` and user enums, plus the bounded i32 match that requires a
+//! final wildcard. Other literal/Boolean coverage is not inferred.
 
 pub(crate) mod arithmetic;
 
 use crate::ast::{
-    scalar_if_init_parts, stmt_list_exits_fn, tail_bare_if, tuple_field_name, AssignTarget, Expr,
-    FnItem, MatchArm, Pattern, Stmt,
+    has_i32_match_patterns, scalar_if_init_parts, stmt_list_exits_fn, tail_bare_if, tuple_field_name,
+    AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Types the checker distinguishes. `Unknown` = unresolvable: never
 /// an error (see the module docs).
@@ -1173,6 +1173,7 @@ impl<'a> TyCk<'a> {
         for arm in arms {
             match &arm.pattern {
                 Pattern::Wildcard => return Ok(()),
+                Pattern::I32Literal(_) => {}
                 Pattern::Variant { path, .. } => {
                     covered.push(path.rsplit("::").next().unwrap_or(path).to_string());
                 }
@@ -1184,6 +1185,62 @@ impl<'a> TyCk<'a> {
                     "non-exhaustive patterns: `{v}` not covered (rustc E0004)"
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn check_i32_match(&self, scrutinee: &Expr, arms: &[MatchArm]) -> RsaResult<()> {
+        let unsupported = || self.err(
+            "integer match requires a proven i32 local or literal scrutinee".into(),
+        );
+        if !self.cx.is_source_scalar(self.cur, "i32") {
+            return Err(unsupported());
+        }
+        let ty = match scrutinee {
+            Expr::Path(path) if !path.contains("::") => match self.lookup(path) {
+                ty @ Ty::Int("i32") => ty,
+                _ => return Err(unsupported()),
+            },
+            Expr::Int(_) => self.infer(scrutinee),
+            Expr::Unary(op, inner) if op == "-" && matches!(inner.as_ref(), Expr::Int(_)) => {
+                self.infer(scrutinee)
+            }
+            _ => return Err(unsupported()),
+        };
+        if !matches!(ty, Ty::Int("i32") | Ty::IntLit { value: Some(_) }) {
+            return Err(unsupported());
+        }
+        check_compat(&ty, &Ty::Int("i32")).map_err(|m| self.err(m))?;
+
+        let mut seen = HashSet::new();
+        let mut fallback = false;
+        for (index, arm) in arms.iter().enumerate() {
+            if arm.tail.is_some() {
+                return Err(self.err(
+                    "integer match statement arms must be blocks without tail values".into(),
+                ));
+            }
+            match &arm.pattern {
+                Pattern::I32Literal(value) => {
+                    if !seen.insert(*value) {
+                        return Err(self.err(format!(
+                            "duplicate integer match pattern `{value}` is outside this subset"
+                        )));
+                    }
+                }
+                Pattern::Wildcard if index + 1 == arms.len() => fallback = true,
+                Pattern::Wildcard => {
+                    return Err(self.err("integer match wildcard must be last".into()));
+                }
+                Pattern::Variant { .. } => {
+                    return Err(self.err("integer match can only mix i32 literals with one wildcard".into()));
+                }
+            }
+        }
+        if !fallback {
+            return Err(self.err(
+                "non-exhaustive integer match: missing final '_' (rustc E0004)".into(),
+            ));
         }
         Ok(())
     }
@@ -1975,7 +2032,11 @@ impl<'a> TyCk<'a> {
                 if let Some(m) = merged {
                     self.zero = m;
                 }
-                self.check_exhaustive(&st, arms)
+                if has_i32_match_patterns(arms) {
+                    self.check_i32_match(scrutinee, arms)
+                } else {
+                    self.check_exhaustive(&st, arms)
+                }
             }
             Expr::StructLit { name, fields } => {
                 let declarations = self.source_struct_fields(name, self.cur);

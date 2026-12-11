@@ -49,8 +49,8 @@
 
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
-    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin,
-    scalar_if_init_parts, source_unit_return,
+    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
+    is_format_builtin, scalar_if_init_parts, source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -13000,6 +13000,13 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     }
     let ends_returning = end_after_return.is_some() || match f.body.last() {
         Some(Stmt::Return(_)) => true,
+        Some(Stmt::Expr(Expr::Match { arms, .. })) if has_i32_match_patterns(arms) => {
+            // This source match emitted an if/else chain. If every
+            // target arm already returns, an appended zero would be
+            // unreachable; do not claim other forms of divergence.
+            arms.iter()
+                .all(|arm| matches!(arm.stmts.last(), Some(Stmt::Return(_))))
+        }
         Some(Stmt::Expr(e @ Expr::If { els: Some(_), .. })) => {
             // An exhaustive `if` still falls through if a branch only
             // performs statements. Unit functions then need the target
@@ -13335,6 +13342,9 @@ fn lower_expr_stmt(
         Expr::Block(_) => Err(RsaError::lower(format!(
             "in fn '{fname}': bare block as a statement is not in the M1 preview slice"
         ))),
+        Expr::Match { scrutinee, arms } if has_i32_match_patterns(arms) => lower_i32_match_stmt(
+            scrutinee, arms, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx,
+        ),
         Expr::Match { arms, .. } => {
             // A match used as a statement must not have value arms.
             for arm in arms {
@@ -13355,6 +13365,47 @@ fn lower_expr_stmt(
             lower_expr(e, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
         )),
     }
+}
+
+// The shared target surface has enum patterns, not integer patterns.
+// All arms were checked as a Match, then emitted as a lazy ordered chain.
+// The proved scrutinee is a pure initialized i32 local read or literal, so
+// repeating the read while selecting an arm cannot repeat any effects.
+#[allow(clippy::too_many_arguments)]
+fn lower_i32_match_stmt(
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    ind: usize,
+    in_main: bool,
+    ret_ty: &str,
+    fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let pad = "    ".repeat(ind);
+    let value = lower_expr(scrutinee, in_main, fname, ret_ty, cur, locals, local_strs, cx)?;
+    let mut result = pad.clone();
+    for (index, arm) in arms.iter().enumerate() {
+        if index != 0 {
+            result.push_str(" else ");
+        }
+        match arm.pattern {
+            Pattern::I32Literal(n) => result.push_str(&format!("if ({value} == ({n} as i32)) {{\n")),
+            Pattern::Wildcard if index + 1 == arms.len() => result.push_str("{\n"),
+            _ => return Err(RsaError::lower("unexpected pattern in checked integer match")),
+        }
+        for stmt in &arm.stmts {
+            result.push_str(&lower_stmt(
+                stmt, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx,
+            )?);
+        }
+        result.push_str(&pad);
+        result.push('}');
+    }
+    result.push_str(";\n");
+    Ok(result)
 }
 
 /// Lower `s.push_str(x)` (D-IMPL-3, muse 42420) as a statement: it
@@ -14808,6 +14859,9 @@ fn expand_wildcard_arms(
     cx: &Cx,
     fname: &str,
 ) -> RsaResult<Vec<MatchArm>> {
+    if has_i32_match_patterns(arms) {
+        return Err(RsaError::lower("integer literal match is only supported as a statement"));
+    }
     let Some(wild_idx) = arms
         .iter()
         .position(|a| matches!(a.pattern, Pattern::Wildcard))
@@ -14922,6 +14976,9 @@ fn expand_wildcard_arms(
 fn lower_pattern(p: &Pattern, cur: &[String], cx: &Cx, fname: &str) -> RsaResult<String> {
     match p {
         Pattern::Wildcard => Ok("_".to_string()),
+        Pattern::I32Literal(_) => Err(RsaError::lower(
+            "integer literal match is only supported as a statement",
+        )),
         Pattern::Variant { path, bindings } => {
             // `Type::Variant`: resolve the type part so cross-module
             // enums mangle (`helper::Shape::Circle` ->

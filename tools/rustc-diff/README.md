@@ -279,3 +279,20 @@ are checked before emitting target widths, and writing `a;` discards its value
 rather than making it a branch result. Untyped/aliased bindings, indirect or
 argument-bearing calls in this form, `else if` chains, and general statement
 blocks or borrow-valued results are not extended by this gate.
+
+## Literal i32 statement matches
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_i32_match.py --out /path/to/new-results
+
+An integer-literal `match` used as a statement may select on a proven
+`i32` local or an `i32` literal. Write distinct signed decimal patterns,
+each with a brace-delimited statement arm, and one final `_` arm. A pattern
+may use digit separators or an `i32` suffix. The existing source match
+passes check every arm, then the target compares the pure scalar in order
+and only runs the selected arm. The enum match path is unchanged.
+
+This does not add general match values, inferred or different-width
+scrutinees, computed scrutinees, guards, ranges, alternative patterns,
+or duplicate/early wildcard arms. It uses the existing match-arm statement
+subset; it does not introduce further statements within those blocks.

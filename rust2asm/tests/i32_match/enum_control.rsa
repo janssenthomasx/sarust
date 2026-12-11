@@ -1,0 +1,12 @@
+enum Colour {
+    Red,
+    Blue,
+}
+
+fn main() {
+    let c = Colour::Red;
+    match c {
+        Colour::Red => { println!("red"); },
+        _ => { println!("other"); },
+    }
+}

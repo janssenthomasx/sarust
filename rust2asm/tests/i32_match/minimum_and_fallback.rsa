@@ -1,0 +1,12 @@
+fn main() {
+    let n: i32 = -2147483648;
+    match n {
+        -2147483648 => { println!("minimum"); },
+        2_000i32 => { println!("two thousand"); },
+        _ => { println!("wrong"); },
+    }
+    match 8 {
+        7 => { println!("wrong"); },
+        _ => { println!("literal fallback"); },
+    }
+}

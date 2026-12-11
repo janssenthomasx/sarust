@@ -1,0 +1,13 @@
+fn show(value: i32) {
+    match value {
+        -1 => { println!("minus"); }
+        2 => { println!("two"); }
+        _ => { println!("fallback"); }
+    }
+}
+
+fn main() {
+    show(-1);
+    show(2);
+    show(7);
+}
