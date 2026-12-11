@@ -39,6 +39,19 @@ pub(crate) const TYPED_SCALAR_IF: &str = "__rsa_typed_scalar_if";
 /// expression under a private marker.
 pub(crate) const TYPED_SCALAR_BLOCK: &str = "__rsa_typed_scalar_block";
 pub(crate) const SCALAR_BLOCK_LOCAL_PREFIX: &str = "__rsa_scalar_block_";
+/// A direct unit statement scope containing ordinary lexical statements.
+/// It has no value-producing tail and is not a general block expression.
+pub(crate) const SCALAR_STATEMENT_SCOPE: &str = "__rsa_scalar_statement_scope";
+
+pub(crate) fn scalar_statement_scope_stmts(expr: &Expr) -> Option<&[Stmt]> {
+    let Expr::BuiltinPrint { name, args } = expr else {
+        return None;
+    };
+    let [Expr::Block(stmts)] = args.as_slice() else {
+        return None;
+    };
+    (name == SCALAR_STATEMENT_SCOPE).then_some(stmts.as_slice())
+}
 
 /// Diagnostic/source spelling retained only for generated binders
 /// under the scalar block marker.

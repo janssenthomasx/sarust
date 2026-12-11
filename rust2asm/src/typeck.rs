@@ -84,6 +84,7 @@ pub(crate) mod arithmetic;
 
 use crate::ast::{
     has_i32_match_patterns, scalar_block_binding_source, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
+    scalar_statement_scope_stmts,
     stmt_list_exits_fn,
     tail_bare_if, tuple_field_name,
     AssignTarget, Expr, FnItem, MatchArm, Pattern, ScalarIfInit, Stmt,
@@ -1525,6 +1526,49 @@ impl<'a> TyCk<'a> {
         }
     }
 
+    fn check_scalar_block_binding(&mut self, stmt: &Stmt) -> RsaResult<()> {
+        let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
+            return Err(self.err("invalid checked scalar block binding".into()));
+        };
+        let source = scalar_block_binding_source(name)
+            .ok_or_else(|| self.err("missing checked scalar block binding name".into()))?;
+        if !self.cx.is_scalar_block_binding(self.cur, source) {
+            return Err(self.err(format!(
+                "scalar block binding `{source}` conflicts with a source item"
+            )));
+        }
+        let inner = parse_ty_str(ty, self.cur, self.cx);
+        if !self.cx.is_source_scalar(self.cur, ty)
+            || !matches!(inner, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
+        {
+            return Err(self.err(format!(
+                "scalar block local type `{ty}` is not an unshadowed source primitive"
+            )));
+        }
+        self.check_scalar_block_value(value, &inner)?;
+        // Normal Let type checking and registration in this
+        // lexical scope, after validation of the right side.
+        self.walk_stmts(std::slice::from_ref(stmt))
+    }
+
+    fn check_scalar_statement_scope(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
+        self.push_scope();
+        let result = (|| {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Let { .. } => self.check_scalar_block_binding(stmt)?,
+                    Stmt::Expr(e @ Expr::BuiltinPrint { name, .. }) if name == "println" => {
+                        self.walk_expr(e)?;
+                    }
+                    _ => return Err(self.err("invalid checked scalar statement block".into())),
+                }
+            }
+            Ok(())
+        })();
+        self.pop_scope();
+        result
+    }
+
     fn check_scalar_block(
         &mut self,
         declared: &str,
@@ -1542,28 +1586,7 @@ impl<'a> TyCk<'a> {
         self.push_scope();
         let result = (|| {
             for stmt in setup {
-                let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
-                    return Err(self.err("invalid checked scalar block binding".into()));
-                };
-                let source = scalar_block_binding_source(name)
-                    .ok_or_else(|| self.err("missing checked scalar block binding name".into()))?;
-                if !self.cx.is_scalar_block_binding(self.cur, source) {
-                    return Err(self.err(format!(
-                        "scalar block binding `{source}` conflicts with a source item"
-                    )));
-                }
-                let inner = parse_ty_str(ty, self.cur, self.cx);
-                if !self.cx.is_source_scalar(self.cur, ty)
-                    || !matches!(inner, Ty::Bool | Ty::Int("i32" | "i64" | "u32"))
-                {
-                    return Err(self.err(format!(
-                        "scalar block local type `{ty}` is not an unshadowed source primitive"
-                    )));
-                }
-                self.check_scalar_block_value(value, &inner)?;
-                // Normal Let type checking and registration in this
-                // lexical scope, after validation of the right side.
-                self.walk_stmts(std::slice::from_ref(stmt))?;
+                self.check_scalar_block_binding(stmt)?;
             }
             self.walk_expr(tail)?;
             self.check_scalar_block_value(tail, expected)
@@ -1919,7 +1942,13 @@ impl<'a> TyCk<'a> {
                         )));
                     }
                 }
-                Stmt::Expr(e) => self.walk_expr(e)?,
+                Stmt::Expr(e) => {
+                    if let Some(stmts) = scalar_statement_scope_stmts(e) {
+                        self.check_scalar_statement_scope(stmts)?;
+                    } else {
+                        self.walk_expr(e)?;
+                    }
+                }
                 Stmt::Assign { target, value } => {
                     if integer_statement_arm {
                         self.check_match_assignment(target, value)?;

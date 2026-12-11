@@ -20,7 +20,8 @@
 use crate::ast::{
     expr_exits_fn, scalar_initializer_type, source_unit_return, tail_bare_if, AssignTarget,
     EnumVariant, Expr, File, FnItem, GenericParam, Item, MatchArm, Param, Pattern, Stmt,
-    SCALAR_BLOCK_LOCAL_PREFIX, TYPED_I32_MATCH, TYPED_SCALAR_BLOCK, TYPED_SCALAR_IF, Vis,
+    SCALAR_BLOCK_LOCAL_PREFIX, SCALAR_STATEMENT_SCOPE, TYPED_I32_MATCH, TYPED_SCALAR_BLOCK,
+    TYPED_SCALAR_IF, Vis,
     has_i32_match_patterns,
 };
 use crate::error::{RsaError, RsaResult};
@@ -70,6 +71,7 @@ enum TailMode {
     Scalar,
     ScalarWithBlock,
     Unit,
+    UnitWithStatementScope,
 }
 
 const BIN_PREC: &[(&str, u8)] = &[
@@ -819,7 +821,11 @@ impl Parser {
                 TailMode::Scalar
             }
         } else if source_unit_return(ret.as_deref()) {
-            TailMode::Unit
+            if generics.is_empty() {
+                TailMode::UnitWithStatementScope
+            } else {
+                TailMode::Unit
+            }
         } else {
             TailMode::None
         };
@@ -1014,6 +1020,7 @@ impl Parser {
         let mut found_tail = false;
         let mut has_unit_call_tail = false;
         let mut first_bare_return = None;
+        let mut follows_direct_return = false;
         loop {
             if self.eat_punct("}") {
                 break;
@@ -1028,9 +1035,12 @@ impl Parser {
             }
             let stmt = self.parse_stmt(
                 matches!(tail, TailMode::Scalar | TailMode::ScalarWithBlock).then_some(&mut found_tail),
-                (tail == TailMode::Unit).then_some(&mut has_unit_call_tail),
+                matches!(tail, TailMode::Unit | TailMode::UnitWithStatementScope)
+                    .then_some(&mut has_unit_call_tail),
                 tail == TailMode::ScalarWithBlock,
+                tail == TailMode::UnitWithStatementScope && !follows_direct_return,
             )?;
+            follows_direct_return |= matches!(stmt, Stmt::Return(_));
             if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
                 first_bare_return = Some((stmts.len(), self.pos));
             }
@@ -1055,6 +1065,7 @@ impl Parser {
         mut scalar_tail: Option<&mut bool>,
         unit_call_tail: Option<&mut bool>,
         allow_scalar_block_tail: bool,
+        allow_scalar_statement_scope: bool,
     ) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
         // x = 1;`) cannot affect scope or visibility; classify them here
@@ -1206,6 +1217,25 @@ impl Parser {
             }
             _ => self.parse_stmt_expr()?.0,
         };
+        if allow_scalar_statement_scope
+            && matches!(&t.tok, Tok::Punct(brace) if brace == "{")
+            && matches!(&e, Expr::Block(stmts) if is_scalar_statement_scope(stmts))
+        {
+            // Builtin print nodes retain only the last macro path
+            // segment. Do not treat a qualified source macro as an
+            // ordinary println! when enabling a new scope.
+            let qualified_print = self.toks[start..self.pos].windows(3).any(|tokens| {
+                matches!(&tokens[0].tok, Tok::Punct(p) if p == "::")
+                    && matches!(&tokens[1].tok, Tok::Ident(p) if p == "println")
+                    && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
+            });
+            if !qualified_print {
+                let Expr::Block(stmts) = e else { unreachable!() };
+                let scope = self.build_scalar_statement_scope(stmts, &t)?;
+                self.eat_punct(";");
+                return Ok(Stmt::Expr(scope));
+            }
+        }
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
@@ -1909,26 +1939,60 @@ impl Parser {
         // local naming must not conflate them with outer variables.
         let mut scope = HashMap::new();
         for stmt in &mut body {
-            let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
-                return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
-            };
-            if !scalar_initializer_type(ty) {
-                return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
-            }
-            if !ordinary_scalar_binding(name) {
-                return Err(self.err(start, format!("scalar block needs an ordinary binding name, not `{name}`")));
-            }
-            // The initializer is in the OLD scope, even if its
-            // statement shadows the name used on its right side.
-            self.rewrite_scalar_block_value(value, &scope, start)?;
-            let fresh = self.fresh_scalar_block_local(name);
-            scope.insert(std::mem::replace(name, fresh.clone()), fresh);
+            self.prepare_scalar_block_binding(stmt, &mut scope, start)?;
         }
         self.rewrite_scalar_block_value(&mut tail, &scope, start)?;
         body.push(Stmt::Expr(tail));
         Ok(Expr::BuiltinPrint {
             name: TYPED_SCALAR_BLOCK.into(),
             args: vec![Expr::Block(body)],
+        })
+    }
+
+    fn prepare_scalar_block_binding(
+        &mut self, stmt: &mut Stmt, scope: &mut HashMap<String, String>, start: &Token,
+    ) -> RsaResult<()> {
+        let Stmt::Let { name, mutable: false, ty: Some(ty), init: Some(value) } = stmt else {
+            return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
+        };
+        if !scalar_initializer_type(ty) {
+            return Err(self.err(start, "scalar block needs immutable explicitly typed scalar bindings"));
+        }
+        if !ordinary_scalar_binding(name) {
+            return Err(self.err(start, format!("scalar block needs an ordinary binding name, not `{name}`")));
+        }
+        // A shadowing binding is never visible to its own initializer.
+        self.rewrite_scalar_block_value(value, scope, start)?;
+        let fresh = self.fresh_scalar_block_local(name);
+        scope.insert(std::mem::replace(name, fresh.clone()), fresh);
+        Ok(())
+    }
+
+    fn build_scalar_statement_scope(&mut self, mut stmts: Vec<Stmt>, start: &Token) -> RsaResult<Expr> {
+        let mut bindings = HashMap::new();
+        for stmt in &mut stmts {
+            match stmt {
+                Stmt::Let { .. } => self.prepare_scalar_block_binding(stmt, &mut bindings, start)?,
+                Stmt::Expr(Expr::BuiltinPrint { args, .. }) => {
+                    // The inserted names are private. Reuse ordinary
+                    // positional formatting, but do not capture an
+                    // outer unproved value or a more complex operand.
+                    for arg in &mut args[1..] {
+                        let Expr::Path(spelling) = arg else {
+                            return Err(self.err(start, "println! operands in a scalar statement block need locals declared in that block"));
+                        };
+                        let fresh = bindings.get(spelling).ok_or_else(|| self.err(
+                            start, "println! operands in a scalar statement block need locals declared in that block",
+                        ))?;
+                        spelling.clone_from(fresh);
+                    }
+                }
+                _ => return Err(self.err(start, "invalid checked scalar statement block")),
+            }
+        }
+        Ok(Expr::BuiltinPrint {
+            name: SCALAR_STATEMENT_SCOPE.into(),
+            args: vec![Expr::Block(stmts)],
         })
     }
 
@@ -2290,7 +2354,7 @@ impl Parser {
             }
             // `let` / `return` can never be a tail value.
             if self.at_ident("let") || self.at_ident("return") {
-                stmts.push(self.parse_stmt(None, None, false)?);
+                stmts.push(self.parse_stmt(None, None, false, false)?);
                 continue;
             }
             // Attributes on a tail expression cannot affect scope or
@@ -2340,6 +2404,18 @@ impl Parser {
         }
         Ok((stmts, None))
     }
+}
+
+// Keep every other bare block on its existing parser/lowering path.
+fn is_scalar_statement_scope(stmts: &[Stmt]) -> bool {
+    matches!(stmts.first(), Some(Stmt::Let { .. })) &&
+        stmts.iter().all(|stmt| match stmt {
+            Stmt::Let { mutable: false, ty: Some(ty), init: Some(_), .. } => scalar_initializer_type(ty),
+            Stmt::Expr(Expr::BuiltinPrint { name, args }) => {
+                name == "println" && matches!(args.first(), Some(Expr::Str(_)))
+            }
+            _ => false,
+        })
 }
 
 // In this slice a bare name is a new local, not a reserved word,

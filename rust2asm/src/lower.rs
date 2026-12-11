@@ -51,6 +51,7 @@ use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
     ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, has_i32_match_patterns,
     is_format_builtin, scalar_block_parts, scalar_if_init_parts, scalar_match_init_parts,
+    scalar_statement_scope_stmts, SCALAR_STATEMENT_SCOPE,
     source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
@@ -12700,6 +12701,30 @@ fn desugar_fmt_expr(
     cx: &Cx,
 ) -> RsaResult<()> {
     match e {
+        Expr::BuiltinPrint { name, args } if name == SCALAR_STATEMENT_SCOPE => {
+            let [Expr::Block(stmts)] = args.as_mut_slice() else {
+                return Err(RsaError::lower("invalid checked scalar statement block"));
+            };
+            for stmt in stmts.iter() {
+                if let Stmt::Expr(Expr::BuiltinPrint { name, args }) = stmt {
+                    let Some(Expr::Str(fmt)) = args.first() else {
+                        return Err(RsaError::lower("invalid checked scalar statement block format"));
+                    };
+                    if name != "println" || parse_fmt(fmt, fname)?.iter().any(|seg| match seg {
+                        FmtSeg::Hole { arg, spec, .. } => matches!(arg, FmtArgRef::Named(_)) || !spec.is_plain(),
+                        FmtSeg::Lit(_) => false,
+                    }) {
+                        // A named capture could silently pick the
+                        // same-spelled outer source name rather than
+                        // the new block's hygienic local.
+                        return Err(RsaError::lower(
+                            "scalar statement block supports only plain positional println! formats",
+                        ));
+                    }
+                }
+            }
+            desugar_fmt_stmts(stmts, fname, names, &mut scope.clone(), cur, cx)?;
+        }
         Expr::Call { func, args, .. } => {
             desugar_fmt_expr(func, fname, names, scope, cur, cx)?;
             for a in args.iter_mut() {
@@ -13457,6 +13482,17 @@ fn lower_expr_stmt(
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
+    if let Some(stmts) = scalar_statement_scope_stmts(e) {
+        // Retain a lexical target scope; the body has already
+        // passed all ordinary visitors and the checked scalar
+        // binding rules, with no written return/break/continue.
+        let mut out = format!("{pad}if true {{\n");
+        for stmt in stmts {
+            out.push_str(&lower_stmt(stmt, ind + 1, in_main, ret_ty, fname, cur, locals, local_strs, cx)?);
+        }
+        out.push_str(&format!("{pad}}};\n"));
+        return Ok(out);
+    }
     match e {
         // `std::process::exit(code);` as a statement lowers to
         // `return code;` in main (the return value is the exit code).

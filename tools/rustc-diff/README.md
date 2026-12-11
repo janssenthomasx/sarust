@@ -451,3 +451,23 @@ Aliases, generic helpers, `main`, extra brace expressions inside `if` arms, expl
 `return { ... }`, and discarded nonterminal blocks are unchanged. This
 does not introduce new general block values, inferred or owned bindings,
 or additional statement forms.
+
+## Bare scalar statement scopes
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_scalar_statement_scope.py --out /path/to/new-results
+
+A direct bare block in a non-generic unit-returning function can begin with
+an immutable, initialized `let` annotated with unshadowed `bool`, `i32`,
+`i64` or `u32`. The block keeps each local in its own lexical scope.
+Its initializer still sees the old binding of a shadowed name when one
+exists. The same checked initializer expressions as scalar value blocks
+are supported.
+
+These bindings can be interleaved with ordinary unqualified `println!`
+statements. For this slice their format must be a literal with plain
+positional substitutions, and all explicit operands must be already
+declared locals of this block. Outside locals, named captures, width and
+other formatting specs inside this new block are not added. Scope syntax
+does not widen explicit block returns, nested statement scopes, scopes
+after direct returns, ownership, mutation, or control statements.
