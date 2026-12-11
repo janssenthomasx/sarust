@@ -1,0 +1,9 @@
+fn main() {
+    let mut counter: i32 = 2;
+    let mut flag: bool = false;
+    counter += 5;
+    flag = counter >= 6;
+    if flag {
+        println!("{}", counter);
+    }
+}

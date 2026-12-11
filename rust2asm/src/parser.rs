@@ -90,6 +90,12 @@ const BIN_PREC: &[(&str, u8)] = &[
     ("%", 10),
 ];
 
+#[derive(Clone, Copy)]
+enum AssignOp {
+    Set,
+    Compound(&'static str),
+}
+
 /// Compound assignment operators and the binary operator each
 /// desugars to (muse 35709): `x op= rhs` -> `x = x op rhs`.
 const COMPOUND_OPS: &[(&str, &str)] = &[
@@ -1165,41 +1171,8 @@ impl Parser {
         if self.eat_punct(";") {
             return Ok(Stmt::Expr(e));
         }
-        // M4: assignment statements land here (PLAN.md §3). The
-        // target must be a local, a field, an index, or a dereference;
-        // anything else is named loudly instead of falling out as a
-        // stray `=` error. (P07/P08 mutability checks live in the
-        // lowering borrow pass, not in the parser.)
-        //
-        // Compound assignment (muse 35709) desugars here to
-        // read-compute-write, `x op= rhs` -> `x = x op rhs`, and rides
-        // the M4 Assign + borrow pass for P07/P08 and live-borrow
-        // conflicts. The desugar reads the target place twice (once
-        // for the read, once for the write); Rust evaluates the place
-        // once, so a target holding a call -- `v[f()] += 1`,
-        // `make_pair().a += 1` -- is loudly rejected instead of
-        // silently evaluating the call twice. Bitwise `&= |= ^=` and
-        // shifts `<<= >>=` ride along because the subset already has
-        // the matching binary operators (m2_cast_ops).
-        let compound_binop = COMPOUND_OPS
-            .iter()
-            .find(|(op, _)| self.at_punct(op))
-            .map(|(_, binop)| *binop);
-        if self.at_punct("=") || compound_binop.is_some() {
-            let op_tok = self.peek().clone();
-            self.next();
-            let rhs = self.parse_expr()?;
-            self.expect_punct(";")?;
-            let target = self.expr_to_assign_target(e, &t)?;
-            let value = match compound_binop {
-                Some(binop) => {
-                    let read = assign_target_to_expr(&target);
-                    self.check_compound_target_pure(&read, &op_tok)?;
-                    Expr::Binary(binop.to_string(), Box::new(read), Box::new(rhs))
-                }
-                None => rhs,
-            };
-            return Ok(Stmt::Assign { target, value });
+        if let Some(op) = self.assignment_op() {
+            return self.parse_assignment(e, &t, op);
         }
         if expr_is_block_like(&e) {
             return Ok(Stmt::Expr(e));
@@ -1246,6 +1219,35 @@ impl Parser {
             .skip_while(|t| matches!(&t.tok, Tok::Punct(p) if p == "("));
         matches!(tokens.next(), Some(Token { tok: Tok::Ident(p), .. }) if p == "println")
             && matches!(tokens.next(), Some(Token { tok: Tok::Punct(p), .. }) if p == "!")
+    }
+
+    fn assignment_op(&self) -> Option<AssignOp> {
+        if self.at_punct("=") {
+            Some(AssignOp::Set)
+        } else {
+            COMPOUND_OPS.iter().find(|(op, _)| self.at_punct(op))
+                .map(|(_, binop)| AssignOp::Compound(binop))
+        }
+    }
+
+    /// A block and a supported literal match arm use the same
+    /// statement shape and compound-assignment evaluation checks.
+    fn parse_assignment(&mut self, lhs: Expr, start: &Token, op: AssignOp) -> RsaResult<Stmt> {
+        let operator = self.next();
+        let rhs = self.parse_expr()?;
+        self.expect_punct(";")?;
+        let target = self.expr_to_assign_target(lhs, start)?;
+        let value = match op {
+            AssignOp::Set => rhs,
+            AssignOp::Compound(binop) => {
+                // Reuse the ordinary read-compute-write desugaring.
+                // A place containing a call must not be evaluated twice.
+                let read = assign_target_to_expr(&target);
+                self.check_compound_target_pure(&read, &operator)?;
+                Expr::Binary(binop.to_string(), Box::new(read), Box::new(rhs))
+            }
+        };
+        Ok(Stmt::Assign { target, value })
     }
 
     /// Build an `AssignTarget` from the expression on the left of `=`
@@ -1921,7 +1923,7 @@ impl Parser {
                 ));
             }
             let (stmts, tail) = if is_block_arm {
-                self.parse_block_tail()?
+                self.parse_block_tail(integer_match && !permit_integer_values)?
             } else {
                 (Vec::new(), Some(self.parse_expr()?))
             };
@@ -2030,7 +2032,10 @@ impl Parser {
     /// Parse `{ stmts; tail-expr? }`: like parse_block, but a final
     /// expression with no `;` before `}` is the block's tail value.
     /// Used for `match` arm bodies only; plain blocks keep M0 rules.
-    fn parse_block_tail(&mut self) -> RsaResult<(Vec<Stmt>, Option<Expr>)> {
+    fn parse_block_tail(
+        &mut self,
+        integer_statement_arm: bool,
+    ) -> RsaResult<(Vec<Stmt>, Option<Expr>)> {
         self.expect_punct("{")?;
         let mut stmts = Vec::new();
         loop {
@@ -2055,10 +2060,23 @@ impl Parser {
             for a in self.parse_attrs()? {
                 crate::attr::classify(&a)?;
             }
+            let start = self.peek().clone();
             let (e, _) = self.parse_stmt_expr()?;
             if self.eat_punct(";") {
                 stmts.push(Stmt::Expr(e));
                 continue;
+            }
+            if integer_statement_arm {
+                if let Some(op) = self.assignment_op() {
+                    if !matches!(&e, Expr::Path(n) if n != "_" && !n.contains("::")) {
+                        return Err(self.err(&start, "integer match arm assignments need a bare local target"));
+                    }
+                    if !matches!(op, AssignOp::Set | AssignOp::Compound("+")) {
+                        return Err(self.err(self.peek(), "integer match arm assignments support only `=` and `+=`"));
+                    }
+                    stmts.push(self.parse_assignment(e, &start, op)?);
+                    continue;
+                }
             }
             if self.at_punct("}") {
                 // Tail expression: the block's value.

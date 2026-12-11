@@ -1,0 +1,15 @@
+fn main() {
+    let mut code: i32 = 2;
+    let mut total: i32 = 4;
+    match code {
+        2 => {
+            code = 5;
+            total += code;
+        }
+        5 => {
+            total = 100;
+        }
+        _ => { total = 200; },
+    }
+    println!("{} {}", code, total);
+}

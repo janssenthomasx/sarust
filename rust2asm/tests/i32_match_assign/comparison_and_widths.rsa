@@ -1,0 +1,24 @@
+fn tally(code: i32) {
+    let mut signed: i64 = 0;
+    let mut unsigned: u32 = 4000000000;
+    let mut ok: bool = false;
+    match code {
+        2 => {
+            signed = 5000000000;
+            signed += 3;
+            ok = signed >= 5000000002;
+        },
+        _ => {
+            let step: u32 = 5;
+            unsigned += step;
+            ok = unsigned == 4000000005;
+        },
+    }
+    if ok {
+        println!("{} {}", signed, unsigned);
+    }
+}
+fn main() {
+    tally(2);
+    tally(3);
+}

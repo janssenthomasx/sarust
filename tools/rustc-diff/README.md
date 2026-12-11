@@ -304,8 +304,22 @@ and only runs the selected arm. The enum match path is unchanged.
 
 This does not add general match values, inferred or different-width
 scrutinees, computed scrutinees, guards, ranges, alternative patterns,
-or duplicate/early wildcard arms. It uses the existing match-arm statement
-subset; it does not introduce further statements within those blocks.
+or duplicate/early wildcard arms.
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_i32_match_assign.py --out /path/to/new-results
+
+The brace arms of this statement form can contain `local = value;` and
+`local += value;`. The target must be an already-initialized mutable bare local with proven
+`bool`, `i32`, `i64` or `u32` type (`+=` requires an integer).
+Values are pure scalar literals or proven scalar locals, optionally combined
+with one addition or comparison. For Boolean operands only `==` or `!=`
+are admitted. The ordinary assignment passes check all arms, but only
+the selected arm runs. Calls, owned values, projected targets, other
+compound operators, omitted assignment semicolons, and new assignments
+in enum or value-producing arms are not included in this slice. This path
+uses the ordinary target literal form, so a signed minimum with magnitude
+outside the target's signed literal range is diagnosed before emission.
 
 ## Scalar values from literal i32 matches
 

@@ -40,9 +40,9 @@ SUBSET = (
      b"need decimal i32 literals"),
     ("guard", "fn main() { let x:i32 = 1; match x { 1 if true => {}, _ => {} } }",
      b"match guards are rejected"),
-    ("direct_arm_assignment",
-     'fn main() { let x:i32 = 1; let mut y:i32 = 0; match x { 1 => { y += 1; }, _ => {} } println!("{}", y); }',
-     b"expected ';' after expression statement"),
+    ("arm_assignment_tail",
+     'fn main() { let x:i32 = 1; let mut y:i32 = 0; match x { 1 => { y += 1 }, _ => {} } println!("{}", y); }',
+     b"expected ';'"),
 )
 
 

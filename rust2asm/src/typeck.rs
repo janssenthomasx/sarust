@@ -509,8 +509,18 @@ fn check_compat(actual: &Ty, expected: &Ty) -> Result<(), String> {
     }
 }
 
+struct LocalType {
+    ty: Ty,
+    mutable: bool,
+    // A parameter or binding introduced with a value. The match-arm
+    // slice deliberately does not infer definite initialization.
+    initialized: bool,
+}
+
 pub(crate) struct TyCk<'a> {
-    scopes: Vec<HashMap<String, Ty>>,
+    // Keep the mutability of the exact lexical binding. Only the
+    // direct scalar match-assignment slice requires this extra proof.
+    scopes: Vec<HashMap<String, LocalType>>,
     /// Cluster 4: locals currently known to hold the integer 0, per
     /// scope (parallel to `scopes`): `true` means known-zero, `false`
     /// means known-not-zero (a shadowed or reassigned binding).
@@ -541,23 +551,27 @@ impl<'a> TyCk<'a> {
                 .unwrap_or(Ty::Unit),
         };
         for p in &f.params {
-            ck.declare(p.name.clone(), parse_ty_str(&p.ty, cur, cx));
+            ck.declare_binding(p.name.clone(), parse_ty_str(&p.ty, cur, cx), p.mutable, true);
         }
         ck
     }
 
     fn declare(&mut self, name: String, ty: Ty) {
+        self.declare_binding(name, ty, false, true);
+    }
+
+    fn declare_binding(&mut self, name: String, ty: Ty, mutable: bool, initialized: bool) {
         if let Some(top) = self.scopes.last_mut() {
-            top.insert(name, ty);
+            top.insert(name, LocalType { ty, mutable, initialized });
         }
     }
 
+    fn binding(&self, name: &str) -> Option<&LocalType> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
     fn lookup(&self, name: &str) -> Ty {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|s| s.get(name).cloned())
-            .unwrap_or(Ty::Unknown)
+        self.binding(name).map_or(Ty::Unknown, |local| local.ty.clone())
     }
 
     fn push_scope(&mut self) {
@@ -1376,6 +1390,20 @@ impl<'a> TyCk<'a> {
         check_compat(actual, expected).map_err(|m| self.err(m))
     }
 
+    fn check_scalar_comparison(
+        &self, left: &Expr, right: &Expr, l: &Ty, r: &Ty,
+    ) -> RsaResult<()> {
+        if matches!(l, Ty::IntLit { .. }) && matches!(r, Ty::IntLit { .. }) {
+            self.check_scalar_operand(left, l, &Ty::Int("i32"))?;
+            self.check_scalar_operand(right, r, &Ty::Int("i32"))?;
+        }
+        if matches!(l, Ty::IntLit { .. }) {
+            self.check_scalar_operand(left, l, r)
+        } else {
+            self.check_scalar_operand(right, r, l)
+        }
+    }
+
     fn check_scalar_if_condition(&self, cond: &Expr) -> RsaResult<()> {
         if let Expr::Binary(op, left, right) = cond {
             if !matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") {
@@ -1385,15 +1413,7 @@ impl<'a> TyCk<'a> {
             }
             let l = self.scalar_if_operand(left)?;
             let r = self.scalar_if_operand(right)?;
-            if matches!(l, Ty::IntLit { .. }) && matches!(r, Ty::IntLit { .. }) {
-                self.check_scalar_operand(left, &l, &Ty::Int("i32"))?;
-                self.check_scalar_operand(right, &r, &Ty::Int("i32"))?;
-            }
-            if matches!(l, Ty::IntLit { .. }) {
-                self.check_scalar_operand(left, &l, &r)
-            } else {
-                self.check_scalar_operand(right, &r, &l)
-            }
+            self.check_scalar_comparison(left, right, &l, &r)
         } else {
             let ty = self.scalar_if_operand(cond)?;
             self.check_scalar_operand(cond, &ty, &Ty::Bool)
@@ -1445,6 +1465,79 @@ impl<'a> TyCk<'a> {
             self.check_scalar_operand(value, &actual, expected)?;
         }
         Ok(())
+    }
+
+    fn is_match_assignment_scalar(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Bool => self.cx.is_source_scalar(self.cur, "bool"),
+            Ty::Int(name @ ("i32" | "i64" | "u32")) => self.cx.is_source_scalar(self.cur, name),
+            _ => false,
+        }
+    }
+
+    fn match_assignment_atom(&self, expr: &Expr) -> RsaResult<Ty> {
+        match expr {
+            Expr::Path(name) if name != "_" && !name.contains("::") => {
+                if let Some(local) = self.binding(name) {
+                    if local.initialized && self.is_match_assignment_scalar(&local.ty) {
+                        return Ok(local.ty.clone());
+                    }
+                }
+                return Err(self.err(format!("`{name}` is not a proven scalar local with an initial value in this match arm")));
+            }
+            Expr::Bool(_) => return Ok(Ty::Bool),
+            _ => {}
+        }
+        if scalar_int_literal(expr).is_some() {
+            let n = scalar_int_literal_value(expr)
+                .ok_or_else(|| self.err("invalid integer match assignment literal".into()))?;
+            if n < -(i64::MAX as i128) || n > i64::MAX as i128 {
+                return Err(self.err(
+                    "integer match assignment literal exceeds the target's signed literal magnitude".into(),
+                ));
+            }
+            let ty = self.infer(expr);
+            if matches!(ty, Ty::IntLit { value: Some(_) }) || self.is_match_assignment_scalar(&ty) {
+                return Ok(ty);
+            }
+        }
+        Err(self.err("integer match arm assignments need pure scalar operands (literals or proven locals)".into()))
+    }
+
+    fn check_match_assignment(&self, target: &AssignTarget, value: &Expr) -> RsaResult<()> {
+        let AssignTarget::Path(name) = target else {
+            return Err(self.err("integer match arm assignments need a bare local target".into()));
+        };
+        let local = self.binding(name)
+            .filter(|local| local.initialized && self.is_match_assignment_scalar(&local.ty))
+            .ok_or_else(|| self.err(format!(
+                "assignment target `{name}` is not a proven scalar local with an initial value"
+            )))?;
+        let expected = &local.ty;
+        if !local.mutable {
+            return Err(self.err(format!("cannot assign to immutable local `{name}` (rustc E0384)")));
+        }
+        if let Expr::Binary(op, left, right) = value {
+            let l = self.match_assignment_atom(left)?;
+            let r = self.match_assignment_atom(right)?;
+            match op.as_str() {
+                "+" if matches!(expected, Ty::Int(_)) => {
+                    self.check_scalar_operand(left, &l, expected)?;
+                    self.check_scalar_operand(right, &r, expected)
+                }
+                "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                    check_compat(&Ty::Bool, expected).map_err(|m| self.err(m))?;
+                    if matches!((&l, &r), (Ty::Bool, Ty::Bool)) && !matches!(op.as_str(), "==" | "!=") {
+                        return Err(self.err("integer match arm assignment comparisons of bool support `==` or `!=`".into()));
+                    }
+                    self.check_scalar_comparison(left, right, &l, &r)
+                }
+                _ => Err(self.err("integer match arm assignments need a scalar atom, addition or comparison".into())),
+            }
+        } else {
+            let ty = self.match_assignment_atom(value)?;
+            self.check_scalar_operand(value, &ty, expected)
+        }
     }
 
     /// `let` with no annotation whose initializer is an integer
@@ -1512,13 +1605,17 @@ impl<'a> TyCk<'a> {
     }
 
     fn walk_stmts(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
+        self.walk_stmt_list(stmts, false)
+    }
+
+    fn walk_stmt_list(&mut self, stmts: &[Stmt], integer_statement_arm: bool) -> RsaResult<()> {
         for s in stmts {
             match s {
                 Stmt::Let {
                     name,
                     ty,
                     init,
-                    ..
+                    mutable,
                 } => {
                     // The initializer refers to the outer binding of
                     // the same name (shadowing), so it is walked
@@ -1535,11 +1632,11 @@ impl<'a> TyCk<'a> {
                                 } else {
                                     self.check_against(e, &ann)?;
                                 }
-                                self.declare(name.clone(), ann);
+                                self.declare_binding(name.clone(), ann, *mutable, true);
                             }
                             None => {
                                 self.check_unannotated_lit(e)?;
-                                self.declare(name.clone(), self.infer(e));
+                                self.declare_binding(name.clone(), self.infer(e), *mutable, true);
                             }
                         }
                         // Cluster 4: record whether this binding
@@ -1552,10 +1649,10 @@ impl<'a> TyCk<'a> {
                         let z = self.is_const_zero(e);
                         self.set_zero(name, z);
                     } else if let Some(t) = ty {
-                        self.declare(name.clone(), parse_ty_str(t, self.cur, self.cx));
+                        self.declare_binding(name.clone(), parse_ty_str(t, self.cur, self.cx), *mutable, false);
                         self.set_zero(name, false);
                     } else {
-                        self.declare(name.clone(), Ty::Unknown);
+                        self.declare_binding(name.clone(), Ty::Unknown, *mutable, false);
                         self.set_zero(name, false);
                     }
                 }
@@ -1573,6 +1670,9 @@ impl<'a> TyCk<'a> {
                 }
                 Stmt::Expr(e) => self.walk_expr(e)?,
                 Stmt::Assign { target, value } => {
+                    if integer_statement_arm {
+                        self.check_match_assignment(target, value)?;
+                    }
                     self.walk_expr(value)?;
                     self.walk_target(target)?;
                     if let AssignTarget::Path(n) = target {
@@ -1919,6 +2019,7 @@ impl<'a> TyCk<'a> {
     ) -> RsaResult<()> {
         self.walk_expr(scrutinee)?;
         let st = self.infer(scrutinee);
+        let integer_match = has_i32_match_patterns(arms);
         // Cluster 4: each arm starts from the same zero
         // facts, and only facts true at the end of EVERY
         // arm survive (exactly one arm runs).
@@ -1951,7 +2052,7 @@ impl<'a> TyCk<'a> {
                     }
                 }
             }
-            self.walk_stmts(&arm.stmts)?;
+            self.walk_stmt_list(&arm.stmts, integer_match && !value_match)?;
             if let Some(t) = &arm.tail {
                 self.walk_expr(t)?;
             }
@@ -1964,7 +2065,7 @@ impl<'a> TyCk<'a> {
         if let Some(m) = merged {
             self.zero = m;
         }
-        if has_i32_match_patterns(arms) {
+        if integer_match {
             self.check_i32_match(scrutinee, arms, value_match)
         } else {
             self.check_exhaustive(&st, arms)
