@@ -240,7 +240,7 @@ fn collect_inline_modules(out: &mut Vec<LoadedModule>, path: Vec<String>, items:
 /// and probe2/q_wrappers.sla. Emitted by `emit_sla_crate` when
 /// the scan flags them (see `uses_fmt_*`); SLA accepts unused fns.
 
-const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill: i32, align: i32) -> String {
+const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill: i32, align: i32, sign_aware_zero: bool) -> String {
     if width == 0 { return format("{}", s); };
     let bytes = str_len(s);
     let n: u64 = 0;
@@ -268,15 +268,17 @@ const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill:
             rpad = total - lpad;
         };
     };
-    if fill == 48 && n > 0 && str_byte_at(s, 0) == 45 {
-        let rest = str_slice(s, 1, bytes);
-        let zeros = format("");
-        let i: u64 = 0;
-        while i < total {
-            zeros = format("{}0", zeros);
-            i = i + 1;
-        }
-        return format("-{}{}", zeros, rest);
+    if sign_aware_zero && n > 0 {
+        if str_byte_at(s, 0) == 45 {
+            let rest = str_slice(s, 1, bytes);
+            let zeros = format("");
+            let i: u64 = 0;
+            while i < total {
+                zeros = format("{}0", zeros);
+                i = i + 1;
+            }
+            return format("-{}{}", zeros, rest);
+        };
     };
     let l = format("");
     let i: u64 = 0;
@@ -293,7 +295,7 @@ const FMT_PAD_STR_HELPER: &str = r#"fn rsa_fmt_pad_str(s: Str, width: u64, fill:
     return format("{}{}{}", l, s, r);
 }"#;
 
-const FMT_INT_BASE_HELPER: &str = r#"fn rsa_fmt_int_base(v: i64, base: i64, digits: i64, upper: bool, width: u64, fill: i32, align: i32) -> String {
+const FMT_INT_BASE_HELPER: &str = r#"fn rsa_fmt_int_base(v: i64, base: i64, digits: i64, upper: bool, width: u64, fill: i32, align: i32, sign_aware_zero: bool) -> String {
     let acc = format("");
     let neg = v < 0;
     let signed10 = neg && (base == 10);
@@ -325,7 +327,7 @@ const FMT_INT_BASE_HELPER: &str = r#"fn rsa_fmt_int_base(v: i64, base: i64, digi
         };
     };
     let view = Str { ptr: STR_PTR(STRING_BUF_AS_STR(acc)) as u64, len: STR_LEN(STRING_BUF_AS_STR(acc)) };
-    return rsa_fmt_pad_str(view, width, fill, align);
+    return rsa_fmt_pad_str(view, width, fill, align, sign_aware_zero);
 }"#;
 
 const FMT_DEBUG_STR_HELPER: &str = r#"fn rsa_debug_str(s: Str) -> String {
@@ -360,7 +362,7 @@ const FMT_DEBUG_STR_HELPER: &str = r#"fn rsa_debug_str(s: Str) -> String {
                                 out = format("{}{}", out, str_from_rune(48));
                             } else {
                                 if r < 32 || r == 127 || (r >= 128 && r <= 159) {
-                                    let hex = rsa_fmt_int_base(r, 16, 0, false, 0, 32, 1);
+                                    let hex = rsa_fmt_int_base(r, 16, 0, false, 0, 32, 1, false);
                                     out = format("{}{}", out, str_from_rune(92));
                                     out = format("{}{}", out, str_from_rune(117));
                                     out = format("{}{}", out, str_from_rune(123));
@@ -383,7 +385,7 @@ const FMT_DEBUG_STR_HELPER: &str = r#"fn rsa_debug_str(s: Str) -> String {
 
 const FMT_PAD_STRING_HELPER: &str = r#"fn rsa_fmt_pad_string(s: String, width: u64, fill: i32, align: i32) -> String {
     let view = Str { ptr: STR_PTR(STRING_BUF_AS_STR(s)) as u64, len: STR_LEN(STRING_BUF_AS_STR(s)) };
-    return rsa_fmt_pad_str(view, width, fill, align);
+    return rsa_fmt_pad_str(view, width, fill, align, false);
 }"#;
 
 const FMT_DEBUG_STRING_HELPER: &str = r#"fn rsa_debug_string(s: String) -> String {
@@ -11866,10 +11868,9 @@ fn parse_fmt_spec(s: &str, fname: &str) -> RsaResult<FmtSpec> {
             "in fn '{fname}': format alternate form '#' is not in the v1 slice (registered gap)"
         )));
     }
-    // The `0` flag only sets the flag: numbers resolve it to a
-    // `0` fill (unless an explicit fill was given); strings ignore
-    // it entirely (probed: `{:05}` on "ab" gives "ab   "). The
-    // fill / align resolution lives in `fmt_pad_params`.
+    // An explicit fill character and the numeric sign-aware `0` flag
+    // are distinct. The flag overrides fill/alignment for numbers;
+    // strings ignore it. Resolve that type-dependent rule below.
     if i < ch.len() && ch[i] == '0' {
         spec.zero_pad = true;
         i += 1;
@@ -12225,22 +12226,16 @@ fn fmt_int_arg(arg: Expr) -> Expr {
     Expr::Cast(Box::new(arg), "i64".to_string())
 }
 
-/// Resolve a spec's (width, fill, align) for the helpers.
-/// `default_align`: 1 (right) for numbers, 0 (left) for strings.
-/// The `0` flag resolves to a `0` fill only for numbers (and only
-/// when no explicit fill was given); for strings Rust ignores the
-/// flag entirely (probed: `{:05}` on "ab" gives "ab   ").
-fn fmt_pad_params(spec: &FmtSpec, for_number: bool) -> (u64, i32, i32) {
+/// Resolve (width, fill, align, sign-aware zero) for the helpers. An
+/// explicit `0` fill is just another character, even on negative numbers.
+/// The independent numeric `0` flag overrides both fill and alignment;
+/// only it may put zeros after a sign. Text ignores the numeric flag.
+fn fmt_pad_params(spec: &FmtSpec, for_number: bool) -> (u64, i32, i32, bool) {
     let width = spec.width.unwrap_or(0);
-    if for_number {
-        let fill = if spec.zero_pad && !spec.fill_set {
-            48
-        } else {
-            spec.fill
-        };
-        (width, fill, spec.align.unwrap_or(1))
+    if for_number && spec.zero_pad {
+        (width, b'0' as i32, 1, true)
     } else {
-        (width, spec.fill, spec.align.unwrap_or(0))
+        (width, spec.fill, spec.align.unwrap_or(if for_number { 1 } else { 0 }), false)
     }
 }
 
@@ -12746,7 +12741,7 @@ fn rewrite_hole(
     if spec.debug {
         let dbg = fmt_debug_expr(arg, &t, fname)?;
         if spec.width.is_some() {
-            let (w, fill, align) = fmt_pad_params(spec, false);
+            let (w, fill, align, _) = fmt_pad_params(spec, false);
             return Ok(fmt_call(
                 "rsa_fmt_pad_string",
                 vec![
@@ -12773,7 +12768,7 @@ fn rewrite_hole(
             8 => ((bits + 2) / 3) as i64,
             _ => unreachable!(),
         };
-        let (w, fill, align) = fmt_pad_params(spec, true);
+        let (w, fill, align, sign_aware_zero) = fmt_pad_params(spec, true);
         return Ok(fmt_call(
             "rsa_fmt_int_base",
             vec![
@@ -12784,12 +12779,13 @@ fn rewrite_hole(
                 Expr::Int(w.to_string()),
                 Expr::Int(fill.to_string()),
                 Expr::Int(align.to_string()),
+                Expr::Bool(sign_aware_zero),
             ],
         ));
     }
     // Width / fill / align with no radix and no debug.
     if int_ty_info(&t).is_some() {
-        let (w, fill, align) = fmt_pad_params(spec, true);
+        let (w, fill, align, sign_aware_zero) = fmt_pad_params(spec, true);
         return Ok(fmt_call(
             "rsa_fmt_int_base",
             vec![
@@ -12800,11 +12796,12 @@ fn rewrite_hole(
                 Expr::Int(w.to_string()),
                 Expr::Int(fill.to_string()),
                 Expr::Int(align.to_string()),
+                Expr::Bool(sign_aware_zero),
             ],
         ));
     }
     if ty_is_str_like(&t) || t == "bool" || t == "char" {
-        let (w, fill, align) = fmt_pad_params(spec, false);
+        let (w, fill, align, _) = fmt_pad_params(spec, false);
         // Cluster 8 (muse 44846): a char pads like a string, after
         // the `str_from_rune` rendering (see the plain branch).
         let arg = if t == "char" {
@@ -13822,8 +13819,9 @@ fn lower_expr(
                     || p.starts_with("rsa_rem_raw") =>
             {
                 let want = match p.as_str() {
-                    "rsa_fmt_int_base" => 7,
-                    "rsa_fmt_pad_str" | "rsa_fmt_pad_string" => 4,
+                    "rsa_fmt_int_base" => 8,
+                    "rsa_fmt_pad_str" => 5,
+                    "rsa_fmt_pad_string" => 4,
                     "rsa_debug_str" | "rsa_debug_string" => 1,
                     "str_from_rune" => 1,
                     _ if p.starts_with("rsa_div_raw") || p.starts_with("rsa_rem_raw") => 2,
@@ -15091,27 +15089,27 @@ mod tests {
         );
         assert!(sla.contains("fn rsa_fmt_int_base"), "{sla}");
         assert!(
-            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, false, 0, 32, 1)"),
+            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, false, 0, 32, 1, false)"),
             "{sla}"
         );
         assert!(
-            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, true, 0, 32, 1)"),
+            sla.contains("rsa_fmt_int_base((255 as i64), 16, 8, true, 0, 32, 1, false)"),
             "{sla}"
         );
         assert!(
-            sla.contains("rsa_fmt_int_base((5 as i64), 2, 32, false, 0, 32, 1)"),
+            sla.contains("rsa_fmt_int_base((5 as i64), 2, 32, false, 0, 32, 1, false)"),
             "{sla}"
         );
         assert!(
-            sla.contains("rsa_fmt_int_base((42 as i64), 10, 0, false, 5, 32, 1)"),
+            sla.contains("rsa_fmt_int_base((42 as i64), 10, 0, false, 5, 32, 1, false)"),
             "{sla}"
         );
         assert!(
-            sla.contains("rsa_fmt_int_base((7 as i64), 10, 0, false, 3, 32, 0)"),
+            sla.contains("rsa_fmt_int_base((7 as i64), 10, 0, false, 3, 32, 0, false)"),
             "{sla}"
         );
         assert!(
-            sla.contains("rsa_fmt_int_base((13 as i64), 10, 0, false, 5, 48, 1)"),
+            sla.contains("rsa_fmt_int_base((13 as i64), 10, 0, false, 5, 48, 1, true)"),
             "{sla}"
         );
     }

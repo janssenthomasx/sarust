@@ -155,3 +155,16 @@ disjoint locals/fields, a loop-local borrow, and sequential call arguments.
 Every case must compile and run through both check/build stages, with exact
 exit status, stdout and stderr against rustc. No refusal is counted as a
 pass. This is bounded positive coverage, not a general borrow-check proof.
+
+## Explicit zero fill and sign-aware numeric padding
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_format_padding.py --out /path/to/new-results
+
+In the supported numeric Display/radix paths, `{:05}` is the independent
+sign-aware zero flag, while `{:0>5}` is a right-aligned explicit fill
+character. The numeric flag overrides explicit alignment and fill; text
+ignores the flag and still respects its explicit fill character. The gate
+compares raw native results against rustc and does not waive failures in
+SLA check/build. In particular, a Zig SLA codegen failure of advanced
+formatting helpers is a separate target blocker, not a native pass.

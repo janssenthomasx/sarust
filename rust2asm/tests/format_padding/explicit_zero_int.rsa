@@ -1,0 +1,4 @@
+fn main() {
+    let value: i32 = -12;
+    println!("[{:0>5}] [{:0<5}] [{:0^7}]", value, value, value);
+}
