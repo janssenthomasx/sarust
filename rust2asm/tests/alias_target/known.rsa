@@ -1,0 +1,32 @@
+type Forward = Count;
+type Count = i32;
+type WideButUnused = i128;
+type FloatButUnused = f32;
+type Text = String;
+type Maybe = Option<i32>;
+type Unit = ();
+type CompositePath = std::cmp::Ordering;
+
+struct Shape { flag: bool }
+type Local = Shape;
+type RootShape = crate::Shape;
+
+mod child {
+    pub(crate) struct Tag { number: i32 }
+    type Own = self::Tag;
+    type Forward = self::Size;
+    type Size = i64;
+    type Root = crate::Count;
+
+    pub(crate) fn next(number: i64) -> i64 { number + 1 }
+}
+
+use crate::child::Tag as ImportedTag;
+type Imported = ImportedTag;
+type ViaRootImport = crate::ImportedTag;
+
+fn main() {
+    let annotated: Forward = 20;
+    let inferred = annotated + 1;
+    println!("{} {}", inferred, child::next(4294967296));
+}

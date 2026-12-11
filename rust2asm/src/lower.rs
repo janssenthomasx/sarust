@@ -2278,6 +2278,7 @@ impl Cx {
                 )));
             }
         }
+        cx.check_direct_alias_targets(krate)?;
         cx.register_derived_defaults(krate)?;
         Ok(cx)
     }
@@ -2377,6 +2378,65 @@ impl Cx {
         self.type_aliases.get(&(module.to_vec(), name.to_string()))
     }
 
+    /// Alias declarations are erased by the emitter. An unknown target
+    /// must not disappear merely because nothing refers to the alias.
+    /// Only resolve whole direct names here, after imports have settled;
+    /// this is not a general type-shape or SLA representability check.
+    fn check_direct_alias_targets(&self, krate: &Crate) -> RsaResult<()> {
+        let root = krate.modules.iter().find(|m| m.path.is_empty());
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::TypeAlias { name, target, .. } = item else {
+                    continue;
+                };
+                // parse_type records a token-separated spelling. Do not
+                // strip spaces and accidentally turn separate tokens into
+                // a single name, or inspect inside compound types.
+                let mut toks = target.split_whitespace();
+                let Some(first) = toks.next() else { continue };
+                let (scope, leaf) = match (toks.next(), toks.next(), toks.next()) {
+                    (None, None, None) => (None, first),
+                    (Some("::"), Some(leaf), None) if matches!(first, "self" | "crate") => {
+                        (Some(first), leaf)
+                    }
+                    _ => continue,
+                };
+                if !is_plain_type_name(leaf) {
+                    continue;
+                }
+                let definition = if scope == Some("crate") {
+                    let Some(root) = root else { continue };
+                    root
+                } else {
+                    module
+                };
+                if (scope.is_none()
+                    && (is_ambient_rust_2021_name(leaf) || self.packages.contains_key(leaf)))
+                    || self.type_alias(&definition.path, leaf).is_some()
+                    || ignored_rsa_std_binding(definition, leaf)
+                {
+                    continue;
+                }
+                let resolution = match scope {
+                    Some(scope) => self.resolve_segments(&module.path, &[scope, leaf]),
+                    None => self.resolve_segments(&module.path, &[leaf]),
+                };
+                // `Retry` here refers to a miss in a now-complete
+                // namespace. Found items, privacy/shape diagnostics,
+                // and external type semantics are other checks' concern.
+                if matches!(resolution, Err(SegFail::Retry)) {
+                    let alias = module.path.iter().map(String::as_str).chain([name.as_str()]);
+                    let alias = std::iter::once("crate").chain(alias).collect::<Vec<_>>().join("::");
+                    return Err(RsaError::lower(format!(
+                        "in type alias `{alias}`: cannot find type `{}` (rustc E0425)",
+                        norm_ty(target)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Prove that a syntactic tail can use the existing scalar return
     /// path. Resolve at the declaration site before monomorphization;
     /// mapping a nominal type or `char` to a scalar in SLA is not proof
@@ -2466,14 +2526,7 @@ impl Cx {
     fn has_other_source_type_binding(&self, module: &LoadedModule, name: &str) -> bool {
         // `rsa_std` imports are omitted by the source namespace walk;
         // a colliding spelling cannot prove a prelude or primitive type.
-        let ignored_import = module.items.iter().any(|item| {
-            let Item::Use { path, alias, .. } = item else {
-                return false;
-            };
-            path.split("::").next() == Some("rsa_std")
-                && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name)
-        });
-        ignored_import || match self.resolve_segments(&module.path, &[name]) {
+        ignored_rsa_std_binding(module, name) || match self.resolve_segments(&module.path, &[name]) {
             Ok(SegTarget::Item(m, n)) => self.items[&(m, n)].kind != Kind::Fn,
             Ok(SegTarget::External(_)) | Err(SegFail::Retry) => false,
             Ok(SegTarget::Module(_) | SegTarget::PkgModule(..)) | Err(SegFail::Hard(_)) => true,
@@ -4081,6 +4134,46 @@ impl Cx {
 /// with spaces (`Option < i32 >`), lowering works on the compact form.
 pub(crate) fn norm_ty(ty: &str) -> String {
     ty.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn is_plain_type_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(s, "_" | "Self" | "self" | "super" | "crate")
+}
+
+/// Names supplied outside the in-crate resolver by primitives or the
+/// Rust 2021 prelude. Their validity as concrete aliases is deliberately
+/// not decided here (e.g. a bare trait or incomplete generic).
+/// See https://doc.rust-lang.org/std/prelude/v1/index.html and
+/// https://doc.rust-lang.org/core/prelude/rust_2021/index.html.
+fn is_ambient_rust_2021_name(name: &str) -> bool {
+    matches!(
+        name,
+        "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128"
+            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            | "Box" | "String" | "Vec" | "Option" | "Result"
+            | "Clone" | "Copy" | "Debug" | "Default" | "Hash"
+            | "Eq" | "Ord" | "PartialEq" | "PartialOrd"
+            | "Send" | "Sized" | "Sync" | "Unpin" | "Drop"
+            | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"
+            | "AsMut" | "AsRef" | "From" | "Into" | "TryFrom" | "TryInto"
+            | "ToOwned" | "ToString" | "DoubleEndedIterator" | "ExactSizeIterator"
+            | "Extend" | "Iterator" | "IntoIterator" | "FromIterator"
+            | "std" | "core" | "alloc"
+    )
+}
+
+fn ignored_rsa_std_binding(module: &LoadedModule, name: &str) -> bool {
+    module.items.iter().any(|item| {
+        let Item::Use { path, alias, .. } = item else {
+            return false;
+        };
+        path.split("::").next() == Some("rsa_std")
+            && alias.as_deref().or_else(|| path.rsplit("::").next()) == Some(name)
+    })
 }
 
 /// Split `Base<Arg, ...>` into (base, args) on top-level commas;

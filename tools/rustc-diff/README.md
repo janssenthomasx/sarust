@@ -118,3 +118,16 @@ scope. A resolved ordinary function still wins; no derived call is substituted
 when an inherent `impl` is present (inherent lowering remains unsupported).
 The gate distinguishes byte-exact native execution, invalid source, and
 deliberate subset refusals.
+
+## Missing direct alias targets
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_alias_target.py --out /path/to/new-results
+
+The frontend diagnoses a definitely missing name in a module declaration
+`type Alias = Name;`, `self::Name`, or `crate::Name`, even when the alias
+is unused. The check runs after import resolution and before SLA emission;
+parse-only success is not type validation. Bound, prelude, and SDK names are
+not required to have an SLA representation just to declare an unused alias.
+Compound type shapes, longer paths, alias cycles, kind/visibility rules, and
+other expression/annotation sites are not expanded by this check.

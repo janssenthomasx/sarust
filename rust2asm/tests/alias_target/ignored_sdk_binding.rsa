@@ -1,0 +1,14 @@
+// Rust sees this local module; RSA deliberately treats this import spelling
+// as an SDK import and does not enter its binding in the source table.
+mod rsa_std {
+    pub(crate) struct ExternalShape { number: i32 }
+}
+
+use rsa_std::ExternalShape as ExternalBinding;
+type Name = ExternalBinding;
+type SelfName = self::ExternalBinding;
+type RootName = crate::ExternalBinding;
+
+fn main() {
+    println!("preserved {}", 7);
+}
