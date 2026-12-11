@@ -840,6 +840,7 @@ impl Parser {
         // Some checked scalar slices rely on the written primitive or
         // Option. A generic parameter can shadow it before instantiation.
         let previous = std::mem::replace(&mut self.non_generic_function, generics.is_empty());
+        let body_start = self.pos;
         let block = self.parse_statement_block(tail);
         self.non_generic_function = previous;
         let block = block?;
@@ -855,6 +856,11 @@ impl Parser {
                         !matches!(&t.tok, Tok::Punct(p) if p == "::" || p == "#")
                     })
             });
+        let has_qualified_println = self.toks[body_start..self.pos].windows(3).any(|tokens| {
+            matches!(&tokens[0].tok, Tok::Punct(p) if p == "::")
+                && matches!(&tokens[1].tok, Tok::Ident(p) if p == "println")
+                && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
+        });
         Ok(FnItem {
             name,
             vis,
@@ -866,6 +872,7 @@ impl Parser {
             has_implicit_tail: block.has_tail,
             has_unit_call_tail: block.has_unit_call_tail,
             closed_dead_tail,
+            has_qualified_println,
         })
     }
 

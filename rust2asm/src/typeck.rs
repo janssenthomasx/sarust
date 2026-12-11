@@ -90,7 +90,7 @@ use crate::ast::{
     AssignTarget, Expr, FnItem, IfLetKind, MatchArm, Pattern, ScalarIfInit, Stmt, SCALAR_LITERAL_ARRAY_READ,
 };
 use crate::error::{RsaError, RsaResult};
-use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx, LocalItemCall};
+use crate::lower::{expand_alias_ty, norm_ty, ordinary_unit_tail_call_path, split_generic, Cx, FixedLocalArray, LocalItemCall};
 use std::collections::{HashMap, HashSet};
 
 /// Types the checker distinguishes. `Unknown` = unresolvable: never
@@ -543,6 +543,7 @@ pub(crate) struct TyCk<'a> {
     ret_ty: Ty,
     declared_ret: Option<String>,
     local_item_call: Option<&'a LocalItemCall>,
+    fixed_local_array: Option<&'a FixedLocalArray>,
 }
 
 impl<'a> TyCk<'a> {
@@ -560,6 +561,7 @@ impl<'a> TyCk<'a> {
                 .unwrap_or(Ty::Unit),
             declared_ret: f.ret.clone(),
             local_item_call: cx.local_item_call(cur, &f.name),
+            fixed_local_array: cx.fixed_local_array(cur, &f.name),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -1984,6 +1986,15 @@ impl<'a> TyCk<'a> {
                     // The initializer refers to the outer binding of
                     // the same name (shadowing), so it is walked
                     // before the new binding is declared.
+                    if let Some(array) = self.fixed_local_array.filter(|array| &array.name == name) {
+                        // The legacy Array inference uses only the first
+                        // element type. Both source elements must be
+                        // proved independently in the declaration scope.
+                        let elements = array.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
+                        for element in elements {
+                            self.check_scalar_block_value(element, &Ty::Int("i32"))?;
+                        }
+                    }
                     if let Some(e) = init {
                         if matches!(e, Expr::BuiltinPrint { name, .. } if name == SCALAR_LITERAL_ARRAY_READ)
                             && (self.binding(name).is_some() || !self.cx.is_scalar_pair_binding(self.cur, name))
@@ -2140,6 +2151,9 @@ impl<'a> TyCk<'a> {
 
     fn walk_target(&mut self, t: &AssignTarget) -> RsaResult<()> {
         match t {
+            AssignTarget::Path(name) if self.fixed_local_array.is_some_and(|array| array.forbids_write(name)) => {
+                Err(self.err(format!("fixed local array or protected storage `{name}` may not be assigned")))
+            }
             AssignTarget::Path(name) if self.local_item_call.is_some_and(|call| call.forbids_write(name)) => {
                 // The name-use walker counts reads, not bare write
                 // targets. This additional source check applies only

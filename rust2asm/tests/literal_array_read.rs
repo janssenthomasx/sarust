@@ -79,7 +79,7 @@ fn wrong_index_and_unselected_types_remain_source_errors() {
 fn array_abi_and_general_result_shadowing_stay_outside_this_slice() {
     for (source, reason) in [
         (
-            r#"fn main() { let values:[i32; 2] = [4, 9]; println!("{}", values[1]); }"#,
+            r#"fn main() { let values:[i32; 3] = [4, 9, 12]; println!("{}", values[1]); }"#,
             "has no SLA mapping",
         ),
         (

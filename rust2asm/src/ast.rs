@@ -293,6 +293,9 @@ pub struct FnItem {
     /// Source-only proof of a closed literal suffix after a top-level
     /// bare return. Never removes statements from the checked tree.
     pub(crate) closed_dead_tail: bool,
+    /// The builtin print AST stores only the final macro path segment.
+    /// Checked fixed local arrays must not enable a qualified lookalike.
+    pub(crate) has_qualified_println: bool,
 }
 
 pub(crate) fn source_unit_return(ret: Option<&str>) -> bool {

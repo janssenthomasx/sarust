@@ -631,3 +631,26 @@ be called more than once, or be a written function-pointer type.
 Other expressions using the alias, a missing call semicolon, trailing
 statements, the entry point as callee, direct self aliases, and generic
 or other ABI signatures remain outside this rule.
+
+## One closed immutable fixed local array
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_fixed_local_array.py --out /path/to/new-results
+
+A non-generic unit function can declare one fresh immutable local as
+`let values: [i32; 2] = [first(), second()];`, with directly written,
+unshadowed `i32`. Each element is checked at the source declaration and
+evaluates there once, left to right, even if only one element is used.
+Reading `values[0]` or `values[1]` later reads the stored scalar, without
+evaluating either initializer again. The exact `usize` index suffix is
+optional. The read can be a direct positional argument of an ordinary
+unqualified `println!` statement or the complete initializer of an
+explicitly typed immutable `i32` local, in the same statement list.
+
+The original initialization and reads are checked as source expressions.
+Lowering emits two hygienic scalar locals, no target array storage, and
+no unchecked index operation. Whole-array values or escapes, borrowing,
+mutation, unproved name shadowing, nested or computed read positions,
+dynamic indices, inferred array types, multiple array bindings and other array
+lengths or element types are not added. Existing formatting limits
+remain separate from these array restrictions.

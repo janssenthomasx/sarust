@@ -462,6 +462,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     let mut cx0 = Cx::build(krate)?;
     cx0.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
     let local_item_calls = cx0.prove_local_item_calls(krate)?;
+    let fixed_local_arrays = cx0.prove_fixed_local_arrays(krate)?;
     let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
@@ -490,6 +491,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // non-generic scalar-parameter function after monomorphization.
     cx.source_scalar_unit_tail_fns = cx0.source_scalar_unit_tail_fns;
     cx.local_item_calls = local_item_calls;
+    cx.fixed_local_arrays = fixed_local_arrays;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
         for item in &m.items {
@@ -2006,6 +2008,119 @@ impl LocalItemCall {
     }
 }
 
+/// A closed local array use, not a target array representation. Only
+/// the two i32 elements are stored, in their original declaration scope.
+pub(crate) struct FixedLocalArray {
+    pub(crate) name: String,
+    slots: [String; 2],
+}
+
+fn fixed_array_initializer<'a>(mutable: bool, ty: Option<&str>, init: Option<&'a Expr>) -> Option<&'a [Expr]> {
+    if mutable || !ty.is_some_and(|ty| ty.split_whitespace().eq(["[", "i32", ";", "2", "]"])) {
+        return None;
+    }
+    let Some(Expr::Array(elements)) = init else { return None };
+    (elements.len() == 2).then_some(elements)
+}
+
+impl FixedLocalArray {
+    pub(crate) fn initialized_elements<'a>(
+        &self, mutable: bool, ty: Option<&str>, init: Option<&'a Expr>,
+    ) -> RsaResult<&'a [Expr]> {
+        fixed_array_initializer(mutable, ty, init)
+            .ok_or_else(|| RsaError::lower("checked fixed local array lost its two scalar initializers"))
+    }
+
+    pub(crate) fn forbids_write(&self, name: &str) -> bool {
+        name == self.name || self.slots.iter().any(|slot| slot == name)
+    }
+
+    fn index(&self, expr: &Expr) -> Option<usize> {
+        let Expr::Index { recv, idx } = expr else { return None };
+        if !matches!(recv.as_ref(), Expr::Path(n) if n == &self.name) {
+            return None;
+        }
+        self.index_literal(idx)
+    }
+
+    fn index_literal(&self, idx: &Expr) -> Option<usize> {
+        match idx {
+            Expr::Int(s) if matches!(s.as_str(), "0" | "0usize") => Some(0),
+            Expr::Int(s) if matches!(s.as_str(), "1" | "1usize") => Some(1),
+            _ => None,
+        }
+    }
+
+    fn verify_use_closure(&self, f: &FnItem, formatted: bool) -> RsaResult<()> {
+        let err = |reason: &str| RsaError::lower(format!("fixed local array `{}` {reason}", self.name));
+        let mut declarations = f.body.iter().enumerate().filter(|(_, st)| {
+            matches!(st, Stmt::Let { name, .. } if name == &self.name)
+        });
+        let Some((start, Stmt::Let { mutable, ty, init, .. })) = declarations.next() else {
+            return Err(err("lost its original declaration"));
+        };
+        let elements = self.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
+        if !formatted && elements.iter().any(|element| match element {
+            Expr::Call { func, args, ty_args } => !args.is_empty() || !ty_args.is_empty()
+                || !matches!(func.as_ref(), Expr::Path(path) if ordinary_unit_tail_call_path(path)),
+            _ => false,
+        }) {
+            return Err(err("needs ordinary zero-argument scalar element calls"));
+        }
+        if declarations.next().is_some() {
+            return Err(err("needs a fresh nonconflicting binding"));
+        }
+        if f.body[..start].iter().any(|s| stmt_uses_name(s, &self.name))
+            || elements.iter().any(|e| expr_uses_name(e, &self.name))
+        {
+            return Err(err("cannot be read before its declaration"));
+        }
+        let invalid = || err("needs direct reads at index 0 or 1 in a println! argument or an explicitly typed i32 initializer");
+        let mut reads = 0;
+        for stmt in &f.body[start + 1..] {
+            if !stmt_uses_name(stmt, &self.name) {
+                continue;
+            }
+            match stmt {
+                Stmt::Let { mutable: false, ty: Some(ty), init: Some(init), .. }
+                    if ty == "i32" && self.index(init).is_some() =>
+                {
+                    reads += 1;
+                }
+                Stmt::Expr(Expr::BuiltinPrint { name, args }) if name == "println" => {
+                    // The existing formatter nests actual operands in
+                    // format after it resolves holes. Re-check the
+                    // resulting source references to catch bare names,
+                    // including named captures invisible in raw text.
+                    let args = if formatted {
+                        let [Expr::Str(_), Expr::BuiltinPrint { name, args }] = args.as_slice() else {
+                            return Err(invalid());
+                        };
+                        if name != "format" {
+                            return Err(invalid());
+                        }
+                        args
+                    } else {
+                        args
+                    };
+                    let [Expr::Str(_), operands @ ..] = args.as_slice() else { return Err(invalid()) };
+                    for arg in operands.iter().filter(|arg| expr_uses_name(arg, &self.name)) {
+                        if self.index(arg).is_none() {
+                            return Err(invalid());
+                        }
+                        reads += 1;
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        if reads == 0 {
+            return Err(err("needs at least one direct read"));
+        }
+        Ok(())
+    }
+}
+
 /// Definition-site view of a struct, resolved by the same namespace walk
 /// that lowering uses. Keep the declaring module alongside the field types:
 /// an alias in that module must not be rebound at an initializer's call site.
@@ -2138,6 +2253,7 @@ pub(crate) struct Cx {
     /// Terminal local-item alias calls certified in the authored AST,
     /// indexed by their own concrete caller, never by a bare alias.
     local_item_calls: HashMap<String, LocalItemCall>,
+    fixed_local_arrays: HashMap<String, FixedLocalArray>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2204,6 +2320,7 @@ impl Cx {
             source_option_prelude: HashSet::new(),
             source_scalar_unit_tail_fns: HashSet::new(),
             local_item_calls: HashMap::new(),
+            fixed_local_arrays: HashMap::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -3278,6 +3395,66 @@ impl Cx {
 
     pub(crate) fn local_item_call(&self, cur: &[String], name: &str) -> Option<&LocalItemCall> {
         self.local_item_calls.get(&mangle(cur, name))
+    }
+
+    fn prove_fixed_local_arrays(&self, krate: &Crate) -> RsaResult<HashMap<String, FixedLocalArray>> {
+        let mut proved = HashMap::new();
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::Fn(f) = item else { continue };
+                if !f.generics.is_empty() || !source_unit_return(f.ret.as_deref()) {
+                    continue;
+                }
+                let mut candidates = f.body.iter().enumerate().filter_map(|(i, stmt)| {
+                    let Stmt::Let { name, mutable, ty, init } = stmt else { return None };
+                    fixed_array_initializer(*mutable, ty.as_deref(), init.as_ref())?;
+                    Some((i, name))
+                });
+                let Some((decl, name)) = candidates.next() else { continue };
+                let caller = mangle(&module.path, &f.name);
+                let err = |msg: &str| RsaError::lower(format!("in fn '{caller}': {msg}"));
+                if candidates.next().is_some() {
+                    return Err(err("only one checked fixed local array is supported per function"));
+                }
+                if f.has_qualified_println {
+                    return Err(err("fixed local array needs unqualified println!"));
+                }
+                if !self.is_source_scalar(&module.path, "i32") {
+                    return Err(err("fixed local array needs the unshadowed source primitive i32"));
+                }
+                if crate::ast::stmt_list_exits_fn(&f.body[..decl]) {
+                    return Err(err("fixed local array after a definite exit is outside this slice"));
+                }
+                let mut other: HashSet<_> = f.params.iter().map(|p| p.name.clone()).collect();
+                collect_locals_stmts(&f.body[..decl], &mut other);
+                collect_locals_stmts(&f.body[decl + 1..], &mut other);
+                if !crate::parser::ordinary_scalar_binding(name)
+                    || !self.is_scalar_pair_binding(&module.path, name)
+                    || other.contains(name)
+                    || module.items.iter().any(|item| matches!(item,
+                        Item::Const { name: item_name, .. } | Item::Static { name: item_name, .. } if item_name == name))
+                {
+                    return Err(err("fixed local array needs a fresh nonconflicting binding"));
+                }
+                // The compiler-only slots are not source locals. They
+                // are never added to the ordinary local census.
+                other.extend(self.items.values().map(|item| item.mangled.clone()));
+                other.extend(self.external_fn_params.keys().cloned());
+                let slots = (0..).map(|id| [
+                    format!("__rsa_fixed_array_slot_{id}_0"),
+                    format!("__rsa_fixed_array_slot_{id}_1"),
+                ]).find(|slots| slots.iter().all(|slot| !other.contains(slot)))
+                    .expect("finite source names cannot exhaust the slot namespace");
+                let plan = FixedLocalArray { name: name.clone(), slots };
+                plan.verify_use_closure(f, false)?;
+                proved.insert(caller, plan);
+            }
+        }
+        Ok(proved)
+    }
+
+    pub(crate) fn fixed_local_array(&self, cur: &[String], name: &str) -> Option<&FixedLocalArray> {
+        self.fixed_local_arrays.get(&mangle(cur, name))
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -13398,6 +13575,10 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
     let f = &f_owned;
     let mut locals = collect_locals(f);
+    if let Some(array) = cx.fixed_local_arrays.get(mangled) {
+        array.verify_use_closure(f, true)?;
+        locals.remove(&array.name);
+    }
     let maybe_item_call = cx.local_item_call(cur, &f.name);
     let (body, direct_call) = if let Some(call) = maybe_item_call {
         let args = call.checked_args(&f.body)?;
@@ -13513,7 +13694,18 @@ fn lower_stmt(
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
     match stmt {
-        Stmt::Let { name, ty, init, .. } => {
+        Stmt::Let { name, ty, init, mutable } => {
+            if let Some(array) = cx.fixed_local_arrays.get(fname).filter(|array| &array.name == name) {
+                let elements = array.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
+                let mut out = String::new();
+                for (slot, element) in array.slots.iter().zip(elements) {
+                    let value = lower_expected(
+                        element, "i32", StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                    )?;
+                    out.push_str(&format!("{pad}let {slot}: i32 = {value};\n"));
+                }
+                return Ok(out);
+            }
             let init = init.as_ref().ok_or_else(|| {
                 RsaError::lower(format!(
                     "in fn '{fname}': `let {name}` without initializer is not in the M1 preview slice"
@@ -15002,11 +15194,21 @@ fn lower_expr(
             };
             Ok(format!("{r}.{name}"))
         }
-        Expr::Index { recv, idx } => Ok(format!(
-            "{}[{}]",
-            lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
-            lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
-        )),
+        Expr::Index { recv, idx } => {
+            if let Some(array) = cx.fixed_local_arrays.get(fname) {
+                if matches!(recv.as_ref(), Expr::Path(name) if name == &array.name) {
+                    let Some(index) = array.index_literal(idx) else {
+                        return Err(RsaError::lower("checked fixed local array lost its in-bounds index"));
+                    };
+                    return Ok(array.slots[index].clone());
+                }
+            }
+            Ok(format!(
+                "{}[{}]",
+                lower_expr(recv, in_main, fname, ret_ty, cur, locals, local_strs, cx)?,
+                lower_expr(idx, in_main, fname, ret_ty, cur, locals, local_strs, cx)?
+            ))
+        }
         Expr::Ref { mutable, inner } => {
             // D-IMPL-4-G3 (muse 43317): a split iterator cannot be
             // borrowed (`&it` / `&mut it`): it is not a value. (The

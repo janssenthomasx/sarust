@@ -399,6 +399,7 @@ mod tests {
                 has_implicit_tail: false,
                 has_unit_call_tail: false,
                 closed_dead_tail: false,
+                has_qualified_println: false,
             })],
         };
         let e = assert_no_attrs_file(&f).unwrap_err();

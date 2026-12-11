@@ -14,6 +14,9 @@ from check_scalar_tail import check
 
 FILES = ("effect_index_0", "effect_index_1", "plain_print", "scalar_control")
 NATIVE = (
+    # Promote the frozen P34 typed local source, without changing it.
+    ("typed_local_array",
+     'fn main() { let values:[i32; 2] = [4, 9]; println!("{}", values[1]); }'),
     ("typed_initializer", """
 fn first() -> i32 { println!("first"); return 4; }
 fn second() -> i32 { println!("second"); return 9; }
@@ -93,9 +96,6 @@ REJECT = (
 )
 
 SUBSET = (
-    ("typed_local_array",
-     'fn main() { let values:[i32; 2] = [4, 9]; println!("{}", values[1]); }',
-     b"has no SLA mapping"),
     ("inferred_local_array",
      'fn main() { let values = [4, 9]; println!("{}", values[1]); }',
      b"array literal lowering lands in M3"),
