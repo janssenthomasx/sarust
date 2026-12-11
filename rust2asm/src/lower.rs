@@ -455,14 +455,27 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // summaries; `Cx` is rebuilt from the monomorphized crate so the
     // scan pass, summaries and lowering see only concrete fns.
     let cx0 = Cx::build(krate)?;
-    for module in &krate.modules {
-        for item in &module.items {
+    let mut normalized = None;
+    for (m, module) in krate.modules.iter().enumerate() {
+        for (i, item) in module.items.iter().enumerate() {
             if let Item::Fn(f) = item {
-                cx0.check_implicit_tail(f, module)?;
+                if let Some(ty) = cx0.check_implicit_tail(f, module)? {
+                    let prepared = normalized.get_or_insert_with(|| krate.clone());
+                    let Item::Fn(signature) = &mut prepared.modules[m].items[i] else {
+                        unreachable!("normalization only rewrites cloned signatures");
+                    };
+                    signature.ret = Some(ty);
+                }
             }
         }
     }
-    let mono = monomorphize(krate, &cx0)?;
+    // A proved `self::Alias` tail is a primitive in the source language.
+    // Normalize only its return annotation and rebuild the signature table
+    // so callers, type checking, arithmetic and codegen all see that type.
+    let mono = match normalized {
+        Some(prepared) => monomorphize(&prepared, &Cx::build(&prepared)?)?,
+        None => monomorphize(krate, &cx0)?,
+    };
     let mut cx = Cx::build(&mono)?;
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
@@ -2344,23 +2357,45 @@ impl Cx {
     /// Prove that a syntactic tail can use the existing scalar return
     /// path. Resolve in the signature's module before monomorphization;
     /// mapping a nominal type or `char` to a scalar in SLA is not proof
-    /// of a Rust primitive. This does not extend alias paths/imports.
-    fn check_implicit_tail(&self, f: &FnItem, module: &LoadedModule) -> RsaResult<()> {
+    /// of a Rust primitive. The only spelling that needs normalization
+    /// is an exact `self::Alias` naming a local scalar type alias.
+    fn check_implicit_tail(&self, f: &FnItem, module: &LoadedModule) -> RsaResult<Option<String>> {
         if !f.has_implicit_tail {
-            return Ok(());
+            return Ok(None);
         }
-        let ret = f.ret.as_deref().unwrap_or("()");
+        let ret = norm_ty(f.ret.as_deref().unwrap_or("()"));
         let reject = |reason: &str| {
             RsaError::lower(format!(
                 "unsupported tail expression in fn '{}' with return type '{ret}': {reason}",
                 f.name
             ))
         };
+        let qualified = ret.starts_with("self::");
+        let start = if qualified {
+            let parts: Vec<_> = ret.split("::").collect();
+            let no_alias = || reject("`self::` must name a type alias declared in this module");
+            let ["self", name] = parts.as_slice() else {
+                return Err(no_alias());
+            };
+            let (defined_in, next) = self
+                .resolve_base(&module.path, &parts)
+                .map_err(|_| no_alias())?;
+            if next != 1 || defined_in != module.path || self.type_alias(&defined_in, name).is_none()
+            {
+                return Err(no_alias());
+            }
+            if !f.generics.is_empty() {
+                return Err(reject("a `self::` alias tail requires a non-generic function"));
+            }
+            *name
+        } else {
+            &ret
+        };
         if f.generics.iter().any(|p| p.name == ret) {
             return Err(reject("the return name denotes a generic parameter"));
         }
         let mut terminal = String::new();
-        for name in alias_type_chain(ret, &module.path, self) {
+        for name in alias_type_chain(start, &module.path, self) {
             // `rsa_std` imports are omitted by the source namespace
             // walk; a colliding spelling cannot prove a primitive.
             let ignored_import = module.items.iter().any(|item| {
@@ -2386,7 +2421,7 @@ impl Cx {
             return Err(reject("type expansion is too deep (cyclic type alias?)"));
         }
         if matches!(terminal.as_str(), "bool" | "i32" | "i64" | "u32") {
-            return Ok(());
+            return Ok(qualified.then_some(terminal));
         }
         Err(reject(
             "expected `bool`, `i32`, `i64`, `u32`, or a same-module alias to one of them",

@@ -85,3 +85,44 @@ fn implicit_tails_require_a_source_primitive_not_a_compatible_sla_spelling() {
         assert!(err.contains(reason), "{source}: {err}");
     }
 }
+
+#[test]
+fn self_qualified_tail_aliases_use_the_exact_declaration_module() {
+    let sla = emit_sla(include_str!("scalar_tail/self_alias.rsa")).unwrap();
+    assert!(sla.contains("fn next(x: i32) -> i32"), "{sla}");
+    assert!(sla.contains("fn wide__high() -> i64"), "{sla}");
+    assert!(
+        sla.contains("fn wide__flags__positive(n: i32) -> bool"),
+        "{sla}"
+    );
+    assert!(!sla.contains("self::"), "{sla}");
+
+    let wrong = "type N = i32; mod inner { fn f() -> self::N { 3 } }";
+    let err = emit_sla(wrong).unwrap_err().to_string();
+    assert!(err.contains("alias declared in this module"), "{err}");
+}
+
+#[test]
+fn self_qualified_tail_does_not_gain_cross_module_or_nominal_resolution() {
+    for (source, reason) in [
+        (
+            "struct S { n: bool } fn f() -> self::S { S { n: true } }",
+            "alias declared in this module",
+        ),
+        (
+            "struct i32 { n: bool } type A = i32; fn f() -> self::A { i32 { n: true } }",
+            "non-primitive or ambiguous",
+        ),
+        (
+            "mod m { pub(crate) type A = i32; } fn f() -> self::m::A { 3 }",
+            "outside a scalar function body",
+        ),
+        (
+            "type A = i32; fn f<T>() -> self::A { 3 }",
+            "requires a non-generic function",
+        ),
+    ] {
+        let err = emit_sla(source).unwrap_err().to_string();
+        assert!(err.contains(reason), "{source}: {err}");
+    }
+}

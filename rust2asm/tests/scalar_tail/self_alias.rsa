@@ -1,0 +1,30 @@
+type Number = Local;
+type Local = i32;
+type Unsigned = u32;
+
+fn next(x: i32) -> self::Number { x + 1 }
+
+fn maximum() -> self::Unsigned { 4294967295 }
+
+mod wide {
+    pub(crate) fn high() -> self :: Number { 4294967296 }
+
+    pub(crate) fn choose(flag: bool, x: i64) -> self::Number {
+        if flag { x + 1 } else { x }
+    }
+
+    type Number = i64;
+
+    pub(crate) mod flags {
+        type Number = bool;
+
+        pub(crate) fn positive(n: i32) -> self::Number { n > 0 }
+    }
+}
+
+fn use_qualified_result() -> i64 { wide::choose(true, wide::high()) + 1 }
+
+fn main() {
+    println!("{} {}", next(2147483647), maximum());
+    println!("{} {} {}", use_qualified_result(), wide::choose(false, 7), wide::flags::positive(3));
+}

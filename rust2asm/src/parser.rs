@@ -762,12 +762,19 @@ impl Parser {
         let (ret, possible_scalar) = if self.eat_punct("->") {
             let start = self.pos;
             let ty = self.parse_type()?;
-            // A single name may be a supported scalar or a lexical alias.
-            // Parse the syntax here; only the resolved source type may
-            // authorize the synthesized return before lowering.
-            let bare_name =
-                self.pos == start + 1 && matches!(&self.toks[start].tok, Tok::Ident(_));
-            (Some(ty), bare_name)
+            // A bare name or exactly `self::Name` may denote a scalar
+            // alias. Only crate resolution may authorize the synthesized
+            // return; other qualified shapes remain outside this slice.
+            let candidate = match &self.toks[start..self.pos] {
+                [Token { tok: Tok::Ident(_), .. }] => true,
+                [
+                    Token { tok: Tok::Ident(scope), .. },
+                    Token { tok: Tok::Punct(sep), .. },
+                    Token { tok: Tok::Ident(_), .. },
+                ] => scope == "self" && sep == "::",
+                _ => false,
+            };
+            (Some(ty), candidate)
         } else {
             (None, false)
         };

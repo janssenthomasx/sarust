@@ -35,6 +35,14 @@ REJECT = (
      b"literal out of range for `u32`", b"literal out of range for `u32`"),
     ("cyclic_alias", "type A = B; type B = A; fn f() -> A { 3 }",
      b"E0391", b"cyclic type alias"),
+    ("self_alias_mismatch", "type A = i64; fn f() -> self::A { false }",
+     b"E0308", b"expected `i64`"),
+    ("self_not_outer_alias", "type A = i32; mod m { fn f() -> self::A { 3 } }",
+     b"E0425", b"type alias declared in this module"),
+    ("self_not_bare_primitive", "fn f() -> self::i32 { 3 }",
+     b"E0425", b"type alias declared in this module"),
+    ("self_alias_cycle", "type A = B; type B = A; fn f() -> self::A { 3 }",
+     b"E0391", b"cyclic type alias"),
 )
 
 SUBSET_LIMIT = (
@@ -51,6 +59,16 @@ SUBSET_LIMIT = (
      "type A = i32; fn f() -> A { m::make() }", b"non-primitive or ambiguous type binding"),
     ("generic_shadow", "type A = i32; fn f<A>(x: A) -> A { x }", b"generic parameter"),
     ("cross_module_alias", "mod m { pub(crate) type V = i32; } type A = m::V; fn f() -> A { 3 }",
+     b"same-module alias"),
+    ("self_nominal_lookalike", "struct S { x: i32 } fn f() -> self::S { S { x: 3 } }",
+     b"type alias declared in this module"),
+    ("self_primitive_shadow", "struct i32 { x: bool } type A = i32; fn f() -> self::A { i32 { x: true } }",
+     b"non-primitive or ambiguous type binding"),
+    ("self_generic", "type A = i32; fn f<T>() -> self::A { 3 }",
+     b"requires a non-generic function"),
+    ("self_child_path", "mod m { pub(crate) type A = i32; } fn f() -> self::m::A { 3 }",
+     b"outside a scalar function body"),
+    ("self_alias_to_child", "mod m { pub(crate) type A = i32; } type B = m::A; fn f() -> self::B { 3 }",
      b"same-module alias"),
 )
 
@@ -110,7 +128,7 @@ def main():
              tool("SLA_BIN", "sla"), tool("SA_EXE", "sa"))
     cases = [
         (name, (root / (name + ".rsa")).read_bytes(), None, None, ())
-        for name in ("scalars", "branches", "explicit_control", "aliases")
+        for name in ("scalars", "branches", "explicit_control", "aliases", "self_alias")
     ]
     file_alias = root / "file_alias"
     cases.append(("file_alias", (file_alias / "main.rsa").read_bytes(), None, None,
