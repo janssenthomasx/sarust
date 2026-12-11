@@ -1,0 +1,8 @@
+fn f(a: i32, b: i32) -> i32 {
+    return a / b;
+}
+fn main() {
+    println!("before");
+    let result = f(-2147483648, -1);
+    println!("after: {}", result);
+}

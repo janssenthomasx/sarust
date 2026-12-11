@@ -1,0 +1,48 @@
+struct Number { value: i32 }
+
+fn add_before_widen(value: Number) -> i64 {
+    return (value.value + 1) as i64;
+}
+
+fn put_before_widen(original: u32, increment: u32) -> u64 {
+    let mut current: u32 = original;
+    current = 1;
+    return (current + increment) as u64;
+}
+
+fn left32(value: i32, count: i32) -> i32 {
+    return value << count;
+}
+
+fn right32(value: i32, count: i32) -> i32 {
+    return value >> count;
+}
+
+fn unsigned_right32(value: u32, count: i64) -> u32 {
+    return value >> count;
+}
+
+fn left64(value: i64, count: u64) -> i64 {
+    return value << count;
+}
+
+fn complement(signed: i32, unsigned: u32, wide: u64) {
+    println!("not: {} {} {}", !signed, !unsigned, !wide);
+}
+
+fn flag(label: i32, value: bool) -> bool {
+    println!("flag {}", label);
+    return value;
+}
+
+fn main() {
+    println!("widened: {} {}", add_before_widen(Number {value: 2147483647}), put_before_widen(9, 4294967295));
+    println!("left32: {} {}", left32(1, 32), left32(1073741824, 1));
+    println!("right32: {} {}", right32(4, 32), right32(-4, 1));
+    println!("rightu32: {} {}", unsigned_right32(4294967295, 32), unsigned_right32(4294967295, -31));
+    println!("left64: {} {}", left64(1, 64), left64(5, 63));
+    complement(3, 3, 3);
+    let a = flag(1, false) && flag(2, true);
+    let b = flag(3, true) || flag(4, false);
+    println!("short: {} {}", a, b);
+}

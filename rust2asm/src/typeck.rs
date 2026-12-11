@@ -82,6 +82,8 @@
 //! `Option` / `Result` / user enums — literal and `bool` patterns
 //! are rejected by the parser, so they never reach this checker.
 
+pub(crate) mod arithmetic;
+
 use crate::ast::{AssignTarget, Expr, FnItem, MatchArm, Pattern, Stmt};
 use crate::error::{RsaError, RsaResult};
 use crate::lower::{expand_alias_ty, norm_ty, split_generic, Cx};
@@ -738,10 +740,11 @@ impl<'a> TyCk<'a> {
                         self.arith_ty(op, &lt, &rt)
                     }
                     "-" | "*" | "/" | "%" => self.arith_ty(op, &lt, &rt),
-                    "<<" | ">>" => match (&lt, &rt) {
-                        (Ty::Int(t), _) => Ty::Int(*t),
-                        (Ty::IntLit { .. }, Ty::Int(t)) => Ty::Int(*t),
-                        (Ty::IntLit { .. }, Ty::IntLit { .. }) => Ty::IntLit { value: None },
+                    // Rust's shift count may have a different integer
+                    // type; only the left/value operand sets the result.
+                    "<<" | ">>" => match lt {
+                        Ty::Int(t) => Ty::Int(t),
+                        Ty::IntLit { .. } => Ty::IntLit { value: None },
                         _ => Ty::Unknown,
                     },
                     "&" | "|" | "^" => {
@@ -1382,7 +1385,17 @@ impl<'a> TyCk<'a> {
                 }
                 Ok(())
             }
-            "<<" | ">>" => self.check_int_operands(&lt, &rt),
+            "<<" | ">>" => {
+                for t in [&lt, &rt] {
+                    if !matches!(t, Ty::Unknown | Ty::Int(_) | Ty::IntLit { .. }) {
+                        return Err(self.err(format!(
+                            "mismatched types: expected an integer type, found `{}` (rustc E0308)",
+                            ty_display(t)
+                        )));
+                    }
+                }
+                Ok(())
+            }
             "&" | "|" | "^" => {
                 if matches!(lt, Ty::Bool) && matches!(rt, Ty::Bool) {
                     return Ok(());

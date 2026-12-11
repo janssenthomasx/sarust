@@ -1,0 +1,11 @@
+fn f(divisor: u32, start: u32) -> u32 {
+    let mut numerator: u32 = start;
+    numerator = 1;
+    println!("numerator={}", numerator);
+    return numerator % divisor;
+}
+fn main() {
+    println!("before");
+    let result = f(0, 7);
+    println!("after: {}", result);
+}
