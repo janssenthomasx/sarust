@@ -397,6 +397,7 @@ mod tests {
                 ret: None,
                 body: vec![],
                 has_implicit_tail: false,
+                has_unit_call_tail: false,
                 closed_dead_tail: false,
             })],
         };

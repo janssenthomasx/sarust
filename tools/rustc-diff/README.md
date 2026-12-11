@@ -227,3 +227,20 @@ produce the same AST statements and SLA as their semicolon forms; return
 type checks and loop-depth checks still apply. Brace-bodied match arms also
 accept a final `return`. This does not add value-bearing or labeled breaks,
 single-expression match-arm jumps, or new types of return values.
+
+## Unit result expressions
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_unit_values.py --out /path/to/new-results
+
+For a function with no return annotation or a direct `-> ()`, a final `()`
+or `return ()` uses the existing zero-valued target return convention.
+Unqualified `println!` used as the final result or returned explicitly runs
+once as a statement before the zero return. A direct no-argument tail call
+must resolve to an in-crate function with that source unit signature, not a
+local value, an external signature with no return information, or a function
+that returns a scalar. The special target entry point is not eligible. The
+source result still goes through normal checks.
+This does not add arbitrary block or branch values, unit aliases, qualified
+macro results, tuple lowering, or new function-call forms with arguments
+in unit function tails.

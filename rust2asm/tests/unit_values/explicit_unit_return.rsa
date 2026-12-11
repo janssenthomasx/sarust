@@ -1,0 +1,12 @@
+fn skip(early: bool) {
+    if early {
+        println!("early");
+        return ();
+    }
+    println!("live");
+}
+
+fn main() {
+    skip(true);
+    skip(false);
+}

@@ -170,9 +170,16 @@ pub struct FnItem {
     /// A tail was normalized to a return and needs its declared source
     /// type verified as scalar at crate name resolution.
     pub has_implicit_tail: bool,
+    /// A direct call used as a syntactic unit-function tail must resolve
+    /// to a source unit function, not a target numeric or external ABI.
+    pub(crate) has_unit_call_tail: bool,
     /// Source-only proof of a closed literal suffix after a top-level
     /// bare return. Never removes statements from the checked tree.
     pub(crate) closed_dead_tail: bool,
+}
+
+pub(crate) fn source_unit_return(ret: Option<&str>) -> bool {
+    ret.map_or(true, |ty| ty.chars().filter(|c| !c.is_whitespace()).eq("()".chars()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

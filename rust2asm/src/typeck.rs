@@ -899,6 +899,7 @@ impl<'a> TyCk<'a> {
                 Ty::Result(t, _) => (*t).clone(),
                 _ => Ty::Unknown,
             },
+            Expr::Tuple(es) if es.is_empty() => Ty::Unit,
             Expr::Tuple(es) => Ty::Tuple(es.iter().map(|x| self.infer(x)).collect()),
             Expr::Array(es) => match es.first() {
                 Some(x) => Ty::Array(Box::new(self.infer(x))),
@@ -1122,6 +1123,31 @@ impl<'a> TyCk<'a> {
                 ty_display(&self.ret_ty)
             ))),
         }
+    }
+
+    fn check_unit_call_tail(&self, f: &FnItem) -> RsaResult<()> {
+        if !f.has_unit_call_tail {
+            return Ok(());
+        }
+        let Some(Stmt::Return(Some(Expr::Call { func, ty_args, args }))) = f.body.last() else {
+            return Err(self.err("invalid internal unit call tail".into()));
+        };
+        let Expr::Path(path) = func.as_ref() else {
+            return Err(self.err("a unit call tail needs a direct function path".into()));
+        };
+        // The last statement is in the function's own lexical scope.
+        // A same-spelled value binding there wins over a function item.
+        if !path.contains("::") && self.scopes.iter().any(|scope| scope.contains_key(path)) {
+            return Err(self.err(format!(
+                "expected a function, found local binding `{path}` (rustc E0618)"
+            )));
+        }
+        if !args.is_empty() || !ty_args.is_empty() || !self.cx.is_unit_tail_callee(self.cur, path) {
+            return Err(self.err(format!(
+                "unit call tail `{path}` needs a known zero-argument unit function in this crate"
+            )));
+        }
+        Ok(())
     }
 
     /// Cluster 4: `match` exhaustiveness (rustc E0004). Only runs
@@ -1896,6 +1922,7 @@ pub(crate) fn check_types(f: &FnItem, cur: &[String], cx: &Cx) -> RsaResult<()> 
     let mut ck = TyCk::new(f, cur, cx);
     ck.check_signature(f)?;
     ck.walk_stmts(&f.body)?;
+    ck.check_unit_call_tail(f)?;
     // Cluster 4: the fn must not fall off the end when its return
     // type is not `()` (E0317 for a trailing `if` without `else`,
     // E0308 otherwise).

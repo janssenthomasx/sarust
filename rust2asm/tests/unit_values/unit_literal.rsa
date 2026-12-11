@@ -1,0 +1,9 @@
+fn empty() -> () {
+    ()
+}
+
+fn main() {
+    empty();
+    println!("before unit");
+    ()
+}

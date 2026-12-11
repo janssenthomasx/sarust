@@ -1,0 +1,13 @@
+fn value() -> i32 {
+    println!("arg first");
+    return 7;
+}
+
+fn announce() {
+    (println!("render {}", value()))
+}
+
+fn main() {
+    announce();
+    println!("done");
+}

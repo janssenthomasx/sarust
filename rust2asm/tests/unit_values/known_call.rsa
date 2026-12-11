@@ -1,0 +1,18 @@
+fn greet() {
+    println!("greet");
+}
+
+fn delegate() -> () {
+    greet()
+}
+
+mod helpers {
+    pub fn close() -> () {
+        println!("close");
+    }
+}
+
+fn main() {
+    delegate();
+    helpers::close()
+}

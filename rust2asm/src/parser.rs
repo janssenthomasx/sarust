@@ -18,8 +18,8 @@
 //! index assignment named as an M4-landing rejection.
 
 use crate::ast::{
-    expr_exits_fn, tail_bare_if, AssignTarget, EnumVariant, Expr, File, FnItem, GenericParam,
-    Item, MatchArm, Param, Pattern, Stmt, Vis,
+    expr_exits_fn, source_unit_return, tail_bare_if, AssignTarget, EnumVariant, Expr, File, FnItem,
+    GenericParam, Item, MatchArm, Param, Pattern, Stmt, Vis,
 };
 use crate::error::{RsaError, RsaResult};
 use crate::lexer::{lex, Tok, Token};
@@ -53,8 +53,16 @@ enum ExprMode {
 struct StatementBlock {
     stmts: Vec<Stmt>,
     has_tail: bool,
+    has_unit_call_tail: bool,
     /// Statement index and first token past a direct bare return.
     first_bare_return: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TailMode {
+    None,
+    Scalar,
+    Unit,
 }
 
 const BIN_PREC: &[(&str, u8)] = &[
@@ -785,7 +793,14 @@ impl Parser {
         } else {
             (None, false)
         };
-        let block = self.parse_statement_block(possible_scalar)?;
+        let tail = if possible_scalar {
+            TailMode::Scalar
+        } else if source_unit_return(ret.as_deref()) {
+            TailMode::Unit
+        } else {
+            TailMode::None
+        };
+        let block = self.parse_statement_block(tail)?;
         let closed_dead_tail = generics.is_empty()
             && block.first_bare_return.is_some_and(|(stmt, after_return)| {
                 let suffix = &block.stmts[stmt + 1..];
@@ -807,6 +822,7 @@ impl Parser {
             ret,
             body: block.stmts,
             has_implicit_tail: block.has_tail,
+            has_unit_call_tail: block.has_unit_call_tail,
             closed_dead_tail,
         })
     }
@@ -963,16 +979,17 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> RsaResult<Vec<Stmt>> {
-        self.parse_statement_block(false).map(|block| block.stmts)
+        self.parse_statement_block(TailMode::None).map(|block| block.stmts)
     }
 
     // The flag in the result distinguishes a synthesized tail return from
     // explicit returns, so an `if` with value branches cannot accidentally
     // become a function exit in statement/discard position.
-    fn parse_statement_block(&mut self, scalar_tail: bool) -> RsaResult<StatementBlock> {
+    fn parse_statement_block(&mut self, tail: TailMode) -> RsaResult<StatementBlock> {
         self.expect_punct("{")?;
         let mut stmts = Vec::new();
         let mut found_tail = false;
+        let mut has_unit_call_tail = false;
         let mut first_bare_return = None;
         loop {
             if self.eat_punct("}") {
@@ -986,7 +1003,10 @@ impl Parser {
                 self.next();
                 continue;
             }
-            let stmt = self.parse_stmt(scalar_tail.then_some(&mut found_tail))?;
+            let stmt = self.parse_stmt(
+                (tail == TailMode::Scalar).then_some(&mut found_tail),
+                (tail == TailMode::Unit).then_some(&mut has_unit_call_tail),
+            )?;
             if first_bare_return.is_none() && matches!(stmt, Stmt::Return(None)) {
                 first_bare_return = Some((stmts.len(), self.pos));
             }
@@ -995,6 +1015,7 @@ impl Parser {
         Ok(StatementBlock {
             stmts,
             has_tail: found_tail,
+            has_unit_call_tail,
             first_bare_return,
         })
     }
@@ -1005,7 +1026,11 @@ impl Parser {
         self.eat_punct(";") || self.at_punct("}")
     }
 
-    fn parse_stmt(&mut self, mut scalar_tail: Option<&mut bool>) -> RsaResult<Stmt> {
+    fn parse_stmt(
+        &mut self,
+        mut scalar_tail: Option<&mut bool>,
+        unit_call_tail: Option<&mut bool>,
+    ) -> RsaResult<Stmt> {
         // Attributes on a statement (e.g. `#[allow(unused_variables)] let
         // x = 1;`) cannot affect scope or visibility; classify them here
         // (muse 35453).
@@ -1037,11 +1062,17 @@ impl Parser {
                 }
                 "return" => {
                     self.next();
+                    let start = self.pos;
                     let expr = if self.at_punct(";") || self.at_punct("}") {
                         None
                     } else {
                         Some(self.parse_expr()?)
                     };
+                    if matches!(&expr, Some(Expr::BuiltinPrint { name, .. }) if name == "println")
+                        && !self.unqualified_println(start)
+                    {
+                        return Err(self.err(&t, "a returned `println!` must be unqualified"));
+                    }
                     if !self.eat_jump_end() {
                         return Err(self.err(self.peek(), "expected ';' after `return`"));
                     }
@@ -1085,6 +1116,7 @@ impl Parser {
                 _ => {}
             }
         }
+        let start = self.pos;
         let e = match scalar_tail.as_deref_mut() {
             Some(found_tail) if self.at_ident("if") => {
                 let (e, branch_tail) = self.parse_if(true)?;
@@ -1157,12 +1189,43 @@ impl Parser {
                 *found_tail = true;
                 return Ok(Stmt::Return(Some(e)));
             }
+            if let Some(unit_call_tail) = unit_call_tail {
+                match &e {
+                    Expr::Tuple(items) if items.is_empty() => return Ok(Stmt::Return(Some(e))),
+                    Expr::BuiltinPrint { name, .. } if name == "println" => {
+                        if self.unqualified_println(start) {
+                            return Ok(Stmt::Return(Some(e)));
+                        }
+                        return Err(self.err(&t, "a returned `println!` must be unqualified"));
+                    }
+                    Expr::Call { func, ty_args, args }
+                        if matches!(func.as_ref(), Expr::Path(_))
+                            && args.is_empty()
+                            && ty_args.is_empty() =>
+                    {
+                        *unit_call_tail = true;
+                        return Ok(Stmt::Return(Some(e)));
+                    }
+                    _ => {}
+                }
+            }
             return Err(self.err(
                 self.peek(),
                 "unsupported tail expression outside a scalar function body; use explicit `return` for a function result or `;` to discard the value",
             ));
         }
         Err(self.err(self.peek(), "expected ';' after expression statement"))
+    }
+
+    // The parser's builtin AST stores only the last macro path segment.
+    // Recover its spelling here, before any qualified lookalike can use
+    // the unit ABI. Parentheses around the entire result are immaterial.
+    fn unqualified_println(&self, start: usize) -> bool {
+        let mut tokens = self.toks[start..self.pos]
+            .iter()
+            .skip_while(|t| matches!(&t.tok, Tok::Punct(p) if p == "("));
+        matches!(tokens.next(), Some(Token { tok: Tok::Ident(p), .. }) if p == "println")
+            && matches!(tokens.next(), Some(Token { tok: Tok::Punct(p), .. }) if p == "!")
     }
 
     /// Build an `AssignTarget` from the expression on the left of `=`
@@ -1712,7 +1775,12 @@ impl Parser {
     fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {
         self.next(); // 'if'
         let cond = self.parse_before_block()?;
-        let then = self.parse_statement_block(scalar_tail)?;
+        let tail = if scalar_tail {
+            TailMode::Scalar
+        } else {
+            TailMode::None
+        };
+        let then = self.parse_statement_block(tail)?;
         let (els, else_tail) = if self.eat_ident("else") {
             if self.at_ident("if") {
                 if scalar_tail {
@@ -1727,7 +1795,7 @@ impl Parser {
                     (Some(Box::new(self.parse_expr()?)), false)
                 }
             } else {
-                let body = self.parse_statement_block(scalar_tail)?;
+                let body = self.parse_statement_block(tail)?;
                 (Some(Box::new(Expr::Block(body.stmts))), body.has_tail)
             }
         } else {
@@ -1868,7 +1936,7 @@ impl Parser {
             }
             // `let` / `return` can never be a tail value.
             if self.at_ident("let") || self.at_ident("return") {
-                stmts.push(self.parse_stmt(None)?);
+                stmts.push(self.parse_stmt(None, None)?);
                 continue;
             }
             // Attributes on a tail expression cannot affect scope or

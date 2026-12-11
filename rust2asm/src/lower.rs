@@ -49,7 +49,7 @@
 
 use crate::ast::{
     AssignTarget, EnumVariant, Expr, File, FnItem, Item, MatchArm, Pattern, Stmt, Vis,
-    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin,
+    ORDERED_FORMAT, PRINT_FORMATTED, SCOPED_BOOL, expr_exits_fn, is_format_builtin, source_unit_return,
 };
 use crate::driver::{Crate, LoadedModule};
 use crate::error::{RsaError, RsaResult};
@@ -3032,6 +3032,25 @@ impl Cx {
             .values()
             .find(|info| info.mangled == mangled && info.kind == Kind::Fn)
             .map(|info| info.ret.clone())
+    }
+
+    /// Only a real in-crate, zero-argument unit function can use the
+    /// unit-call tail path. An external declaration's unknown return is
+    /// not a source unit signature, even if the target lowers it to i32.
+    pub(crate) fn is_unit_tail_callee(&self, cur: &[String], path: &str) -> bool {
+        let Ok(Resolved::Local(mangled)) = self.resolve_name(cur, path) else {
+            return false;
+        };
+        // The entry point has additional process-exit lowering and is
+        // not an ordinary callable unit ABI for this check.
+        mangled != "main"
+            && self.fn_params(&mangled).is_some_and(|params| params.is_empty())
+            && self.uses_unit_return_abi(&mangled)
+    }
+
+    fn uses_unit_return_abi(&self, mangled: &str) -> bool {
+        self.fn_ret(mangled)
+            .is_some_and(|ret| source_unit_return(ret.as_deref()))
     }
 
     /// Declared parameter types of a mangled fn name, if it is a known
@@ -12828,7 +12847,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let ctx = format!("fn '{mangled}'");
     // Match only source unit signatures, not every type that happens
     // to lower to i32 (or cannot be mapped at all).
-    let source_unit = f.ret.as_deref().map_or(true, |ty| norm_ty(ty) == "()");
+    let source_unit = source_unit_return(f.ret.as_deref());
     if source_unit && mangled == "main" && !f.params.is_empty() {
         return Err(RsaError::lower(
             "ordinary Rust `main` must not declare parameters (rustc E0580)",
@@ -13115,6 +13134,23 @@ fn lower_stmt(
             }
         }
         Stmt::Return(e) => {
+            match e {
+                Some(Expr::Tuple(items)) if items.is_empty() && cx.uses_unit_return_abi(fname) => {
+                    return Ok(format!("{pad}return 0;\n"));
+                }
+                Some(expr @ Expr::BuiltinPrint { name, .. })
+                    if name == "println" && cx.uses_unit_return_abi(fname) =>
+                {
+                    // Evaluate the source unit result once as a normal
+                    // statement; a target void value cannot be returned
+                    // directly through the existing i32 unit convention.
+                    let effects = lower_expr_stmt(
+                        expr, ind, in_main, ret_ty, fname, cur, locals, local_strs, cx,
+                    )?;
+                    return Ok(format!("{effects}{pad}return 0;\n"));
+                }
+                _ => {}
+            }
             let mut s = format!("{pad}return");
             match e {
                 Some(x) => {

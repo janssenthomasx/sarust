@@ -1,0 +1,11 @@
+fn announce(early: bool) -> () {
+    if early {
+        return println!("early")
+    }
+    println!("live");
+}
+
+fn main() {
+    announce(true);
+    announce(false);
+}
