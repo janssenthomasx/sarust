@@ -168,3 +168,19 @@ ignores the flag and still respects its explicit fill character. The gate
 compares raw native results against rustc and does not waive failures in
 SLA check/build. In particular, a Zig SLA codegen failure of advanced
 formatting helpers is a separate target blocker, not a native pass.
+
+## Loop-header braces
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_loop_headers.py --out /path/to/new-results
+
+Braces in `while flag {}`, `while n < limit {}`, and `for _ in 0..limit {}`
+start the body instead of constructing a struct from the preceding name.
+As with `if`, put any struct literal in parentheses or in a delimited
+argument inside the header. The differential gate checks native loop and
+bound evaluation against rustc and source rejection of non-Boolean
+conditions, definite scalar non-iterables and mismatched integer range
+bounds. This does not add inclusive ranges, general block values, or
+arbitrary iterators. In particular, a Rust-valid empty-body iteration of
+a `Vec<i32>` reaches the existing ownership checker but can still be
+rejected there; it is not counted as supported.

@@ -47,7 +47,7 @@ pub struct Parser {
 enum ExprMode {
     Value,
     Statement,
-    IfCondition,
+    BeforeBlock,
 }
 
 const BIN_PREC: &[(&str, u8)] = &[
@@ -1162,6 +1162,14 @@ impl Parser {
         self.parse_binary(0, ExprMode::Value)
     }
 
+    /// In a Rust `if`, `while`, or `for` header, an unparenthesized
+    /// path followed by `{` ends the header; the braces start the body.
+    /// Delimited subexpressions (including parentheses and call arguments)
+    /// still use `parse_expr` and may contain struct literals.
+    fn parse_before_block(&mut self) -> RsaResult<Expr> {
+        self.parse_binary(0, ExprMode::BeforeBlock)
+    }
+
     /// D-IMPL (P3, muse 41201): statement-level expression parse.
     /// Rust parses an expression statement that starts with a
     /// block-like expression (`if` / `while` / `loop` / `for` /
@@ -1267,15 +1275,27 @@ impl Parser {
         loop {
             // Struct literal `Point { x: 1, y: 2 }` directly after a
             // type path. Disambiguated by lookahead: `{` + Ident +
-            // (`:` | `,` | `}`), or an empty `{}`. A Rust `if` condition
-            // does not allow an unparenthesized struct literal: in
-            // `if flag { value }` the braces belong to the branch.
-            if mode != ExprMode::IfCondition {
-                if let Expr::Path(name) = &e {
-                    if self.at_punct("{") && self.looks_like_struct_lit() {
+            // (`:` | `,` | `}`), or an empty `{}`. In a header such as
+            // `while flag {}` or `for i in 0..limit {}`, the braces
+            // belong to the body even though this lookahead would match.
+            if let Expr::Path(name) = &e {
+                if self.at_punct("{") && self.looks_like_struct_lit() {
+                    if mode != ExprMode::BeforeBlock {
                         let name = name.clone();
                         e = self.parse_struct_lit(name)?;
                         continue;
+                    }
+                    // Empty braces or `{ name }` might be a normal
+                    // body, not a literal. An explicit field marker is
+                    // unambiguous here; report the header rule directly.
+                    if matches!(
+                        self.toks.get(self.pos + 2),
+                        Some(Token { tok: Tok::Punct(p), .. }) if p == ":" || p == ","
+                    ) {
+                        return Err(self.err(
+                            self.peek(),
+                            "struct literals are not allowed here without parentheses",
+                        ));
                     }
                 }
             }
@@ -1552,7 +1572,7 @@ impl Parser {
                     }
                     "while" => {
                         self.next();
-                        let cond = self.parse_expr()?;
+                        let cond = self.parse_before_block()?;
                         let body = self.parse_block()?;
                         Ok(Expr::While {
                             cond: Box::new(cond),
@@ -1568,7 +1588,7 @@ impl Parser {
                                 "expected 'in' after for-loop variable".to_string(),
                             ));
                         }
-                        let iter = self.parse_expr()?;
+                        let iter = self.parse_before_block()?;
                         let body = self.parse_block()?;
                         Ok(Expr::For {
                             var,
@@ -1655,7 +1675,7 @@ impl Parser {
 
     fn parse_if(&mut self, scalar_tail: bool) -> RsaResult<(Expr, bool)> {
         self.next(); // 'if'
-        let cond = self.parse_binary(0, ExprMode::IfCondition)?;
+        let cond = self.parse_before_block()?;
         let (then, then_tail) = self.parse_statement_block(scalar_tail)?;
         let (els, else_tail) = if self.eat_ident("else") {
             if self.at_ident("if") {
@@ -1963,6 +1983,39 @@ mod tests {
         let src = "fn helper(x: i32) -> i32 { return x + 1; }\nfn main() { let y = helper(41); println!(\"y={}\", y); return; }";
         let f = parse_source(src).unwrap();
         assert_eq!(f.items.len(), 2);
+    }
+
+    #[test]
+    fn empty_loop_bodies_are_not_struct_literals_in_headers() {
+        let f = parse_source("fn f(flag: bool, limit: i32) { while flag {} for i in 0..limit {} }")
+            .unwrap();
+        let [Item::Fn(fun)] = f.items.as_slice() else {
+            panic!("expected function");
+        };
+        let [Stmt::Expr(Expr::While { cond, body }), Stmt::Expr(Expr::For {
+            iter, body: for_body, ..
+        })] = fun.body.as_slice()
+        else {
+            panic!("expected while and for: {:?}", fun.body);
+        };
+        assert_eq!(cond.as_ref(), &Expr::Path("flag".into()));
+        assert!(body.is_empty() && for_body.is_empty());
+        assert!(matches!(iter.as_ref(), Expr::Range(lo, hi)
+            if lo.as_ref() == &Expr::Int("0".into()) && hi.as_ref() == &Expr::Path("limit".into())));
+    }
+
+    #[test]
+    fn loop_header_allows_struct_literal_in_a_delimited_argument() {
+        let f = parse_source("fn f() { while active(Flag { enabled: false }) {} }").unwrap();
+        let [Item::Fn(fun)] = f.items.as_slice() else {
+            panic!("expected function");
+        };
+        let [Stmt::Expr(Expr::While { cond, body })] = fun.body.as_slice() else {
+            panic!("expected while: {:?}", fun.body);
+        };
+        assert!(body.is_empty());
+        assert!(matches!(cond.as_ref(), Expr::Call { args, .. }
+            if matches!(args.as_slice(), [Expr::StructLit { name, .. }] if name == "Flag")));
     }
 
     #[test]

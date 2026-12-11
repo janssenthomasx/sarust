@@ -1,0 +1,12 @@
+struct Flag {
+    enabled: bool,
+}
+
+fn active(flag: Flag) -> bool {
+    return flag.enabled;
+}
+
+fn main() {
+    while active(Flag { enabled: false }) {}
+    println!("finished");
+}

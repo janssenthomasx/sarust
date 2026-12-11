@@ -1,0 +1,10 @@
+fn lower_bound() -> i32 {
+    println!("lower");
+    return 0;
+}
+
+fn main() {
+    let limit: i32 = 3;
+    for _index in lower_bound()..limit {}
+    println!("finished");
+}

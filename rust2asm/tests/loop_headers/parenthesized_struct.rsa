@@ -1,0 +1,8 @@
+struct Flag {
+    enabled: bool,
+}
+
+fn main() {
+    while (Flag { enabled: false }).enabled {}
+    println!("parentheses");
+}

@@ -1202,6 +1202,37 @@ impl<'a> TyCk<'a> {
         }
     }
 
+    fn check_for_iterable(&self, iter: &Expr) -> RsaResult<()> {
+        if let Expr::Range(start, end) = iter {
+            let start_ty = self.infer(start);
+            let end_ty = self.infer(end);
+            // In the existing integer range slice the two bounds must
+            // unify. A literal can adapt; a concrete width cannot.
+            if let (Ty::Int(_) | Ty::IntLit { .. }, Ty::Int(_) | Ty::IntLit { .. }) =
+                (&start_ty, &end_ty)
+            {
+                let (actual, expected) = if matches!(start_ty, Ty::IntLit { .. }) {
+                    (&start_ty, &end_ty)
+                } else {
+                    (&end_ty, &start_ty)
+                };
+                check_compat(actual, expected).map_err(|m| self.err(m))?;
+            }
+        } else {
+            let ty = self.infer(iter);
+            // A path is not evidence of a Vec. Reject only types that
+            // definitely cannot implement IntoIterator in Rust here;
+            // leave other types and the established subset to lowering.
+            if matches!(ty, Ty::Int(_) | Ty::IntLit { .. } | Ty::Bool | Ty::Char | Ty::Unit) {
+                return Err(self.err(format!(
+                    "`{}` is not an iterator (rustc E0277)",
+                    ty_display(&ty)
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn walk_stmts(&mut self, stmts: &[Stmt]) -> RsaResult<()> {
         for s in stmts {
             match s {
@@ -1763,6 +1794,7 @@ impl<'a> TyCk<'a> {
             }
             Expr::For { var, iter, body } => {
                 self.walk_expr(iter)?;
+                self.check_for_iterable(iter)?;
                 let vt = self.for_var_ty(iter);
                 // Cluster 4: the body may run zero times — see the
                 // `loop` arm.
