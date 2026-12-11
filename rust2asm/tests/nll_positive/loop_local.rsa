@@ -1,0 +1,10 @@
+fn main() {
+    let mut i = 0;
+    while i < 3 {
+        let view = &i;
+        let prior = *view;
+        println!("step {}", prior);
+        i = prior + 1;
+    }
+    println!("done {}", i);
+}

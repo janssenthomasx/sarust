@@ -1,0 +1,8 @@
+fn operate(value: i32) -> i32 {
+    let mut num = value;
+    let view = &num;
+    let before = *view;
+    num += 2;
+    return before + num;
+}
+fn main() { println!("{}", operate(3)); }

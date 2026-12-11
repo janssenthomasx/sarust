@@ -1,0 +1,11 @@
+fn main() {
+    let mut north = 4;
+    let mut south = 7;
+    let n = &north;
+    let s = &south;
+    let before_n = *n;
+    north += 2;
+    let before_s = *s;
+    south += 8;
+    println!("{} {} {} {}", before_n, north, before_s, south);
+}

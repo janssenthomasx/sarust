@@ -1,0 +1,9 @@
+struct Pair { first: i32, second: i32 }
+fn main() {
+    let mut pair = Pair { first: 4, second: 6 };
+    let before = &pair.first;
+    pair.second = 9;
+    let first_value = *before;
+    pair.first = 8;
+    println!("{} {} {}", first_value, pair.first, pair.second);
+}

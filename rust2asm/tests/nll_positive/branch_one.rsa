@@ -1,0 +1,8 @@
+fn observe(flag: bool) -> i32 {
+    let mut num = 5;
+    let view = &num;
+    if flag { println!("taken {}", *view); } else { println!("other"); }
+    num += 8;
+    return num;
+}
+fn main() { let a = observe(true); let b = observe(false); println!("{} {}", a, b); }

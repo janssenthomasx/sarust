@@ -143,3 +143,15 @@ its right operand, source type errors still apply but the zero-divisor
 runtime-panic lint does not. Reachable integer division/remainder continues
 to be diagnosed or guarded as before. This is not general constant folding
 or support for arbitrary block values on a Boolean operand.
+
+## Positive scalar last-use coverage
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_nll_positive.py --out /path/to/new-results
+
+All eight fixtures are Rust-valid observations of nonescaping scalar
+borrows: straight-line shared/mutable last use, one- and two-branch use,
+disjoint locals/fields, a loop-local borrow, and sequential call arguments.
+Every case must compile and run through both check/build stages, with exact
+exit status, stdout and stderr against rustc. No refusal is counted as a
+pass. This is bounded positive coverage, not a general borrow-check proof.

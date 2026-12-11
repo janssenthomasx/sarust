@@ -1,0 +1,8 @@
+fn main() {
+    let mut num = 4;
+    let local = &mut num;
+    *local = 6;
+    let before = *local;
+    num = before + 1;
+    println!("{} {}", before, num);
+}

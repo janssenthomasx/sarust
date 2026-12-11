@@ -1,0 +1,9 @@
+fn inspect(value: &i32) -> i32 { return *value; }
+fn increase(value: &mut i32) { *value = *value + 2; }
+fn main() {
+    let mut value = 5;
+    let view = &value;
+    let before = inspect(view);
+    increase(&mut value);
+    println!("{} {}", before, value);
+}
