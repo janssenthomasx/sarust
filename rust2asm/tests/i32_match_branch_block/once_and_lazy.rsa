@@ -1,0 +1,34 @@
+fn sample() -> i32 {
+    println!("sample");
+    return 2;
+}
+
+fn chosen() -> i32 {
+    println!("chosen");
+    return 5;
+}
+
+fn unexpected() -> i32 {
+    println!("unexpected");
+    return 0;
+}
+
+fn main() {
+    let code: i32 = sample();
+    let result: i32 = match code {
+        1 => {
+            let v: i32 = unexpected();
+            v
+        },
+        2 => {
+            let chosen: i32 = chosen();
+            let double: i32 = chosen + chosen;
+            double
+        },
+        _ => {
+            let v: i32 = unexpected();
+            v
+        },
+    };
+    println!("{}", result);
+}

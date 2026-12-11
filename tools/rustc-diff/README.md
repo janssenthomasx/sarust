@@ -349,18 +349,26 @@ outside the target's signed literal range is diagnosed before emission.
 A direct `let value: i32 = match code { 1 => 7, _ => 8 };` may
 return an unshadowed `bool`, `i32`, `i64` or `u32`. The scrutinee
 must be a proven `i32` local or literal; the patterns are distinct
-signed decimal literals followed by one final `_`. Every arm must be a
-single scalar literal, a proven scalar local, or a resolved direct
-zero-argument scalar function in this crate. A brace-delimited arm can
-contain that same single expression, but a semicolon discards its value.
-All arms are checked, including those not reached in the test input;
-only the selected arm runs. Enum matches are unchanged.
+signed decimal literals followed by one final `_`. A simple arm can be
+a scalar literal, a proven scalar local, or a resolved direct zero-argument
+scalar function in this crate. A semicolon discards its value.
+
+These value arms may also use braces with the same immutable, explicitly
+typed scalar bindings as a direct scalar block initializer. In that case
+a local scrutinee must have its initial value from the declaration or
+be a parameter. Its already-computed value selects the arm; the arm's
+local bindings stay in their own scope and are evaluated only after
+selection. Every arm still undergoes source checks. Statement and enum
+matches are unchanged.
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_i32_match_branch_block.py --out /path/to/new-results
 
 This slice does not add arbitrary match expressions, inferred or aliased
-result types, computed scrutinees, arm statements, guards, or other
+result types, computed scrutinees, general arm statements, guards, or other
 patterns. The existing source checker still rejects an explicitly
 suffixed signed minimum (e.g. `-2147483648i32`); the unsuffixed literal
-in a matching typed arm is supported.
+in a simple matching typed arm is supported.
 
 ## Statement if-let on a unit enum
 

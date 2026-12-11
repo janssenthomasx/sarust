@@ -59,7 +59,7 @@ SUBSET = (
                            "fn main() { let n:i32 = match f() { 1 => 2, _ => 3 }; }",
      b"requires a proven i32 local or literal scrutinee"),
     ("arm_with_statements", 'fn main() { let n:i32 = match 1 { 1 => { println!("start"); 2 }, _ => 3 }; }',
-     b"each arm must contain one value without a semicolon"),
+     b"scalar block needs immutable explicitly typed scalar bindings"),
     ("guard", "fn main() { let n:i32 = match 1 { 1 if true => 2, _ => 3 }; }",
      b"match guards are rejected"),
     ("duplicate", "fn main() { let n:i32 = match 1 { 1 => 2, 1i32 => 3, _ => 4 }; }",

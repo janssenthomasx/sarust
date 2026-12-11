@@ -2082,7 +2082,18 @@ impl Parser {
                 ));
             }
             let (stmts, tail) = if is_block_arm {
-                self.parse_block_tail(integer_match && !permit_integer_values)?
+                let (stmts, tail) = self.parse_block_tail(integer_match && !permit_integer_values)?;
+                if integer_match && permit_integer_values && !stmts.is_empty() {
+                    let tail = tail.ok_or_else(|| self.err(
+                        &t, "in a scalar match initializer, each arm must contain one value without a semicolon",
+                    ))?;
+                    // The match arm returns a scoped value. Keep its
+                    // lexical bindings out of the other patterns and
+                    // use the same checked block as a typed if arm.
+                    (Vec::new(), Some(self.build_typed_scalar_block(stmts, tail, &t)?))
+                } else {
+                    (stmts, tail)
+                }
             } else {
                 (Vec::new(), Some(self.parse_expr()?))
             };

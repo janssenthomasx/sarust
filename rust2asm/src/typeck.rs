@@ -1287,11 +1287,19 @@ impl<'a> TyCk<'a> {
         if !self.cx.is_source_scalar(self.cur, "i32") {
             return Err(unsupported());
         }
+        let scoped_value = value_match && arms.iter().any(|arm| {
+            arm.tail.as_ref().is_some_and(|tail| scalar_block_init_parts(tail).is_some())
+        });
         let ty = match scrutinee {
-            Expr::Path(path) if !path.contains("::") => match self.lookup(path) {
-                ty @ Ty::Int("i32") => ty,
-                _ => return Err(unsupported()),
-            },
+            Expr::Path(path) if !path.contains("::") => {
+                if scoped_value && !self.binding(path).is_some_and(|local| local.initialized) {
+                    return Err(self.err("scalar match block needs an initialized i32 local scrutinee".into()));
+                }
+                match self.lookup(path) {
+                    ty @ Ty::Int("i32") => ty,
+                    _ => return Err(unsupported()),
+                }
+            }
             Expr::Int(_) => self.infer(scrutinee),
             Expr::Unary(op, inner) if op == "-" && matches!(inner.as_ref(), Expr::Int(_)) => {
                 self.infer(scrutinee)
@@ -1593,7 +1601,7 @@ impl<'a> TyCk<'a> {
     }
 
     fn check_scalar_match_init(
-        &self,
+        &mut self,
         declared: &str,
         expected: &Ty,
         arms: &[MatchArm],
@@ -1608,6 +1616,10 @@ impl<'a> TyCk<'a> {
         for arm in arms {
             let value = arm.tail.as_ref()
                 .ok_or_else(|| self.err("missing scalar match arm value".into()))?;
+            if let Some((setup, tail)) = scalar_block_init_parts(value) {
+                self.check_scalar_block_init(declared, expected, setup, tail)?;
+                continue;
+            }
             let actual = self.scalar_initializer_atom(value, "match")?;
             if scalar_int_literal(value).is_some() && scalar_int_literal_value(value).is_none() {
                 return Err(self.err("invalid scalar match arm integer literal".into()));

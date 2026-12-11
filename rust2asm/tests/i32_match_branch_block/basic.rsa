@@ -1,0 +1,11 @@
+fn main() {
+    let code: i32 = 1;
+    let answer: i32 = match code {
+        1 => {
+            let base: i32 = 4;
+            base
+        },
+        _ => 7,
+    };
+    println!("{}", answer);
+}

@@ -1,0 +1,23 @@
+fn choose(code: i32) -> i32 {
+    let offset: i32 = 10;
+    let answer: i32 = match code {
+        -1 => {
+            let code: i32 = code + 4;
+            let offset: i32 = offset + code;
+            offset
+        }
+        2 => {
+            let offset: i32 = offset + 2;
+            offset
+        },
+        _ => {
+            let offset: i32 = offset + 5;
+            offset
+        },
+    };
+    println!("outer {} {}", code, offset);
+    return answer;
+}
+fn main() {
+    println!("{} {} {}", choose(-1), choose(2), choose(0));
+}

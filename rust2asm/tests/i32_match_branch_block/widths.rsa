@@ -1,0 +1,27 @@
+fn main() {
+    let code: i32 = -2;
+    let signed: i64 = match code {
+        -2 => {
+            let v: i64 = 5000000000;
+            v + 1
+        }
+        _ => 0,
+    };
+    let unsigned: u32 = match code {
+        1 => 0,
+        _ => {
+            let v: u32 = 4000000000;
+            v + 2
+        },
+    };
+    let flag: bool = match code {
+        -2 => {
+            let limit: i64 = 5000000000;
+            signed > limit
+        },
+        _ => false,
+    };
+    if flag {
+        println!("{} {}", signed, unsigned);
+    }
+}

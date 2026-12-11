@@ -5440,7 +5440,17 @@ fn lower_expected(
         if !cx.is_source_scalar(cur, &ty) {
             return Err(RsaError::lower("typed scalar match lost its source result type"));
         }
-        let render = |expr: &Expr| lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx);
+        let render = |expr: &Expr| {
+            if scalar_block_init_parts(expr).is_some() {
+                // This block is evaluated in the matching arm,
+                // never along the path deciding which arm to run.
+                lower_expected(
+                    expr, expected_ty, site, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+                )
+            } else {
+                lower_expr(expr, in_main, fname, ret_ty, cur, locals, local_strs, cx)
+            }
+        };
         return lower_i32_match_value(scrutinee, arms, &ty, cur, cx, render);
     }
     if let Expr::Call { func, args, .. } = e {
@@ -5535,7 +5545,7 @@ fn lower_i32_match_value(
         } else {
             render(tail)?
         };
-        if ty == "bool" {
+        if ty == "bool" || scalar_block_init_parts(tail).is_some() {
             result.push_str(&arm_value);
         } else {
             result.push_str(&format!("({arm_value} as {ty})"));
