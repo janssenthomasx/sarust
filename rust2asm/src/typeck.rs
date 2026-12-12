@@ -104,6 +104,7 @@ enum Ty {
     /// magnitude does not fit in an `i128` (then no range claim).
     IntLit { value: Option<i128> },
     Int(&'static str),
+    F64,
     Bool,
     Char,
     /// Bare `str` (only ever inside `&str`).
@@ -133,6 +134,7 @@ fn ty_display(t: &Ty) -> String {
         Ty::Unknown => "_".to_string(),
         Ty::IntLit { .. } => "integer literal".to_string(),
         Ty::Int(n) => n.to_string(),
+        Ty::F64 => "f64".to_string(),
         Ty::Bool => "bool".to_string(),
         Ty::Char => "char".to_string(),
         Ty::Str => "str".to_string(),
@@ -326,6 +328,7 @@ fn parse_ty_str(ty: &str, ctx_mod: &[String], cx: &Cx) -> Ty {
             };
             Ty::Int(name)
         }
+        "f64" if cx.is_source_f64(ctx_mod) => Ty::F64,
         "bool" => Ty::Bool,
         "char" => Ty::Char,
         "()" => Ty::Unit,
@@ -464,7 +467,8 @@ fn check_compat(actual: &Ty, expected: &Ty) -> Result<(), String> {
                 Err(e0308(expected, actual))
             }
         }
-        (Ty::Bool, Ty::Bool) | (Ty::Char, Ty::Char) | (Ty::Unit, Ty::Unit) => Ok(()),
+        (Ty::F64, Ty::F64) | (Ty::Bool, Ty::Bool)
+        | (Ty::Char, Ty::Char) | (Ty::Unit, Ty::Unit) => Ok(()),
         (Ty::Str, Ty::Str) => Ok(()),
         // Deref coercion: `String` counts as `str` under a borrow.
         (Ty::String, Ty::Str) => Ok(()),
@@ -544,6 +548,7 @@ pub(crate) struct TyCk<'a> {
     declared_ret: Option<String>,
     local_item_call: Option<&'a LocalItemCall>,
     fixed_scalar_local: Option<&'a FixedScalarLocal>,
+    f64_locals: Option<&'a crate::finite_f64::Locals>,
 }
 
 impl<'a> TyCk<'a> {
@@ -562,6 +567,7 @@ impl<'a> TyCk<'a> {
             declared_ret: f.ret.clone(),
             local_item_call: cx.local_item_call(cur, &f.name),
             fixed_scalar_local: cx.fixed_scalar_local(cur, &f.name),
+            f64_locals: cx.f64_locals(cur, &f.name),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -1016,6 +1022,8 @@ impl<'a> TyCk<'a> {
                     Ty::String
                 } else if name == SCALAR_LITERAL_ARRAY_READ {
                     Ty::Int("i32")
+                } else if crate::finite_f64::source_spelling(e).is_some() {
+                    Ty::F64
                 } else if name == crate::ast::SCOPED_BOOL {
                     match args.as_slice() {
                         [Expr::Block(stmts)] => self.block_value_ty(stmts),
@@ -2171,6 +2179,9 @@ impl<'a> TyCk<'a> {
                     return Err(self.err(format!(
                         "{} or protected storage `{name}` may not be assigned", local.kind_description()
                     )));
+                }
+                if self.f64_locals.is_some_and(|locals| locals.value(name).is_some()) {
+                    return Err(self.err(format!("checked f64 local '{name}' may not be assigned")));
                 }
                 if self.local_item_call.is_some_and(|call| call.forbids_write(name)) {
                     return Err(self.err(format!("local function item call does not permit assignment to `{name}`")));

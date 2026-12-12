@@ -447,6 +447,18 @@ const ARITH_REM_U_HELPER: &str = r#"fn rsa_rem_raw_u(a: u64, b: u64) -> u64 {
     return a % b;
 }"#;
 
+const F64_PRINT_BODY: &str = r#"    let rendered: u64 = sa_fmt_f64(value, places);
+    if rendered == 0 { panic(1810); };
+    let stdout: u64 = sa_io_stdout();
+    let write_result: i32 = sa_fmt_buffer_write_to(rendered, stdout);
+    let free_result: i32 = sa_fmt_buffer_free(rendered);
+    if write_result != 0 || free_result != 0 { panic(1810); };
+    println("");
+    return 0;
+}
+
+"#;
+
 pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     // Annotation backstop (muse 35453): the parser already erased every
     // attribute, so any residue here means a code path skipped the erase
@@ -463,6 +475,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     cx0.source_scalar_unit_tail_fns = cx0.prove_scalar_unit_tail_fns(krate);
     let local_item_calls = cx0.prove_local_item_calls(krate)?;
     let fixed_scalar_locals = cx0.prove_fixed_scalar_locals(krate)?;
+    let f64_locals = cx0.prove_f64_locals(krate)?;
     let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
@@ -492,6 +505,10 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     cx.source_scalar_unit_tail_fns = cx0.source_scalar_unit_tail_fns;
     cx.local_item_calls = local_item_calls;
     cx.fixed_scalar_locals = fixed_scalar_locals;
+    cx.f64_locals = f64_locals;
+    if !cx.f64_locals.is_empty() {
+        cx.f64_printer = Some(cx.fresh_f64_printer(&mono)?);
+    }
     // Scan pass: import flags (scan_ty/scan_expr need no module info).
     for m in &mono.modules {
         for item in &m.items {
@@ -579,6 +596,9 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         // S05 fix (muse 34483): a String->Str view is built with the
         // STR_PTR/STR_LEN macros, which arrive via sa_std/string.sa.
         out.push_str("@import \"sa_std/string.sa\"\n");
+    }
+    if cx.f64_printer.is_some() {
+        out.push_str("@import \"sa_std/io/io.sai\"\n");
     }
     if cx.uses_args {
         out.push_str("@import \"sla_std/wrap/env.sla\"\n");
@@ -681,6 +701,12 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
         }
         out.push_str(ARITH_REM_U_HELPER);
         out.push('\n');
+    }
+    if let Some(printer) = &cx.f64_printer {
+        // Use existing f64 formatting and writer operations. The
+        // buffer cannot escape, and is freed before the newline.
+        out.push_str(&format!("fn {printer}(value: f64, places: u32) -> i32 {{\n"));
+        out.push_str(F64_PRINT_BODY);
     }
     out.push_str(&body);
     Ok(out)
@@ -2336,6 +2362,9 @@ pub(crate) struct Cx {
     type_aliases: HashMap<(Vec<String>, String), String>,
     /// Primitive spellings that are not ambiguous in the source type namespace.
     source_scalars: HashMap<Vec<String>, HashSet<&'static str>>,
+    /// Source primitive f64 is proved separately so integer/bool
+    /// scalar parameter and control proofs do not gain float cases.
+    source_f64: HashSet<Vec<String>>,
     /// Modules where the three written Option prelude names do not
     /// resolve to an in-crate item, alias, or external binding.
     source_option_prelude: HashSet<Vec<String>>,
@@ -2348,6 +2377,10 @@ pub(crate) struct Cx {
     /// Closed aggregate declarations certified in the authored function.
     /// Their staged scalar slots never enter source name resolution.
     fixed_scalar_locals: HashMap<String, FixedScalarLocal>,
+    /// Only the certified local declarations can emit f64; ordinary
+    /// parameter/type/ABI mapping remains unchanged.
+    f64_locals: HashMap<String, crate::finite_f64::Locals>,
+    f64_printer: Option<String>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2411,10 +2444,13 @@ impl Cx {
             aliases: HashMap::new(),
             type_aliases: HashMap::new(),
             source_scalars: HashMap::new(),
+            source_f64: HashSet::new(),
             source_option_prelude: HashSet::new(),
             source_scalar_unit_tail_fns: HashSet::new(),
             local_item_calls: HashMap::new(),
             fixed_scalar_locals: HashMap::new(),
+            f64_locals: HashMap::new(),
+            f64_printer: None,
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -2591,22 +2627,25 @@ impl Cx {
         }
         cx.check_direct_alias_targets(krate)?;
         for m in &krate.modules {
-            let names = ["bool", "i32", "i64", "u32"]
-                .into_iter()
-                .filter(|name| {
-                    if cx.type_alias(&m.path, name).is_some() || ignored_rsa_std_binding(m, name) {
-                        return false;
-                    }
-                    match cx.resolve_segments(&m.path, &[name]) {
-                        Err(SegFail::Retry) => true,
-                        Ok(SegTarget::Item(module, item)) => cx.items
-                            .get(&(module, item))
-                            .is_some_and(|info| info.kind == Kind::Fn),
-                        _ => false,
-                    }
-                })
-                .collect();
+            let unshadowed_primitive = |name: &str| {
+                if cx.type_alias(&m.path, name).is_some() || ignored_rsa_std_binding(m, name) {
+                    return false;
+                }
+                match cx.resolve_segments(&m.path, &[name]) {
+                    Err(SegFail::Retry) => true,
+                    Ok(SegTarget::Item(module, item)) => cx.items
+                        .get(&(module, item))
+                        .is_some_and(|info| info.kind == Kind::Fn),
+                    _ => false,
+                }
+            };
+            let names = ["bool", "i32", "i64", "u32"].into_iter()
+                .filter(|name| unshadowed_primitive(name)).collect();
+            let f64 = unshadowed_primitive("f64");
             cx.source_scalars.insert(m.path.clone(), names);
+            if f64 {
+                cx.source_f64.insert(m.path.clone());
+            }
             if ["Option", "Some", "None"].iter().all(|&name| {
                 cx.type_alias(&m.path, name).is_none()
                     && !ignored_rsa_std_binding(m, name)
@@ -3553,6 +3592,63 @@ impl Cx {
 
     pub(crate) fn fixed_scalar_local(&self, cur: &[String], name: &str) -> Option<&FixedScalarLocal> {
         self.fixed_scalar_locals.get(&mangle(cur, name))
+    }
+
+    fn prove_f64_locals(&self, krate: &Crate) -> RsaResult<HashMap<String, crate::finite_f64::Locals>> {
+        let mut proved = HashMap::new();
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::Fn(f) = item else { continue };
+                let fname = mangle(&module.path, &f.name);
+                let Some(locals) = crate::finite_f64::Locals::source(
+                    f, &fname, self.is_source_f64(&module.path),
+                )? else { continue };
+                for name in locals.names() {
+                    if !self.is_scalar_pair_binding(&module.path, name)
+                        || module.items.iter().any(|item| matches!(item,
+                            Item::Const { name: item_name, .. } | Item::Static { name: item_name, .. }
+                                if item_name == name))
+                    {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': checked f64 local '{name}' needs a fresh nonconflicting binding"
+                        )));
+                    }
+                }
+                proved.insert(fname, locals);
+            }
+        }
+        Ok(proved)
+    }
+
+    pub(crate) fn f64_locals(&self, cur: &[String], name: &str) -> Option<&crate::finite_f64::Locals> {
+        self.f64_locals.get(&mangle(cur, name))
+    }
+
+    pub(crate) fn is_source_f64(&self, cur: &[String]) -> bool {
+        self.source_f64.contains(cur)
+    }
+
+    fn fresh_f64_printer(&self, krate: &Crate) -> RsaResult<String> {
+        let mut taken: HashSet<_> = self.items.values().map(|item| item.mangled.clone()).collect();
+        taken.extend(self.external_fn_params.keys().cloned());
+        for name in ["sa_fmt_f64", "sa_io_stdout", "sa_fmt_buffer_write_to", "sa_fmt_buffer_free",
+            "println", "panic"]
+        {
+            if taken.contains(name) {
+                return Err(RsaError::lower(format!(
+                    "checked f64 printing conflicts with existing native interface name '{name}'"
+                )));
+            }
+        }
+        for module in &krate.modules {
+            for item in &module.items {
+                if let Item::Fn(f) = item {
+                    taken.extend(collect_locals(f));
+                }
+            }
+        }
+        Ok((0..).map(|i| format!("__rsa_print_f64_{i}")).find(|name| !taken.contains(name))
+            .expect("finite source names cannot exhaust the helper namespace"))
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -4959,7 +5055,7 @@ fn collect_locals(f: &FnItem) -> HashSet<String> {
     out
 }
 
-fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+pub(crate) fn collect_locals_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match s {
             Stmt::Let { name, init, .. } => {
@@ -13672,6 +13768,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     let str_kinds = collect_local_strs(&f_owned, cur, cx);
     desugar_borrows(&mut f_owned, mangled, cur, cx, &str_kinds)?;
     let f = &f_owned;
+    if let Some(floats) = cx.f64_locals.get(mangled) {
+        floats.check_formatted(f, mangled)?;
+    }
     let mut locals = collect_locals(f);
     if let Some(local) = cx.fixed_scalar_locals.get(mangled) {
         local.verify_use_closure(f, true)?;
@@ -13793,6 +13892,9 @@ fn lower_stmt(
     let pad = "    ".repeat(ind);
     match stmt {
         Stmt::Let { name, ty, init, mutable } => {
+            if let Some(decimal) = cx.f64_locals.get(fname).and_then(|floats| floats.value(name)) {
+                return Ok(format!("{pad}let {name}: f64 = {};\n", decimal.target));
+            }
             if let Some(local) = cx.fixed_scalar_locals.get(fname).filter(|local| &local.name == name) {
                 let elements = local.initialized_elements(*mutable, ty.as_deref(), init.as_ref())?;
                 let mut out = String::new();
@@ -14028,6 +14130,11 @@ fn lower_expr_stmt(
     cx: &Cx,
 ) -> RsaResult<String> {
     let pad = "    ".repeat(ind);
+    if let Some((local, places)) = cx.f64_locals.get(fname).and_then(|floats| floats.formatted_argument(e)) {
+        let printer = cx.f64_printer.as_deref()
+            .ok_or_else(|| RsaError::lower("checked f64 local lost its native print helper"))?;
+        return Ok(format!("{pad}{printer}({local}, {places});\n"));
+    }
     if let Some(stmts) = scalar_statement_scope_stmts(e) {
         // Retain a lexical target scope; the body has already
         // passed all ordinary visitors and the checked scalar

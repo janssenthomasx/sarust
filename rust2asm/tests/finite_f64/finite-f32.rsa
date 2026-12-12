@@ -1,0 +1,1 @@
+fn main(){let x:f32=1.25; let y:f32=-2.5; println!("{}",x); println!("{}",y);}

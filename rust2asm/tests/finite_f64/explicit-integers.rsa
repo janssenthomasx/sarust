@@ -1,0 +1,1 @@
+fn main(){let a:i32=-7; let b:i64=42i64; println!("{}",a); println!("{}",b); }

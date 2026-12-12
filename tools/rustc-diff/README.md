@@ -692,3 +692,28 @@ access, wider/other element types, multiple aggregate locals in the
 same function, whole-value uses, mutation, borrows, call arguments,
 escaping values, or nested/computed reads. See the separate tuple
 binding and array gates for their supported forms.
+
+## Closed ordinary f64 literal locals
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_finite_f64.py --out /path/to/new-results
+
+In a non-generic unit function, a freshly bound immutable local such as
+`let value: f64 = -1.25;` can be read by an ordinary unqualified
+`println!("{}", value)` with no other operands or text. The decimal
+may have an explicit `f64` suffix. Its magnitude must be below 1,000,000
+and exactly representable in binary64, with at most six fractional
+places after trimming trailing zeros. Positive zero and signed
+nonzero values use the same rule. A plain print in the unit tail is
+also allowed.
+
+The source is checked before emission as real typed f64 values. The
+existing SA f64 formatter receives those values and the separately
+proved number of decimal places. This does not replace a float with
+precomputed output text, nor change the shared runtime or backend.
+Canonical decimal output is checked against Rust and each independent
+native SLA route. Negative zero is explicitly unsupported because one
+pinned native SLA route loses its sign. f32, inferred types, aliases,
+general float literals or arithmetic, casts, nonlocal storage, float
+parameters/returns, mutable bindings and other formatting remain outside
+this slice.

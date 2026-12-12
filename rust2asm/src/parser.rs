@@ -1176,6 +1176,27 @@ impl Parser {
         Ok(staged)
     }
 
+    /// An explicitly typed f64 initializer admits one bounded written
+    /// decimal, not an arbitrary floating expression. Outside this
+    /// exact entry point old float tokens still take the v1 diagnostic.
+    fn parse_f64_local_literal(&mut self) -> RsaResult<Option<Expr>> {
+        let negative = self.at_punct("-");
+        let at = self.pos + usize::from(negative);
+        let Some(token @ Token { tok: Tok::FloatLit(spelling), .. }) = self.toks.get(at) else {
+            return Ok(None);
+        };
+        if !matches!(self.toks.get(at + 1), Some(Token { tok: Tok::Punct(p), .. }) if p == ";") {
+            return Err(self.err(token, "checked f64 local needs one simple decimal literal, not an expression"));
+        }
+        let spelling = if negative { format!("-{spelling}") } else { spelling.clone() };
+        crate::finite_f64::Decimal::written(&spelling).map_err(|message| self.err(token, message))?;
+        self.pos = at + 1;
+        Ok(Some(Expr::BuiltinPrint {
+            name: crate::finite_f64::F64_LITERAL.into(),
+            args: vec![Expr::Str(spelling)],
+        }))
+    }
+
     /// A jump may omit its semicolon only at the end of this block.
     /// Leave the closing brace for the caller that opened the block.
     fn eat_jump_end(&mut self) -> bool {
@@ -1210,7 +1231,14 @@ impl Parser {
                     let mut init = None;
                     if self.eat_punct("=") {
                         let typed_scalar = ty.as_deref().is_some_and(scalar_initializer_type);
-                        let value = if typed_scalar && self.at_ident("if") {
+                        let f64_literal = if self.non_generic_function && !is_mut && ty.as_deref() == Some("f64") {
+                            self.parse_f64_local_literal()?
+                        } else {
+                            None
+                        };
+                        let value = if let Some(literal) = f64_literal {
+                            literal
+                        } else if typed_scalar && self.at_ident("if") {
                             self.parse_typed_scalar_if()?
                         } else if typed_scalar && self.at_punct("{") {
                             self.parse_typed_scalar_block(

@@ -10,6 +10,7 @@ pub mod attr;
 pub mod driver;
 pub mod dseg;
 pub mod error;
+mod finite_f64;
 pub mod lexer;
 pub mod lower;
 pub mod moveck;
