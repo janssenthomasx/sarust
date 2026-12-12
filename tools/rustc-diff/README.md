@@ -717,3 +717,26 @@ pinned native SLA route loses its sign. f32, inferred types, aliases,
 general float literals or arithmetic, casts, nonlocal storage, float
 parameters/returns, mutable bindings and other formatting remain outside
 this slice.
+
+## Evaluation order of direct named scalar field initializers
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_named_struct_order.py --out /path/to/new-results
+
+For a direct immutable let in a non-generic function's outer statement
+list, with its same-module nominal type written explicitly, a named
+struct with exactly two unshadowed
+i32 fields can initialize those fields out of declaration order.
+When the written initializers include zero-argument ordinary scalar
+calls, and either another such call or a literal/initialized scalar
+local, the frontend checks both original expressions before sampling
+each one once, left to right in written field order. Construction
+uses the same declared field layout and only reads those staged
+scalars. A field's initializer still runs if that field is never read.
+
+Normal declaration-order and pure reversed constructors are unchanged.
+Other field counts, types, aliases, type paths, mutable or inferred
+locals, nested and non-let value positions, and more complex field
+expressions do not gain an evaluation-order guarantee from this
+change. The existing Option and Result match forms are independent
+controls, not a new Result if-let implementation.

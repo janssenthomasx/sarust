@@ -1,0 +1,5 @@
+enum State { Waiting, Ready(i32) }
+fn main() {
+    let value: State = State::Ready(9);
+    match value { State::Ready(n) => { println!("{}", n); }, State::Waiting => { println!("wait"); } }
+}

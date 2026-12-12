@@ -476,6 +476,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     let local_item_calls = cx0.prove_local_item_calls(krate)?;
     let fixed_scalar_locals = cx0.prove_fixed_scalar_locals(krate)?;
     let f64_locals = cx0.prove_f64_locals(krate)?;
+    let ordered_named_locals = cx0.prove_ordered_named_locals(krate)?;
     let crate_root = krate.modules.iter().find(|m| m.path.is_empty());
     let mut normalized = None;
     for (m, module) in krate.modules.iter().enumerate() {
@@ -506,6 +507,7 @@ pub fn emit_sla_crate(krate: &Crate) -> RsaResult<String> {
     cx.local_item_calls = local_item_calls;
     cx.fixed_scalar_locals = fixed_scalar_locals;
     cx.f64_locals = f64_locals;
+    cx.ordered_named_locals = ordered_named_locals;
     if !cx.f64_locals.is_empty() {
         cx.f64_printer = Some(cx.fresh_f64_printer(&mono)?);
     }
@@ -2381,6 +2383,9 @@ pub(crate) struct Cx {
     /// parameter/type/ABI mapping remains unchanged.
     f64_locals: HashMap<String, crate::finite_f64::Locals>,
     f64_printer: Option<String>,
+    /// Authored local declarations needing scalar initializer staging.
+    /// The record itself uses the existing nominal declaration and layout.
+    ordered_named_locals: HashMap<String, HashSet<String>>,
     /// Checked scalar defaults, keyed by the exact structure declaration.
     derived_defaults: HashMap<(Vec<String>, String), Vec<(String, Expr)>>,
     /// (module path, re-exported name) -> target. `pub use` in a
@@ -2451,6 +2456,7 @@ impl Cx {
             fixed_scalar_locals: HashMap::new(),
             f64_locals: HashMap::new(),
             f64_printer: None,
+            ordered_named_locals: HashMap::new(),
             derived_defaults: HashMap::new(),
             reexports: HashMap::new(),
             pkg_imports: Vec::new(),
@@ -3649,6 +3655,91 @@ impl Cx {
         }
         Ok((0..).map(|i| format!("__rsa_print_f64_{i}")).find(|name| !taken.contains(name))
             .expect("finite source names cannot exhaust the helper namespace"))
+    }
+
+    /// Only a direct, same-module named struct with two written i32
+    /// members. Resolve its type at the definition, not by an alias
+    /// spelling or a guessed target record shape.
+    pub(crate) fn reversed_i32_named_fields<'e>(
+        &self, cur: &[String], annotation: Option<&str>, init: &'e Expr,
+    ) -> Option<&'e [(String, Expr)]> {
+        let Expr::StructLit { name, fields } = init else { return None };
+        if annotation != Some(name.as_str()) || name.contains("::") {
+            return None;
+        }
+        let source = self.source_struct(cur, name)?;
+        if source.module != cur || source.name != *name || source.tuple
+            || !self.is_source_scalar(&source.module, "i32")
+        {
+            return None;
+        }
+        let mut declared = source.fields();
+        let (first, "i32") = declared.next()? else { return None };
+        let (second, "i32") = declared.next()? else { return None };
+        if declared.next().is_some() {
+            return None;
+        }
+        let [(written_first, _), (written_second, _)] = fields.as_slice() else { return None };
+        (written_first == second && written_second == first).then_some(fields.as_slice())
+    }
+
+    fn prove_ordered_named_locals(&self, krate: &Crate) -> RsaResult<HashMap<String, HashSet<String>>> {
+        let mut proved = HashMap::<String, HashSet<String>>::new();
+        for module in &krate.modules {
+            for item in &module.items {
+                let Item::Fn(f) = item else { continue };
+                if !f.generics.is_empty() {
+                    continue;
+                }
+                let fname = mangle(&module.path, &f.name);
+                for (index, stmt) in f.body.iter().enumerate() {
+                    let Stmt::Let { name, mutable: false, ty, init: Some(init) } = stmt else { continue };
+                    let Some(fields) = self.reversed_i32_named_fields(&module.path, ty.as_deref(), init)
+                        else { continue };
+                    // Keep normal declaration-order, no-effect and
+                    // other initializer forms unchanged. Select only
+                    // written zero-argument calls and simple scalar
+                    // atoms; later arithmetic helpers cannot select
+                    // a new staging site.
+                    let mut has_call = false;
+                    let supported = fields.iter().all(|(_, value)| match value {
+                        Expr::Call { func, args, ty_args } if args.is_empty() && ty_args.is_empty()
+                            && matches!(func.as_ref(), Expr::Path(path) if ordinary_unit_tail_call_path(path)) =>
+                        {
+                            has_call = true;
+                            true
+                        }
+                        Expr::Int(_) => true,
+                        Expr::Unary(op, x) if op == "-" => matches!(x.as_ref(), Expr::Int(_)),
+                        Expr::Path(n) => !n.contains("::"),
+                        _ => false,
+                    });
+                    if !supported || !has_call {
+                        continue;
+                    }
+                    let mut others: HashSet<_> = f.params.iter().map(|p| p.name.clone()).collect();
+                    collect_locals_stmts(&f.body[..index], &mut others);
+                    collect_locals_stmts(&f.body[index+1..], &mut others);
+                    if !crate::parser::ordinary_scalar_binding(name)
+                        || !self.is_scalar_pair_binding(&module.path, name)
+                        || others.contains(name)
+                        || module.items.iter().any(|item| matches!(item,
+                            Item::Const { name: item_name, .. } | Item::Static { name: item_name, .. }
+                                if item_name == name))
+                    {
+                        return Err(RsaError::lower(format!(
+                            "in fn '{fname}': ordered struct initializer needs a fresh local '{name}'"
+                        )));
+                    }
+                    proved.entry(fname.clone()).or_default().insert(name.clone());
+                }
+            }
+        }
+        Ok(proved)
+    }
+
+    pub(crate) fn ordered_named_locals(&self, cur: &[String], name: &str) -> Option<&HashSet<String>> {
+        self.ordered_named_locals.get(&mangle(cur, name))
     }
 
     fn uses_unit_return_abi(&self, mangled: &str) -> bool {
@@ -13821,8 +13912,36 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     s.push_str(" {\n");
     let in_main = mangled == "main";
     let mut end_after_return = None;
+    let ordered = cx.ordered_named_locals.get(mangled);
+    let mut ordered_names = ordered.map(|_| {
+        let mut taken = collect_locals(f);
+        taken.extend(cx.items.values().map(|item| item.mangled.clone()));
+        taken.extend(cx.external_fn_params.keys().cloned());
+        (taken, 0usize)
+    });
+    let mut ordered_seen = HashSet::new();
     for stmt in body {
-        s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
+        let staged = if let Stmt::Let { name, .. } = stmt {
+            if ordered.is_some_and(|names| names.contains(name)) {
+                if !ordered_seen.insert(name.as_str()) {
+                    return Err(RsaError::lower("ordered struct local no longer has one declaration"));
+                }
+                let Some(names) = ordered_names.as_mut() else {
+                    return Err(RsaError::lower("ordered struct local lost its scalar temporary names"));
+                };
+                Some(lower_ordered_named_local(stmt, names, in_main, &ret_ty, mangled,
+                    cur, &locals, &local_strs, cx)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(staged) = staged {
+            s.push_str(&staged);
+        } else {
+            s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
+        }
         if source_unit
             && f.closed_dead_tail
             && end_after_return.is_none()
@@ -13830,6 +13949,9 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         {
             end_after_return = Some(s.len());
         }
+    }
+    if ordered.is_some_and(|names| names.len() != ordered_seen.len()) {
+        return Err(RsaError::lower("ordered struct local lost its source declaration"));
     }
     if let Some((call, args)) = direct_call {
         // The source item itself has no evaluation effect. Its sole
@@ -13875,6 +13997,57 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
     }
     s.push_str("}\n");
     Ok(s)
+}
+
+/// Keep both source expressions in the checked source tree; after
+/// validation sample their values left to right in written field order.
+/// The ordinary constructor still owns the only record allocation;
+/// target reordering of its now-pure scalar slot reads is unobservable.
+#[allow(clippy::too_many_arguments)]
+fn lower_ordered_named_local(
+    stmt: &Stmt,
+    names: &mut (HashSet<String>, usize),
+    in_main: bool,
+    ret_ty: &str,
+    fname: &str,
+    cur: &[String],
+    locals: &HashSet<String>,
+    local_strs: &HashMap<String, StrKind>,
+    cx: &Cx,
+) -> RsaResult<String> {
+    let Stmt::Let { name, ty, init: Some(init @ Expr::StructLit { name: nominal, .. }),
+        mutable: false } = stmt else {
+        return Err(RsaError::lower("ordered struct local changed its source form"));
+    };
+    let Some(fields) = cx.reversed_i32_named_fields(cur, ty.as_deref(), init) else {
+        return Err(RsaError::lower("ordered struct local changed its nominal fields"));
+    };
+    let mut emitted = String::new();
+    let mut staged = Vec::with_capacity(fields.len());
+    let mut constructor_locals = locals.clone();
+    for (field, source) in fields {
+        let slot = loop {
+            let slot = format!("__rsa_ordered_field_{}", names.1);
+            names.1 += 1;
+            if names.0.insert(slot.clone()) {
+                break slot;
+            }
+        };
+        let value = lower_expected(
+            source, "i32", StrSite::View, in_main, fname, ret_ty, cur, locals, local_strs, cx,
+        )?;
+        emitted.push_str(&format!("    let {slot}: i32 = {value};\n"));
+        constructor_locals.insert(slot.clone());
+        staged.push((field.clone(), Expr::Path(slot)));
+    }
+    let constructor = Stmt::Let {
+        name: name.clone(), mutable: false, ty: ty.clone(),
+        init: Some(Expr::StructLit { name: nominal.clone(), fields: staged }),
+    };
+    emitted.push_str(&lower_stmt(
+        &constructor, 1, in_main, ret_ty, fname, cur, &constructor_locals, local_strs, cx,
+    )?);
+    Ok(emitted)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,4 @@
+fn main() {
+    let value: Option<i32> = Some(4);
+    if let Some(n) = value { println!("{}", n); } else { println!("none"); }
+}

@@ -1,0 +1,6 @@
+fn value() -> i32 { println!("value"); return 7; }
+fn main() {
+    let result: Result<i32, i32> = Err(value());
+    match result { Ok(n) => { println!("wrong {}", n); }, Err(_) => { println!("else"); } }
+    match result { Err(e) => { println!("err {}", e); }, Ok(_) => { println!("wrong"); } }
+}

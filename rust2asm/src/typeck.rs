@@ -549,6 +549,7 @@ pub(crate) struct TyCk<'a> {
     local_item_call: Option<&'a LocalItemCall>,
     fixed_scalar_local: Option<&'a FixedScalarLocal>,
     f64_locals: Option<&'a crate::finite_f64::Locals>,
+    ordered_named_locals: Option<&'a HashSet<String>>,
 }
 
 impl<'a> TyCk<'a> {
@@ -568,6 +569,7 @@ impl<'a> TyCk<'a> {
             local_item_call: cx.local_item_call(cur, &f.name),
             fixed_scalar_local: cx.fixed_scalar_local(cur, &f.name),
             f64_locals: cx.f64_locals(cur, &f.name),
+            ordered_named_locals: cx.ordered_named_locals(cur, &f.name),
         };
         for p in &f.params {
             let ty = parse_ty_str(&p.ty, cur, cx);
@@ -2029,6 +2031,19 @@ impl<'a> TyCk<'a> {
                         let pair_read = scalar_pair_read(e);
                         if scalar_block.is_none() && pair_read.is_none() {
                             self.walk_expr(e)?;
+                        }
+                        if self.ordered_named_locals.is_some_and(|names| names.contains(name)) {
+                            // The complete original literal passed the
+                            // ordinary nominal/field checks. Staging
+                            // additionally needs actual contextual i32
+                            // evaluation, never the general Unknown fallback.
+                            let fields = self.cx.reversed_i32_named_fields(self.cur, ty.as_deref(), e)
+                                .ok_or_else(|| self.err("ordered struct local lost its source fields".into()))?;
+                            for (_, value) in fields {
+                                self.check_scalar_block_value(value, &Ty::Int("i32")).map_err(|error| {
+                                    self.err(format!("ordered struct fields need checked i32 values: {}", error.message))
+                                })?;
+                            }
                         }
                         let unit_enum = if *mutable { None } else {
                             self.unit_enum_initializer(e, ty.as_deref())
