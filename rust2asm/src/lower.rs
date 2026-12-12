@@ -3658,13 +3658,13 @@ impl Cx {
     }
 
     /// Only a direct, same-module named struct with two written i32
-    /// members. Resolve its type at the definition, not by an alias
-    /// spelling or a guessed target record shape.
+    /// members. An inferred local has the exact constructor identity,
+    /// not an alias spelling or a guessed target record shape.
     pub(crate) fn reversed_i32_named_fields<'e>(
         &self, cur: &[String], annotation: Option<&str>, init: &'e Expr,
     ) -> Option<&'e [(String, Expr)]> {
         let Expr::StructLit { name, fields } = init else { return None };
-        if annotation != Some(name.as_str()) || name.contains("::") {
+        if annotation.is_some_and(|ty| ty != name) || name.contains("::") {
             return None;
         }
         let source = self.source_struct(cur, name)?;

@@ -735,8 +735,20 @@ uses the same declared field layout and only reads those staged
 scalars. A field's initializer still runs if that field is never read.
 
 Normal declaration-order and pure reversed constructors are unchanged.
-Other field counts, types, aliases, type paths, mutable or inferred
-locals, nested and non-let value positions, and more complex field
-expressions do not gain an evaluation-order guarantee from this
-change. The existing Option and Result match forms are independent
-controls, not a new Result if-let implementation.
+Other field counts, types, aliases, type paths, mutable locals,
+nested and non-let value positions, and more complex field expressions
+do not gain an evaluation-order guarantee from this change. The existing
+Option and Result match forms are independent controls, not a new Result
+if-let implementation.
+
+## Inferred locals from the same named constructor
+
+    R2A=/path/to/rust2asm SLA_BIN=/path/to/sla SA_EXE=/path/to/sa \
+      python3 tools/rustc-diff/check_inferred_named_order.py --out /path/to/new-results
+
+Omitting the let type annotation is also supported for that exact
+same-module named constructor. Its already resolved identity supplies
+the two checked field types. The ordinary source local and emitted local
+remain inferred rather than being rewritten with an explicit type.
+Only the initializer's scalar evaluations are staged; nominal field
+selection, field layout and the surrounding scope are unchanged.

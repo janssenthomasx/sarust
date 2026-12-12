@@ -1,0 +1,7 @@
+struct Pair { x: i32, y: i32 }
+fn first() -> i32 { println!("first"); return 4; }
+fn second() -> i32 { println!("second"); return 7; }
+fn main() {
+    let pair: Pair = Pair { y: first(), x: second() };
+    println!("{} {}", pair.x, pair.y);
+}
