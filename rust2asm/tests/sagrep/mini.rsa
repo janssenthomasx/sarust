@@ -1,0 +1,2 @@
+fn flag(arg: &str) { for c in arg.chars() { if c as i32 == 110 { println!("n"); } } }
+fn main() { flag("x你n"); }

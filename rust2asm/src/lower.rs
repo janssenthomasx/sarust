@@ -59,6 +59,8 @@ use crate::error::{RsaError, RsaResult};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+pub(crate) mod char_projection;
+
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
 const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
     return sla_env_argc();
@@ -14751,9 +14753,20 @@ fn lower_for(
             s.push_str(&format!(
                 "{pad}    let {var} = str_from_rune({st}.r);\n"
             ));
-            for stmt in body {
+            // The receiver, rune step and display binding stay single
+            // evaluations. Only a verified cast can refer to the step.
+            let projected = char_projection::projected(body, var, &st);
+            let mut scoped;
+            let scope = if projected.is_some() {
+                scoped = locals.clone();
+                scoped.insert(st.clone());
+                &scoped
+            } else {
+                locals
+            };
+            for stmt in projected.as_deref().unwrap_or(body) {
                 s.push_str(&lower_stmt(
-                    stmt, ind + 1, in_main, ret_ty, fname, cur, locals, &body_strs, cx,
+                    stmt, ind + 1, in_main, ret_ty, fname, cur, scope, &body_strs, cx,
                 )?);
             }
             s.push_str(&format!("{pad}    {idx} = {idx} + {st}.w;\n"));

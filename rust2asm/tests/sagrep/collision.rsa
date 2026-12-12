@@ -1,0 +1,9 @@
+fn main() {
+    let __s08_c_st: i32 = 7;
+    let __s08_c_idx: i32 = 5;
+    for c in "Aé😀".chars() {
+        let x: i32 = c as i32;
+        println!("{}", x);
+    }
+    println!("{}:{}", __s08_c_st, __s08_c_idx);
+}

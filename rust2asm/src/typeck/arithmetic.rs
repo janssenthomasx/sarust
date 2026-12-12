@@ -18,6 +18,7 @@ pub(crate) fn desugar(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> R
     Arithmetic {
         types: &mut types,
         fname,
+        rune: None,
     }
     .list(&mut f.body, None)
 }
@@ -25,6 +26,7 @@ pub(crate) fn desugar(f: &mut FnItem, fname: &str, cur: &[String], cx: &Cx) -> R
 struct Arithmetic<'a, 'ctx> {
     types: &'a mut TyCk<'ctx>,
     fname: &'a str,
+    rune: Option<String>,
 }
 
 impl Arithmetic<'_, '_> {
@@ -170,6 +172,14 @@ impl Arithmetic<'_, '_> {
                 let source = self.types.infer(inner);
                 let target_type = parse_ty_str(target, self.types.cur, self.types.cx);
                 self.expr(inner, None)?;
+                // A .chars() item is stored as a one-rune Str for
+                // printing. Leave its direct i32 projection to lower_for
+                // rather than widening and shifting that Str as an int.
+                if target == "i32" && matches!(inner.as_ref(), Expr::Path(name)
+                    if self.rune.as_ref() == Some(name))
+                {
+                    return Ok(());
+                }
                 if matches!(
                     source,
                     Ty::Int(_) | Ty::IntLit { .. } | Ty::Char | Ty::Bool | Ty::Unknown
@@ -241,7 +251,15 @@ impl Arithmetic<'_, '_> {
                 };
                 self.types.push_scope();
                 self.types.declare(var.clone(), ty);
+                let outer = self.rune.take();
+                if !*inclusive && matches!(iter.as_ref(), Expr::MethodCall { name, args, .. }
+                    if name == "chars" && args.is_empty())
+                    && crate::lower::char_projection::unshadowed(body, var)
+                {
+                    self.rune = Some(var.clone());
+                }
                 let result = self.list(body, None);
+                self.rune = outer;
                 self.types.pop_scope();
                 result?;
             }

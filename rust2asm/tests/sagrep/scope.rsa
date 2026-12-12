@@ -1,0 +1,1 @@
+fn main() { let c: i32 = 7; for c in "n".chars() { println!("{}", c as i32); } println!("{}", c as i32); }

@@ -1,0 +1,2 @@
+fn show(s: &str) { for c in s.chars() { println!("{}", c); println!("{}", c as i32); } }
+fn main() { show("n丸😀"); }
