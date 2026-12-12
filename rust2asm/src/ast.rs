@@ -296,6 +296,9 @@ pub struct FnItem {
     /// The builtin print AST stores only the final macro path segment.
     /// Checked fixed local arrays must not enable a qualified lookalike.
     pub(crate) has_qualified_println: bool,
+    /// The direct format! literal proof must not admit a macro path
+    /// whose prefix the builtin expression does not retain.
+    pub(crate) has_qualified_format: bool,
     /// Legacy field desugaring erases the difference between `.1`,
     /// `.01` and a named `.__tuple_1`. A closed tuple proof must
     /// reject those alternate source spellings before using the AST.

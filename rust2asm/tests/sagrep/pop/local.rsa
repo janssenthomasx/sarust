@@ -1,0 +1,23 @@
+fn insert(boxed: &mut Vec<String>, item: String) {
+    boxed.push(item);
+}
+fn main() {
+    let mut name_box: Vec<String> = Vec::new();
+    insert(&mut name_box, format!("{}", "first"));
+    insert(&mut name_box, format!("{}", "last"));
+    let name: String = match name_box.pop() {
+        Some(n) => n,
+        None => format!("{}", ""),
+    };
+    println!("[{}]", name);
+    let path2: String = match name_box.pop() {
+        Some(m) => m,
+        None => format!("{}", ""),
+    };
+    println!("[{}]", path2);
+    let third: String = match name_box.pop() {
+        Some(k) => k,
+        None => format!("{}", "丸😀"),
+    };
+    println!("[{}]", third);
+}

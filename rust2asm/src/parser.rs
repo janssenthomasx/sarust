@@ -861,6 +861,11 @@ impl Parser {
                 && matches!(&tokens[1].tok, Tok::Ident(p) if p == "println")
                 && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
         });
+        let has_qualified_format = self.toks[body_start..self.pos].windows(3).any(|tokens| {
+            matches!(&tokens[0].tok, Tok::Punct(p) if p == "::")
+                && matches!(&tokens[1].tok, Tok::Ident(p) if p == "format")
+                && matches!(&tokens[2].tok, Tok::Punct(p) if p == "!")
+        });
         // Only the decimal tokens 0 and 1 are exact source proof
         // for the new scalar tuple projections. Keep old tuple-struct
         // names and field AST unchanged; fail closed if this function
@@ -885,6 +890,7 @@ impl Parser {
             has_unit_call_tail: block.has_unit_call_tail,
             closed_dead_tail,
             has_qualified_println,
+            has_qualified_format,
             has_tuple_projection_lookalike,
         })
     }

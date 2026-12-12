@@ -60,6 +60,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub(crate) mod char_projection;
+mod pop_string;
 
 /// Hand-lowered `std::env::args().count()` helper (see module docs).
 const ARGS_COUNT_HELPER: &str = r#"fn rsa_args_count() -> u64 {
@@ -2372,6 +2373,9 @@ pub(crate) struct Cx {
     /// Modules where the three written Option prelude names do not
     /// resolve to an in-crate item, alias, or external binding.
     source_option_prelude: HashSet<Vec<String>>,
+    /// Subset where Vec, String and the literal format macro also
+    /// have no competing source items, imports or package names.
+    pop_string_prelude: HashSet<Vec<String>>,
     /// Exact authored non-generic unit functions with checked scalar
     /// parameter spellings, carried across concrete function rewriting.
     source_scalar_unit_tail_fns: HashSet<String>,
@@ -2453,6 +2457,7 @@ impl Cx {
             source_scalars: HashMap::new(),
             source_f64: HashSet::new(),
             source_option_prelude: HashSet::new(),
+            pop_string_prelude: HashSet::new(),
             source_scalar_unit_tail_fns: HashSet::new(),
             local_item_calls: HashMap::new(),
             fixed_scalar_locals: HashMap::new(),
@@ -2654,13 +2659,18 @@ impl Cx {
             if f64 {
                 cx.source_f64.insert(m.path.clone());
             }
-            if ["Option", "Some", "None"].iter().all(|&name| {
+            let prelude = |name: &str| {
                 cx.type_alias(&m.path, name).is_none()
                     && !ignored_rsa_std_binding(m, name)
                     && !cx.packages.contains_key(name)
                     && matches!(cx.resolve_segments(&m.path, &[name]), Err(SegFail::Retry))
-            }) {
+            };
+            if ["Option", "Some", "None"].into_iter().all(prelude) {
+                let pop_string = ["Vec", "String", "format"].into_iter().all(prelude);
                 cx.source_option_prelude.insert(m.path.clone());
+                if pop_string {
+                    cx.pop_string_prelude.insert(m.path.clone());
+                }
             }
         }
         cx.register_derived_defaults(krate)?;
@@ -13922,7 +13932,7 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         (taken, 0usize)
     });
     let mut ordered_seen = HashSet::new();
-    for stmt in body {
+    for (index, stmt) in body.iter().enumerate() {
         let staged = if let Stmt::Let { name, .. } = stmt {
             if ordered.is_some_and(|names| names.contains(name)) {
                 if !ordered_seen.insert(name.as_str()) {
@@ -13941,6 +13951,8 @@ fn lower_fn(f: &FnItem, mangled: &str, cur: &[String], cx: &Cx) -> RsaResult<Str
         };
         if let Some(staged) = staged {
             s.push_str(&staged);
+        } else if let Some(plan) = pop_string::prove(stmt, &body[..index], f, cur, cx, &locals) {
+            s.push_str(&plan.lower(in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
         } else {
             s.push_str(&lower_stmt(stmt, 1, in_main, &ret_ty, mangled, cur, &locals, &local_strs, cx)?);
         }

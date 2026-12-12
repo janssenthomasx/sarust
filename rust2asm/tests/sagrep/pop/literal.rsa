@@ -1,0 +1,16 @@
+fn insert(boxed: &mut Vec<String>, item: String) {
+    boxed.push(item);
+}
+fn take(name_box: &mut Vec<String>, backup: String) {
+    let name: String = match name_box.pop() {
+        Some(n) => n,
+        None => format!("{}", ""),
+    };
+    println!("<{}>", name);
+}
+fn main() {
+    let mut values: Vec<String> = Vec::new();
+    insert(&mut values, format!("{}", "kept"));
+    take(&mut values, format!("{}", "backup"));
+    take(&mut values, format!("{}", "backup"));
+}

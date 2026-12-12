@@ -1,0 +1,25 @@
+fn id_str(s: String) -> String {
+    return s;
+}
+
+fn dup_into(s: String, out: &mut Vec<String>) {
+    out.push(id_str(format!("{}", s)));
+    out.push(s);
+}
+
+fn show(path: String) {
+    let mut name_box: Vec<String> = Vec::new();
+    dup_into(path, &mut name_box);
+    let name: String = match name_box.pop() {
+        Some(n) => n,
+        None => format!("{}", ""),
+    };
+    let path2: String = match name_box.pop() {
+        Some(m) => m,
+        None => format!("{}", ""),
+    };
+    println!("<{}>|<{}>", name, path2);
+}
+fn main() {
+    show(format!("{}", "path-丸"));
+}
